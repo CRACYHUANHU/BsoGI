@@ -1,9 +1,11 @@
-。# BsoGI · 蓝色星原：旅谣 自动化助手
+# BsoGI · 蓝色星原：旅谣 自动化助手
 
 <div align="center">
 
 **《蓝色星原：旅谣》PC 端的键鼠自动化助手**  
 抓画面 → 识别 → 发键鼠，一套完整的视觉自动化流程
+
+> 🛠️ **正在积极开发完善中** —— 本工具为纯视觉自动化（截屏 + 模拟键鼠），不读内存、不注入、不改游戏文件。项目仍处于早期阶段，功能会持续补充。
 
 [![GitHub stars](https://img.shields.io/github/stars/CRACYHUANHU/BsoGI?style=flat-square&color=E30)](https://github.com/CRACYHUANHU/BsoGI/stargazers)
 [![GitHub release](https://img.shields.io/github/v/release/CRACYHUANHU/BsoGI?style=flat-square&color=4f8cff)](https://github.com/CRACYHUANHU/BsoGI/releases)
