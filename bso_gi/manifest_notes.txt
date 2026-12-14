@@ -1,0 +1,8 @@
+; BsoGI 启动器管理员清单模板
+; 这个 .manifest 会被 tools/make_admin_launcher.py 嵌进 BsoGI.exe（副本），
+; 声明 requireAdministrator —— 双击就自动提权，和燕云/三月七小助手一样。
+;
+; 为什么不是直接改 start.bat：.bat 没有 manifest 概念，
+; Windows 只认 PE 文件的 manifest。所以做法是：
+;   复制一份 python.exe -> BsoGI.exe，给它嵌上 requireAdministrator，
+;   再由它执行 start.py。

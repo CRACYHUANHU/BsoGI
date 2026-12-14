@@ -1,0 +1,20 @@
+# 战斗控制器（不靠游戏自带自动战斗，自己按技能图标打）
+#
+# 这个任务默认关闭：战斗参数必须先在实机标定，否则会乱按。
+# 标定方法见 docs/GUIDE.md「战斗标定」一节，或直接跑：
+#   python tools/combat_calib.py
+
+enabled: false
+interval: 1800
+timeout: 300          # 单场最长打多久
+# 技能按钮的相对坐标（0~1）。用 combat_calib 量出来再填这里。
+skill_slots:
+  - [0.86, 0.78]
+  - [0.92, 0.70]
+  - [0.80, 0.86]
+ultimate: [0.94, 0.86]
+dodge: [0.90, 0.90]
+# 血条区域（相对坐标 left, top, w, h）
+self_hp_bar: [0.30, 0.90, 0.40, 0.012]
+enemy_hp_bar: [0.38, 0.06, 0.24, 0.012]
+low_hp_ratio: 0.35

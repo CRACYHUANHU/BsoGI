@@ -1,0 +1,6 @@
+# 菜单往返验证：只用 ESC，不会误点任何东西
+enabled: true
+interval: 3600
+hud: hud_minimap
+menu: menu_panel_bg
+threshold: 0.82

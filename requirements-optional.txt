@@ -1,0 +1,20 @@
+# 可选依赖 —— 装了对应功能更强，没装会自动降级
+#
+# 抓图
+#   mss          屏幕抓图兜底（已装）
+#   dxcam        DXGI 后台抓图，最快（已装）
+# 输入
+#   vgamepad     虚拟手柄后端，需另外安装 ViGEmBus 驱动
+# 识别
+#   onnxruntime  OCR 推理运行时（已装），配合 PP-OCRv5 模型
+# 录制
+#   pynput       全局键鼠钩子，录制精度高；没装会退到轮询模式
+# 其它
+#   pywin32      部分窗口/剪贴板功能
+
+mss>=10.0
+dxcam>=0.3
+onnxruntime>=1.16
+pynput>=1.7
+# vgamepad>=0.1
+# pywin32>=306

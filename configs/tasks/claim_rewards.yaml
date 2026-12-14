@@ -1,0 +1,32 @@
+# 领取类任务：邮件 / 签到 / 活跃 / 免费礼包
+enabled: true
+interval: 14400           # 4 小时
+max_rounds: 12
+
+# 每一项：
+#   label    显示名
+#   entry    进入该界面的按钮模板名（templates/ 下的 png 文件名，不含扩展名）
+#   buttons  进去之后要点哪些"领取"按钮模板
+#   exit_esc 领完按几次 ESC 退出
+#
+# 模板还没采集时，这一项会被跳过并记日志，不会卡死。
+steps:
+  - label: 邮件
+    entry: menu_btn_mail
+    buttons: [mail_claim_all, mail_confirm]
+    exit_esc: 1
+
+  - label: 每日签到
+    entry: menu_btn_signin
+    buttons: [signin_claim]
+    exit_esc: 1
+
+  - label: 活跃奖励
+    entry: menu_btn_activity
+    buttons: [activity_claim]
+    exit_esc: 1
+
+  - label: 免费礼包
+    entry: menu_btn_shop
+    buttons: [shop_free_gift]
+    exit_esc: 2

@@ -1,0 +1,6 @@
+# 桥接任务（内部用，不参与调度）
+# 这个任务由 bso_gi/tasks/plugins/a_bridge.py 注册，
+# 作用是让管理员权限的 GUI 在刷新时能执行外部命令。
+# 它本身不做任何事，禁用它。
+enabled: false
+interval: 3600

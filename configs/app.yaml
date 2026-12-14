@@ -1,0 +1,47 @@
+capture:
+  backend: auto
+  debug_save: false
+  debug_dir: logs/frames
+input:
+  backend: postmessage
+  key_mode: vk
+  focus_on_demand: true
+  click_interval: 0.12
+  key_hold: 0.03
+window:
+  exe_names:
+  - azurpromilia.exe
+  title_keywords:
+  - 蓝色星原
+  - 旅谣
+  - Azur Promilia
+  class_names:
+  - UnityWndClass
+  path_hints:
+  - e:\azurpromilia\
+  auto_focus: true
+behavior:
+  jitter: 3
+  click_delay_min: 0.08
+  click_delay_max: 0.25
+  thinking_delay_min: 0.3
+  thinking_delay_max: 1.2
+  long_pause_every: 40
+  long_pause_min: 2.0
+  long_pause_max: 6.0
+ocr:
+  engine: auto
+  model_dir: ''
+  timeout: 3.0
+hotkey:
+  enabled: true
+  start: ctrl+alt+f9
+  stop: ctrl+alt+f10
+  pause: ctrl+alt+f11
+  screenshot: ctrl+alt+f12
+log:
+  level: INFO
+  dir: logs
+  keep_days: 7
+enable_tasks: []
+disabled_tasks: []

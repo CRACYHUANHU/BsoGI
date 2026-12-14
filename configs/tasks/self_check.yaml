@@ -1,0 +1,15 @@
+# 输入自检：往画面一个安全位置点一下，看画面有没有变化
+enabled: true
+interval: 86400
+
+# 相对坐标（0~1），默认画面中上部——通常是 HUD 空白区
+probe_point: [0.5, 0.35]
+# 画面平均差异超过这个值就认为点击生效了
+change_threshold: 1.2
+# 当前后端无效时，自动逐个换其它后端重试；找到有效的会写进 app.yaml
+try_all_backends: true
+
+# 只在画面里找这几个锚点（先采集了才有用；留空表示跳过锚点检查）
+anchors: []
+# 采集好之后可以这样填：
+# anchors: [hud_minimap, hud_skillbar]

@@ -1,0 +1,10 @@
+# 示例任务的配置
+#
+# 这个任务默认 enabled: false，想试就改成 true。
+# 模板名必须是 templates/anchors.yaml 里登记过的键。
+
+enabled: false
+interval: 3600
+entry: menu_btn_activity
+buttons: [activity_claim]
+max_rounds: 5

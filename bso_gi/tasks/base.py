@@ -1,0 +1,372 @@
+"""任务基类与运行结果。
+
+一个任务 = 一个 ``Task.run(ctx)``。约定：
+
+- 返回 :class:`TaskResult`，其中 ``verb`` 说明这次跑完该怎么安排下一次：
+  - ``done``   正常完成，按 ``interval`` 排下一次
+  - ``defer``  条件不满足（体力没了/次数用完），按 ``defer_seconds`` 推迟
+  - ``retry``  出错，短时间重试
+  - ``skip``   今天不跑了
+- 抛异常等同于 ``retry``，由调度器兜住，不会影响其它任务。
+
+``TaskContext`` 是任务能用到的一切：抓图、输入、识别、配置、日志、人性化延时。
+视觉相关的东西（cv2、模板匹配）都在方法里延迟导入，
+这样没装 opencv 的机器上任务框架、配置、排期逻辑照样能跑。
+"""
+from __future__ import annotations
+
+import abc
+import os
+import random
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Optional
+
+
+class Verb(str, Enum):
+    DONE = "done"
+    DEFER = "defer"
+    RETRY = "retry"
+    SKIP = "skip"
+
+
+@dataclass
+class TaskResult:
+    verb: Verb = Verb.DONE
+    message: str = ""
+    defer_seconds: float = 3600.0
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def done(cls, message: str = "", **stats) -> "TaskResult":
+        return cls(Verb.DONE, message, stats=stats)
+
+    @classmethod
+    def defer(cls, seconds: float, message: str = "", **stats) -> "TaskResult":
+        return cls(Verb.DEFER, message, defer_seconds=seconds, stats=stats)
+
+    @classmethod
+    def retry(cls, seconds: float = 600.0, message: str = "") -> "TaskResult":
+        return cls(Verb.RETRY, message, defer_seconds=seconds)
+
+    @classmethod
+    def skip(cls, message: str = "") -> "TaskResult":
+        return cls(Verb.SKIP, message, defer_seconds=86400.0)
+
+
+class TaskContext:
+    """任务运行环境。
+
+    **同一帧内复用结果**：一次 `grab()` 拿到的帧会被缓存，紧接着的
+    `find` / `read_number` / `has_text` 都在这张帧上做，不会各自重新抓图。
+    这对"先看 A 再点 B"的流程很重要——不然两次抓之间画面可能已经变了。
+    """
+
+    def __init__(
+        self,
+        capture,
+        input_,
+        config: Any,
+        logger,
+        template_dir: str,
+        stop_check: Optional[Callable[[], bool]] = None,
+        ocr=None,
+        frame_source=None,
+    ):
+        self.capture = capture
+        self.input = input_
+        self.config = config
+        self.log = logger
+        self.template_dir = template_dir
+        self._stop_check = stop_check or (lambda: False)
+        self._actions = 0
+        self.behavior = getattr(config, "behavior", None)
+        self._ocr = ocr  # 惰性创建，见 ocr()
+        self._region_ocr = None
+        # 后台抓帧缓冲（有就用，没有就直连 capture）
+        self.frame_source = frame_source
+        # 本步复用的帧
+        self._step: dict = {}
+        self._step_t = 0.0
+        self.step_frame_ttl = 0.4  # 一次"步骤"内复用帧的有效期
+
+    # ── OCR ─────────────────────────────────────────────────────────────
+    @property
+    def ocr(self):
+        """OCR 门面。第一次用到才创建（加载模型的代价不该在启动时付）。"""
+        if self._ocr is None:
+            from ..vision.ocr import Ocr
+
+            prefer = "auto"
+            try:
+                prefer = getattr(self.config, "ocr", None).engine or "auto"
+            except Exception:  # noqa: BLE001
+                pass
+            self._ocr = Ocr(prefer=prefer)
+        return self._ocr
+
+    def read_number(self, region, default: float = 0.0) -> float:
+        """读客户区某块里的数字。没 OCR 能力时返回 default。"""
+        if not self.ocr.available:
+            return default
+        return self.ocr.read_number(self.frame(), region, default=default)
+
+    def read_text(self, region, min_conf: float = 0.4):
+        if not self.ocr.available:
+            return []
+        return self.ocr.read(self.frame(), region, min_conf=min_conf)
+
+    def has_text(self, region, keywords, min_conf: float = 0.4) -> Optional[str]:
+        if not self.ocr.available:
+            return None
+        return self.ocr.contains(self.frame(), region, keywords, min_conf=min_conf)
+
+    # ── 区域 OCR（带缓存/限速，读体力这类高频需求用它） ────────────────
+    @property
+    def region_ocr(self):
+        if self._region_ocr is None:
+            from ..vision.ocr_region import RegionOcr
+
+            self._region_ocr = RegionOcr(self.ocr)
+        return self._region_ocr
+
+    def ocr_regions(self, name: str, box: tuple[int, int, int, int], **kw) -> None:
+        """登记一个命名 OCR 区域，之后可以用 ctx.read_region(name) 读。"""
+        self.region_ocr.add(name, box, **kw)
+
+    def read_region(self, name: str):
+        if not self.ocr.available:
+            return None
+        return self.region_ocr.read(self.grab(), name)
+
+    # ── 停不停 ──────────────────────────────────────────────────────────
+    def should_stop(self) -> bool:
+        return self._stop_check()
+
+    # ── 人性化延时 ──────────────────────────────────────────────────────
+    def sleep(self, seconds: float) -> None:
+        """可被中断的 sleep。"""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.should_stop():
+                return
+            time.sleep(min(0.1, max(0.0, end - time.time())))
+
+    def think(self) -> None:
+        """每次操作前的"思考"停顿。"""
+        if not self.behavior:
+            return
+        self.sleep(random.uniform(self.behavior.thinking_delay_min, self.behavior.thinking_delay_max))
+
+    def click(self, x: int, y: int, button: str = "left", jitter: bool = True) -> None:
+        """带抖动的人性化点击。点完会让帧缓存失效。"""
+        if jitter and self.behavior:
+            r = max(0, int(self.behavior.jitter))
+            x += random.randint(-r, r)
+            y += random.randint(-r, r)
+        self.input.click(x, y, button)
+        self.invalidate()
+        self._actions += 1
+        self._maybe_long_pause()
+
+    def click_match(self, m, button: str = "left") -> None:
+        cx, cy = m.center
+        self.click(cx, cy, button)
+
+    def key(self, vk: int) -> None:
+        self.input.key_press(vk)
+        self.invalidate()
+        self._actions += 1
+
+    def _maybe_long_pause(self) -> None:
+        if not self.behavior or self.behavior.long_pause_every <= 0:
+            return
+        if self._actions % self.behavior.long_pause_every == 0:
+            self.sleep(random.uniform(self.behavior.long_pause_min, self.behavior.long_pause_max))
+
+    # ── 抓图 ────────────────────────────────────────────────────────────
+    def grab(self):
+        """抓一帧。有后台缓冲就用缓冲（更快、抗瞬时失败）。"""
+        if self.frame_source is not None:
+            f = self.frame_source.get()
+            if f is not None:
+                return f
+        from ..capture.buffer import grab_with_retry
+
+        f = grab_with_retry(self.capture)
+        if f is None:
+            raise RuntimeError("抓帧失败（后端连续报错）")
+        return f
+
+    def grab_or_none(self):
+        try:
+            return self.grab()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def frame(self, force: bool = False):
+        """当前步骤的帧：同一个"步骤窗口"内返回同一张，避免重复抓图/重复识别。
+
+        点完东西之后应当 `invalidate()`，否则会拿到操作之前的画面。
+        """
+        now = time.time()
+        if not force and self._step and (now - self._step_t) <= self.step_frame_ttl:
+            return self._step["frame"]
+        f = self.grab()
+        self._step = {"frame": f}
+        self._step_t = now
+        return f
+
+    def invalidate(self) -> None:
+        """丢弃当前帧缓存。点击/按键之后应当调用。"""
+        self._step.clear()
+
+    # ── 模板（延迟导入视觉层） ──────────────────────────────────────────
+    def template(self, name: str, *, scales=(1.0,), threshold=0.85,
+                 region=None, ext: str = ".png"):
+        from ..vision.match import TemplateSpec
+
+        path = os.path.join(self.template_dir, f"{name}{ext}")
+        return TemplateSpec(name=name, path=path, scales=tuple(scales),
+                            threshold=threshold, region=region)
+
+    def find(self, name: str, **kwargs):
+        from ..vision.match import find_one
+
+        return find_one(self.frame(), self.template(name, **kwargs))
+
+    def find_on(self, frame, name: str, **kwargs):
+        from ..vision.match import find_one
+
+        return find_one(frame, self.template(name, **kwargs))
+
+    def wait(self, name: str, timeout: float = 10.0, interval: float = 0.2, **kwargs):
+        """轮询直到出现。每次轮询都重新抓帧（不能复fed，否则永远看到同一张）。
+
+        模板不存在时直接返回 None —— 这不是错误，是"还没采集"，
+        任务里据此走 defer 分支即可，不该抛异常打断整个任务。
+        """
+        from ..vision.match import find_one
+
+        spec = self.template(name, **kwargs)
+        try:
+            spec.image()
+        except FileNotFoundError:
+            self.log.debug("模板 %s 未采集，wait 直接返回", name)
+            return None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.should_stop():
+                return None
+            f = self.grab_or_none()
+            if f is not None:
+                m = find_one(f, spec)
+                if m is not None:
+                    return m
+            time.sleep(interval)
+        return None
+
+    def has(self, name: str, **kwargs) -> bool:
+        return self.find(name, **kwargs) is not None
+
+    # ── 截图存档 ────────────────────────────────────────────────────────
+    def snapshot(self, tag: str = "snap") -> str:
+        name = f"{getattr(self.log, 'name', 'task')}-{tag}-{time.strftime('%H%M%S')}.png"
+        return self.capture.save_debug(name)
+
+
+class Task(abc.ABC):
+    """任务基类。
+
+    子类只需实现 :meth:`run`；元信息用类属性声明，调度器读它来排期。
+    """
+
+    name: str = "task"
+    label: str = "任务"
+    description: str = ""
+    default_interval: float = 6 * 3600
+    default_enabled: bool = True
+    requires: tuple[str, ...] = ()
+
+    def __init__(self, config: dict[str, Any] | None = None):
+        self.config: dict[str, Any] = config or {}
+        self.enabled: bool = bool(self.config.get("enabled", self.default_enabled))
+        self.interval: float = float(self.config.get("interval", self.default_interval))
+        self.next_run: float = 0.0
+        self.last_result: Optional[TaskResult] = None
+        self.run_count: int = 0
+
+    @abc.abstractmethod
+    def run(self, ctx: TaskContext) -> TaskResult:
+        """执行一次。长流程请每步都查 ``ctx.should_stop()``。"""
+
+    # ── 排期 ────────────────────────────────────────────────────────────
+    def schedule(self, result: TaskResult) -> None:
+        now = time.time()
+        self.last_result = result
+        self.run_count += 1
+        if result.verb == Verb.SKIP:
+            self.next_run = now + max(result.defer_seconds, 3600)
+        elif result.verb in (Verb.DEFER, Verb.RETRY):
+            self.next_run = now + max(1.0, result.defer_seconds)
+        else:
+            self.next_run = now + max(60.0, self.interval)
+
+    def is_ready(self) -> tuple[bool, list[str]]:
+        """这个任务现在能不能跑：它引用的模板图是否都在。
+
+        返回 (就绪?, 缺的模板名列表)。
+        """
+        names: set[str] = set()
+
+        def walk(obj) -> None:
+            if isinstance(obj, dict):
+                for v in obj.values():
+                    walk(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    walk(v)
+            elif isinstance(obj, tuple):
+                for v in obj:
+                    walk(v)
+            elif isinstance(obj, str):
+                # 约定：任务配置里的模板名都长这样（小写+下划线），
+                # 且对应的 png 应该在 templates/ 下
+                if obj and "/" not in obj and "\\" not in obj and " " not in obj:
+                    if obj not in {"left", "right", "middle", "auto", "true", "false"}:
+                        names.add(obj)
+
+        walk(self.config)
+        for attr in ("entry", "hud", "menu"):
+            v = getattr(self, attr, None)
+            if isinstance(v, str):
+                names.add(v)
+
+        missing = [
+            n for n in sorted(names)
+            if not os.path.exists(os.path.join(self.template_dir_hint(), f"{n}.png"))
+        ]
+        return (not missing), missing
+
+    @staticmethod
+    def template_dir_hint() -> str:
+        from ..config import TEMPLATE_DIR
+
+        return TEMPLATE_DIR
+
+    @property
+    def due(self) -> bool:
+        return self.enabled and time.time() >= self.next_run
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "label": self.label,
+            "enabled": self.enabled,
+            "interval": self.interval,
+            "next_run": self.next_run,
+            "run_count": self.run_count,
+            "last": self.last_result.message if self.last_result else "",
+            "verb": self.last_result.verb.value if self.last_result else "",
+        }

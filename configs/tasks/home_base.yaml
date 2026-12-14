@@ -1,0 +1,23 @@
+# 家园
+enabled: true
+interval: 14400
+max_rounds: 8
+
+entry: menu_btn_home
+
+steps:
+  - label: 一键收取
+    buttons: [home_collect_all]
+    exit_esc: 0
+
+  - label: 耕地补种
+    buttons: [home_farm_harvest, home_farm_plant]
+    exit_esc: 0
+
+  - label: 投喂
+    buttons: [home_feed]
+    exit_esc: 0
+
+  - label: 炉灶/工作台
+    buttons: [home_craft_collect]
+    exit_esc: 0

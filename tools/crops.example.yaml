@@ -1,0 +1,21 @@
+# 批量裁剪清单示例
+#
+# 用法：
+#   python tools/capture_set.py --set main_hud      # 先抓底图
+#   python tools/capture_set.py --measure templates/_raw/main_hud_0.png   # 量坐标
+#   python tools/capture_set.py --batch tools/crops.example.yaml          # 批量裁
+#
+# box 格式: [x, y, w, h]（客户区坐标，抓的底图就是客户区，所以直接量即可）
+
+source: templates/_raw/main_hud_0.png
+
+items:
+  - name: hud_minimap
+    box: [40, 40, 120, 120]
+
+  - name: hud_skillbar
+    box: [1500, 850, 300, 120]
+
+  # 下面这些等抓到对应界面再填，box 先留占位
+  # - name: menu_panel_bg
+  #   box: [700, 200, 300, 80]

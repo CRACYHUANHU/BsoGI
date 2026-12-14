@@ -1,0 +1,4 @@
+numpy>=1.26,<3
+opencv-python-headless>=4.9
+pyyaml>=6.0
+psutil>=5.9

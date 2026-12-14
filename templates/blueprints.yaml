@@ -1,0 +1,40 @@
+# 界面蓝图：定义"进入哪个界面要按什么顺序点"，以及"怎么判断已经在里面"
+
+main_hud:
+  label: 大世界主界面
+  anchors: [hud_minimap, hud_skillbar]
+  min_anchors: 1
+  exit_esc: 0
+
+main_menu:
+  label: 主菜单（ESC 呼出）
+  anchors: [menu_panel_bg]
+  min_anchors: 1
+  entry: []
+  exit_esc: 1
+
+commission:
+  label: 委托界面
+  anchors: [commission_title, commission_start]
+  min_anchors: 1
+  entry: [main_menu, menu_btn_commission]
+  exit_esc: 2
+
+home:
+  label: 家园
+  anchors: [home_bg, home_collect_all]
+  min_anchors: 1
+  entry: [main_menu, menu_btn_home]
+  exit_esc: 2
+
+battle_prepare:
+  label: 战斗准备
+  anchors: [battle_start, battle_team_panel]
+  min_anchors: 1
+  exit_esc: 1
+
+battle_result:
+  label: 战斗结算
+  anchors: [battle_settle, battle_result]
+  min_anchors: 1
+  exit_esc: 2

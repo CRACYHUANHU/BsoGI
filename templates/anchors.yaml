@@ -1,0 +1,152 @@
+hud_minimap:
+  have: false
+  desc: 左上角小地图外框
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+  threshold: 0.85
+hud_skillbar:
+  have: false
+  desc: 底部技能栏（右侧外围一圈技能图标）
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+  threshold: 0.82
+hud_quest_tracker:
+  have: false
+  desc: 左侧任务追踪栏
+  threshold: 0.85
+menu_panel_bg:
+  have: false
+  desc: 菜单面板的标题栏或边框
+  threshold: 0.82
+menu_btn_mail:
+  have: false
+  desc: 菜单里的「邮件」入口
+  threshold: 0.85
+menu_btn_signin:
+  have: false
+  desc: 菜单里的「签到」入口
+  threshold: 0.85
+menu_btn_activity:
+  have: false
+  desc: 菜单里的「活动 / 活跃」入口
+  threshold: 0.85
+menu_btn_shop:
+  have: false
+  desc: 菜单里的「商城」入口
+  threshold: 0.85
+menu_btn_commission:
+  have: false
+  desc: 菜单里的「委托」入口
+  threshold: 0.85
+menu_btn_home:
+  have: false
+  desc: 菜单里的「家园」入口
+  threshold: 0.85
+mail_claim_all:
+  have: false
+  desc: 邮件「一键领取」
+  threshold: 0.85
+mail_confirm:
+  have: false
+  desc: 邮件领取后的「确认」弹窗按钮
+  threshold: 0.85
+signin_claim:
+  have: false
+  desc: 签到界面的「领取」
+  threshold: 0.85
+activity_claim:
+  have: false
+  desc: 活跃奖励的「领取」按钮
+  threshold: 0.85
+shop_free_gift:
+  have: false
+  desc: 商城「免费礼包 / 每日免费」
+  threshold: 0.85
+popup_close:
+  have: false
+  desc: 弹窗右上角 X
+  threshold: 0.85
+popup_confirm:
+  have: false
+  desc: 弹窗「确认 / 确定」
+  threshold: 0.85
+popup_ok:
+  have: false
+  desc: 弹窗「好 / 知道了」
+  threshold: 0.85
+energy_insufficient:
+  have: false
+  desc: 「体力不足」提示
+  threshold: 0.85
+commission_title:
+  have: false
+  desc: 委托界面标题
+  threshold: 0.85
+commission_start:
+  have: false
+  desc: 委托界面的「挑战 / 前往」按钮
+  threshold: 0.85
+battle_start:
+  have: false
+  desc: 准备界面的「开始挑战」
+  threshold: 0.85
+battle_team_panel:
+  have: false
+  desc: 准备界面的队伍面板边框
+  threshold: 0.82
+battle_auto:
+  have: false
+  desc: 战斗中的「自动 / 跳过演出」按钮
+  threshold: 0.82
+battle_settle:
+  have: false
+  desc: 结算界面的「确认 / 领取」
+  threshold: 0.85
+battle_result:
+  have: false
+  desc: 结算界面的「挑战完成 / 胜利」字样
+  threshold: 0.85
+battle_retry:
+  have: false
+  desc: 结算界面的「再次挑战」
+  threshold: 0.85
+level_slot_1:
+  have: false
+  desc: 关卡列表第 1 个
+  threshold: 0.83
+level_slot_2:
+  have: false
+  desc: 关卡列表第 2 个
+  threshold: 0.83
+level_slot_3:
+  have: false
+  desc: 关卡列表第 3 个
+  threshold: 0.83
+home_bg:
+  have: false
+  desc: 家园界面的特征元素（地块 / 建筑轮廓）
+  threshold: 0.82
+home_collect_all:
+  have: false
+  desc: 家园「一键收取」
+  threshold: 0.85
+home_farm_harvest:
+  have: false
+  desc: 耕地「收获」
+  threshold: 0.85
+home_farm_plant:
+  have: false
+  desc: 耕地「播种」
+  threshold: 0.85
+home_feed:
+  have: false
+  desc: 奇波「投喂」
+  threshold: 0.85
+home_craft_collect:
+  have: false
+  desc: 工作台 / 炉灶「收取产出」
+  threshold: 0.85
