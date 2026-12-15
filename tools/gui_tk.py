@@ -3435,12 +3435,26 @@ class AppFrame(ttk.Frame):
                 self._overlay.set_lines(['BsoGI · 运行中', f'任务：{label}'])
         except Exception:  # noqa: BLE001
             pass
-        # 照旧：没开游戏就先把游戏拉起来，拉起来后再跑这个任务
+        # 没开游戏 / 还在标题画面·加载中 → 先拉起并等「真正进入游戏」再跑任务
         try:
             from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
-            if find_game_window(AZUR_PROMILIA) is None:
-                self._log('没找到游戏窗口 → 先自动拉起游戏')
-                self._launch_game()
+            w = find_game_window(AZUR_PROMILIA)
+            ready = False
+            if w is not None:
+                try:
+                    from bso_gi.capture import ScreenCapture
+                    from bso_gi.capture.frame import Frame
+                    from bso_gi.vision.screen_state import detect_state
+                    with ScreenCapture(w.hwnd) as cap:
+                        _img = cap.grab().image
+                    _st = detect_state(Frame(image=_img))[0]
+                    ready = _st not in ("title", "loading", "unknown")
+                except Exception:  # noqa: BLE001
+                    ready = True
+            if not ready:
+                self._log('游戏未就绪（没开或还在标题/加载）→ 先拉起并等待就绪')
+                if w is None:
+                    self._launch_game()
                 try:
                     threading.Thread(target=self._wait_game_ready_then_run,
                                      args=(name,), daemon=True).start()
