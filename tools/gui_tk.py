@@ -2260,7 +2260,17 @@ class AppFrame(ttk.Frame):
         try:
             from bso_gi.tasks.registry import all_tasks
             for name, cls in all_tasks().items():
-                self.tree.insert('', 'end', iid=name, values=(cls.label, '是' if cls.default_enabled else '否', '就绪', '-', 0, cls.description[:90]))
+                enabled = cls.default_enabled
+                try:
+                    import yaml as _yaml
+                    _p = os.path.join(ROOT, 'configs', 'tasks', name + '.yaml')
+                    if os.path.exists(_p):
+                        _d = _yaml.safe_load(open(_p, encoding='utf-8')) or {}
+                        if 'enabled' in _d:
+                            enabled = bool(_d['enabled'])
+                except Exception:  # noqa: BLE001
+                    pass
+                self.tree.insert('', 'end', iid=name, values=(cls.label, '是' if enabled else '否', '就绪', '-', 0, cls.description[:90]))
         except Exception as e: self._log(f'任务加载失败: {e}')
 
     def _refresh_history(self):
