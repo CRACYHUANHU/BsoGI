@@ -239,9 +239,14 @@ class FlowRunner:
                     ctx.sleep(delay)
                 return Hit(ok=True, kind="always", desc=describe(spec))
             if t == "any":
-                subs = spec.get("of") or []
+                subs = list(spec.get("of") or [])
+                # 文字按钮优先 OCR（读字→点文字框中心），模板只作兜底：ocr_text 子项排前面
+                ordered = [sub for sub in subs if isinstance(sub, Mapping)
+                           and str(sub.get("type") or "") == "ocr_text"] + \
+                          [sub for sub in subs if not (isinstance(sub, Mapping)
+                           and str(sub.get("type") or "") == "ocr_text")]
                 misses: list[str] = []
-                for sub in subs:
+                for sub in ordered:
                     hit = self._recognize(ctx, sub, frame)
                     if hit.ok:
                         return hit
@@ -565,6 +570,7 @@ class FlowRunner:
                     pass
                 continue
             if now >= deadline:
+                self._save_fail_frame(ctx, step_id)
                 return Hit.miss(hit.desc or desc)
             if (not first_logged) or (now - last_log >= MISS_LOG_INTERVAL):
                 self._log(ctx, "warn", "[没找到] %s，等待重试（步骤 %s）", desc, step_id)
@@ -791,6 +797,22 @@ class FlowRunner:
         r = int(step.retry) if getattr(step, "retry", 0) else self.default_retry
         return 1 + max(0, r)
 
+    def _save_fail_frame(self, ctx: Any, step_id: str) -> None:
+        """失败/没命中时把 fresh frame 存进 logs/frames（名字带流程名与步骤），便于重裁模板。"""
+        try:
+            _fresh_frame(ctx)
+        except Exception:  # noqa: BLE001
+            pass
+        fn = getattr(ctx, "snapshot", None)
+        if not callable(fn):
+            return
+        try:
+            path = fn(f"flow-fail-{self.flow.name}-{step_id}")
+            if path:
+                self._log(ctx, "warn", "[截图] 失败画面已保存: %s", path)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _nudge_enabled(self) -> bool:
         n = getattr(self.flow, "nudge", {}) or {}
         return bool(n.get("enabled", False)) and int(n.get("max_times", 0) or 0) > 0
@@ -850,6 +872,7 @@ class FlowRunner:
                               step.id, attempt, attempts - 1)
                     ctx.sleep(poll)
                     continue
+                self._save_fail_frame(ctx, step.id)
                 return StepOutcome(False, f"动作失败: {last_err}")
             if step.expect is not None:
                 exp = self._wait_recognize(ctx, step.expect, timeout, poll, step_id=step.id)
@@ -870,6 +893,7 @@ class FlowRunner:
                     if attempt < attempts:
                         ctx.sleep(poll)
                         continue
+                    self._save_fail_frame(ctx, step.id)
                     return StepOutcome(False, last_err, value=act_out.value)
                 self._log(ctx, "info", "[确认] 点%s → 看到%s", step.id, exp.desc)
             else:

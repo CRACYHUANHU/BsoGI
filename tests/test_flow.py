@@ -618,7 +618,8 @@ _newspaper = [FakeText("财报", (100, 100, 80, 30), 0.99),
               FakeText("今日新闻", (980, 300, 140, 34), 0.98),
               FakeText("明日预告", (1240, 300, 140, 34), 0.98)]
 # 从 home_base.yaml 读取已合并 _common 的 interrupts（含 newspaper_popup）
-_common_intr = [i.to_dict() for i in sample.interrupts]
+_hb = load_flow(os.path.join(ROOT, "configs", "flows", "home_base.yaml"))
+_common_intr = [i.to_dict() for i in _hb.interrupts]
 ctx = FakeFlowCtx()
 ctx.positions["activity_page"] = (900, 45)
 ctx.positions["sell_page_orders"] = (100, 1000)
@@ -665,9 +666,11 @@ check("报刊/财经弹窗挡住 activity_page → interrupt 关掉 → 继续�
       and "activity_page" in ctx.visible and "sell_page_orders" in ctx.visible,
       f"{res.verb} {res.message} clicks={ctx.clicks} logs={log_text(ctx)}")
 check("newspaper 中断在 _common 中配置 max_times=10 且关键词含今日集市行情/今日新闻/明日预告/财报",
-      any(i.id == "newspaper_popup" and i.max_times >= 10 for i in sample.interrupts)
-      and "今日集市行情" in open(os.path.join(flows_dir, "_common.yaml"), encoding="utf-8").read()
-      and "财报" in open(os.path.join(flows_dir, "_common.yaml"), encoding="utf-8").read(),
+      any(i.id == "newspaper_popup" and i.max_times >= 10 for i in _hb.interrupts)
+      and "今日集市行情" in open(os.path.join(ROOT, "configs", "flows", "_common.yaml"),
+                                 encoding="utf-8").read()
+      and "财报" in open(os.path.join(ROOT, "configs", "flows", "_common.yaml"),
+                         encoding="utf-8").read(),
       "common newspaper interrupt missing")
 
 print("\nflow：取消（cancel）/ 复用 TaskContext 状态")

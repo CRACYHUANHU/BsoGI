@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from types import SimpleNamespace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -999,11 +1000,11 @@ check("战斗统计点 2 次（面板开 → 关，回结算页）", ctx.stats_c
 expected_clicks = [
     # 阶段一：危机讨伐（不领取结算 → 确认放弃领取奖励并结算 → 战斗统计×2 → 返回）
     (1662, 866), (1096, 1059), (1269, 803), (90, 268), (326, 208),
-    (1487, 901), (1496, 965), (1868, 52), (1051, 760), (970, 500),
+    (1487, 901), (1575, 964), (1868, 52), (1051, 760), (970, 500),
     (1772, 157), (1772, 157), (1689, 964),
     # 阶段二：再进一次委托 → 奇波对决
-    (1662, 866), (1096, 1059), (1356, 279), (1610, 188), (1737, 837),
-    (971, 1041), (1865, 45), (1256, 680), (799, 821),
+    (1662, 866), (1096, 1059), (1356, 279), (1610, 188), (1738, 840),
+    (964, 1049), (1865, 45), (1256, 680), (799, 821),
 ]
 check("点击顺序 = 两段录屏流程", ctx.clicks == expected_clicks,
       f"got={ctx.clicks}")
@@ -1166,6 +1167,95 @@ check("结果 DEFER 且提示奇波对决未完成",
       res.verb == Verb.DEFER and "奇波对决未完成" in res.message
       and res.stats.get("crisis") is True and res.stats.get("pvp") is False,
       f"verb={res.verb} stats={res.stats} msg={res.message}")
+
+class DelayedHubCtx(CommissionCtx):
+    """菜单点「委托」后页面延迟出现 / 前 N 次点击没反应，用于测 open_hub 的等待与重试。"""
+
+    def __init__(self, delay=5.0, accept_after_clicks=1, **kw):
+        super().__init__(state="world", **kw)
+        self.delay = float(delay)
+        self.accept_after_clicks = max(1, int(accept_after_clicks))
+        self.hub_clicks = 0
+        self.hub_ready_at = None
+        self.esc_during_loading = 0
+
+    def click(self, x, y, button="left", jitter=True):
+        if self.state == "menu" and _near(x, y, 1662, 866):
+            self.clicks.append((int(x), int(y)))
+            self.hub_clicks += 1
+            if self.hub_clicks >= self.accept_after_clicks:
+                self.state = "hub_loading"
+                self.hub_ready_at = time.time() + self.delay
+            return
+        super().click(x, y, button, jitter)
+
+    def find(self, name, threshold=None, region=None, scales=None):
+        if self.state == "hub_loading":
+            if name == "commission_page" and self.hub_ready_at is not None \
+                    and time.time() >= self.hub_ready_at:
+                return FakeMatch(name, 90, 50, 0.95)
+            return None
+        return super().find(name, threshold, region, scales)
+
+    def read_text(self, region, min_conf=0.4):
+        if self.state == "hub_loading":
+            return []
+        return super().read_text(region, min_conf=min_conf)
+
+    def on_key(self, vk):
+        if self.state == "hub_loading":
+            self.esc_during_loading += 1
+            return
+        super().on_key(vk)
+
+    def sleep(self, seconds):
+        if self.state == "hub_loading":
+            time.sleep(min(max(0.01, float(seconds)), 0.05))
+            return
+        super().sleep(seconds)
+
+
+print()
+print("commission_activity：open_hub 页面延迟 5s 才出现 → 不放弃（默认 30s 超时）")
+_d = DelayedHubCtx(delay=5.0)
+_t0 = time.time()
+_ok = CommissionActivityTask({"open_timeout": 12.0, "poll_interval": 0.05})._open_hub(_d)
+check("点「委托」后页面 5s 才出现：_open_hub 最终成功（不再 7s 内放弃）",
+      _ok is True and time.time() - _t0 >= 4.5,
+      f"ok={_ok} elapsed={time.time() - _t0:.2f}s state={_d.state}")
+check("加载等待期间没乱按 ESC 退到更远", _d.esc_during_loading == 0,
+      f"esc_during_loading={_d.esc_during_loading}")
+check("有 [重试] 打开委托页 / [确认] 日志",
+      any("[重试] 打开委托页 第1次" in str(x) for x in _d.log.lines)
+      and any("[确认]" in str(x) for x in _d.log.lines),
+      str(_d.log.lines[-6:]))
+
+print()
+print("commission_activity：菜单点「委托」前 1 次没反应 → 重试点击成功")
+_d = DelayedHubCtx(delay=0.15, accept_after_clicks=2)
+_ok = CommissionActivityTask({"open_timeout": 3.0, "poll_interval": 0.02,
+                              "open_click_wait": 0.1, "open_click_interval": 0.05,
+                              "open_max_clicks": 4})._open_hub(_d)
+check("前 1 次点击无反应，第 2 次点击后页面出现 → 成功（hub_clicks=2）",
+      _ok is True and _d.hub_clicks == 2,
+      f"ok={_ok} clicks={_d.hub_clicks} state={_d.state}")
+check("重试日志含 [未确认] 点委托 / [重试] 打开委托页",
+      any("[未确认]" in str(x) for x in _d.log.lines)
+      and any("[重试] 打开委托页 第1次" in str(x) for x in _d.log.lines),
+      str(_d.log.lines[-8:]))
+
+print()
+print("commission_activity：超过总超时仍没进委托页 → defer 且写清尝试次数")
+_d = DelayedHubCtx(delay=2.0)
+res = CommissionActivityTask({"open_timeout": 0.3, "poll_interval": 0.02,
+                              "open_click_wait": 0.3, "open_click_interval": 0.05,
+                              "with_activity": False})._open_hub(_d)
+check("总超时 0.3s 内没出现委托页 → 返回 False（_open_hub）",
+      res is False and _d.esc_during_loading == 0,
+      f"ok={res} esc={_d.esc_during_loading}")
+check("失败日志写清尝试轮数与点击次数",
+      any("[未确认] 打不开委托页（已尝试 1 轮 / 1 次点击" in str(x) for x in _d.log.lines),
+      str(_d.log.lines[-5:]))
 
 print()
 print("commission_activity：入口打不开")

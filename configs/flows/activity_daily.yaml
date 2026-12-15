@@ -21,7 +21,7 @@ steps:
       of:
         - {type: template, name: activity_page, threshold: 0.88, region: [690, 8, 570, 76]}
         - {type: ocr_text, keywords: ["日常活跃", "周常活跃"], region: [690, 8, 570, 76], min_conf: 0.4}
-    timeout: 4.0
+    timeout: 30.0
 
   - id: daily_claims
     recognize:

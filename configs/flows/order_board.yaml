@@ -20,10 +20,10 @@ steps:
     recognize: {type: always}
     action: {type: call, name: ensure_board}
     expect: {type: template, name: order_board_title, threshold: 0.82}
-    timeout: 6.0
+    timeout: 30.0
 
   - id: process_orders
     recognize: {type: template, name: order_board_title, threshold: 0.82}
     action: {type: call, name: process_orders}
     expect: {type: template, name: order_board_title, threshold: 0.82}
-    timeout: 6.0
+    timeout: 30.0

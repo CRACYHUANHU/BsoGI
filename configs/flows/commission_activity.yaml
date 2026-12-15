@@ -24,7 +24,7 @@ steps:
         - {type: template, name: commission_page, threshold: 0.86, region: [0, 0, 320, 90]}
         - {type: ocr_text, keywords: ["委托"], region: [0, 0, 320, 90], min_conf: 0.4,
            exclude: ["危机讨伐", "星协"]}
-    timeout: 4.0
+    timeout: 30.0
 
   - id: crisis_phase
     recognize:
@@ -40,7 +40,7 @@ steps:
         - {type: template, name: hud_minimap, threshold: 0.80, region: [0, 0, 280, 220]}
         - {type: ocr_text, keywords: ["家园中枢", "离开家园"], region: [1500, 650, 420, 220],
            min_conf: 0.4}
-    timeout: 4.0
+    timeout: 30.0
 
   - id: pvp_center
     recognize:
@@ -56,7 +56,7 @@ steps:
         - {type: template, name: pvp_center_card, threshold: 0.88, region: [1100, 150, 800, 500]}
         - {type: ocr_text, keywords: ["多人对决", "地区挑战"], region: [1000, 120, 700, 140],
            min_conf: 0.4}
-    timeout: 4.0
+    timeout: 30.0
 
   - id: pvp_phase
     recognize:
@@ -72,4 +72,4 @@ steps:
         - {type: template, name: hud_minimap, threshold: 0.80, region: [0, 0, 280, 220]}
         - {type: ocr_text, keywords: ["家园中枢", "离开家园"], region: [1500, 650, 420, 220],
            min_conf: 0.4}
-    timeout: 4.0
+    timeout: 30.0

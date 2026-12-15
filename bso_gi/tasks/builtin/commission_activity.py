@@ -256,19 +256,7 @@ class CommissionActivityTask(Task):
     def _click_text_or_template(self, ctx: TaskContext, *, template: Optional[str] = None,
                                 templates=(), region=None, texts=(), exclude=(),
                                 min_conf: float = 0.4) -> bool:
-        """点击优先级：模板（可多候选/多尺度）→ OCR 文字中心。无坐标兜底；没命中返回 False。"""
-        names = []
-        if template:
-            names.append(template)
-        names.extend(str(t) for t in (templates or ()) if t)
-        for name in names:
-            m = self._find_template(ctx, name, region)
-            if m is not None:
-                ctx.log.action("点击模板 %s (score=%.2f)", name,
-                               float(getattr(m, "score", 0.0) or 0.0))
-                ctx.click_match(m)
-                ctx.sleep(self.click_delay)
-                return True
+        """点击优先级：OCR 文字框中心（文字按钮优先）→ 模板兜底。无坐标兜底；没命中返回 False。"""
         if texts and region is not None:
             items = self._read_text(ctx, region, min_conf=min_conf)
             box = pick_text_box(items, texts, exclude=exclude)
@@ -276,6 +264,18 @@ class CommissionActivityTask(Task):
                 cx, cy = box_center(box)
                 ctx.log.action("点击文字 %s (%d,%d)", "/".join(texts), cx, cy)
                 ctx.click(cx, cy)
+                ctx.sleep(self.click_delay)
+                return True
+        names = []
+        if template:
+            names.append(template)
+        names.extend(str(t) for t in (templates or ()) if t)
+        for name in names:
+            m = self._find_template(ctx, name, region)
+            if m is not None:
+                ctx.log.action("点击模板 %s (score=%.2f)（OCR 没命中，模板兜底）", name,
+                               float(getattr(m, "score", 0.0) or 0.0))
+                ctx.click_match(m)
                 ctx.sleep(self.click_delay)
                 return True
         ctx.log.warn("[没找到] %s%s，等待重试",
@@ -440,6 +440,12 @@ class CommissionActivityTask(Task):
                 ctx.log.warn("[未确认] 第%d轮第%d次点「委托」后没进入委托首页，稍后重试点击",
                              rounds, click_try + 1)
                 if not self._menu_open(ctx):
+                    # 菜单已关 = 点击被接受、页面在加载：等页面出来，不乱按 ESC 退到更远
+                    remaining = max(0.05, deadline - time.time())
+                    if self._wait_until(ctx, lambda: self._at_hub(ctx), remaining):
+                        ctx.log.info("[确认] 点「委托」→ 页面加载后看到委托首页（第%d轮）", rounds)
+                        self._open_hub_rounds = rounds
+                        return True
                     break
                 ctx.sleep(min(interval, max(0.05, deadline - time.time())))
             if ctx.should_stop():

@@ -247,7 +247,7 @@ class ActivityDailyTask(Task):
         self.scroll_enabled = bool(self.config.get("scroll", True))
         self.click_delay = float(self.config.get("click_delay", 0.8))
         self.popup_wait = float(self.config.get("popup_wait", 0.6))
-        self.open_timeout = float(self.config.get("open_timeout", 5.0))
+        self.open_timeout = float(self.config.get("open_timeout", 30.0))
         self.poll_interval = float(self.config.get("poll_interval", 0.4))
         # 领取确认：点完重新截图看按钮/盒子状态；没变就重试，仍不行就跳过并记日志
         self.claim_retries = max(0, int(self.config.get("claim_retries", 2)))
@@ -675,8 +675,8 @@ class ActivityDailyTask(Task):
             return TaskResult.defer(600, f"加载活跃流程失败: {e}")
         # open 步骤的 expect 等待沿用 open_timeout（便于测试/配置）
         for s in flow.steps:
-            if s.id == "open_activity":
-                s.timeout = max(0.05, float(self.open_timeout))
+            # 页面进入/切页等待统一沿用 open_timeout（默认 30s，可配；测试用短值）
+            s.timeout = max(0.05, float(self.open_timeout))
         res = run_flow(ctx, flow, callbacks={
             "open_activity": self._cb_open,
             "claim_daily": self._cb_daily,

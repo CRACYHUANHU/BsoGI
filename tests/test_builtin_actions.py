@@ -351,13 +351,17 @@ check("claim_rewards 关奖励弹窗：点 OCR 文字框中心 (940,575)，不�
       f"closed={closed_n} clicks={ctx.clicked}")
 
 # Flow YAML 的 call 名称必须能在回调表里找到（之前 claim_mail_flow 漏注册导致 mail 步直接 defer）
-ctx = FakeCtx(found={"menu_btn_mail"})
+# 这里用「所有入口模板都在」的假 ctx 走完整条 Flow：open_menu → open_mail → claim_mail →
+# open_activity → claim_activity → 回大世界；FakeCtx.find 永远 None，所以领取动作会报点击失败但流程本身跑通。
+ctx = FakeCtx(found={"menu_btn_mail", "mail_claim_all", "menu_btn_activity",
+                     "activity_page", "hud_minimap"})
 res = ClaimRewardsTask({}).run(ctx)
-check("claim_rewards Flow：mail 步骤回调已注册（失败原因不再是「回调不存在」）",
-      "回调不存在" not in res.message, res.message)
-check("claim_rewards Flow：确实执行到 mail 回调（报的是找不到信封入口，而不是 YAML 没加载）",
-      "找不到信封入口" in res.message or "menu_btn_mail" in res.message,
-      res.message)
+check("claim_rewards Flow 全流程可跑：所有 call 回调已注册（不报「回调不存在」）→ done",
+      "回调不存在" not in res.message and res.verb.value == "done",
+      f"{res.verb} {res.message} stats={res.stats}")
+check("claim_rewards Flow：邮件/活跃步骤都执行并记录统计（没领到不假称领取成功）",
+      "点击失败" in str(res.stats.get("邮件")) and "0 次" in str(res.stats.get("活跃")),
+      str(res.stats))
 
 # ════════════════════════════════════════════════════════════════════════
 print()
