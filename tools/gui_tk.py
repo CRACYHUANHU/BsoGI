@@ -179,6 +179,12 @@ TASK_GLYPHS: dict[str, str] = {
     "order_board": "☰", "combat": "✦", "bridge": "⇄", "example": "✎",
 }
 
+#: 独立任务卡片「首字圆形徽章」的配色（按任务顺序循环取）
+TASK_BADGE_COLORS: tuple[str, ...] = (
+    "#4f8cff", "#43c58a", "#f5a623", "#9b6dff", "#ff6b81",
+    "#2ec4b6", "#5c7cfa", "#e67e22", "#16a085", "#8e44ad",
+)
+
 
 def param_specs_for(name: str, cfg: Optional[dict] = None,
                     registry: Optional[dict] = None) -> list[ParamSpec]:
@@ -648,6 +654,11 @@ class AppFrame(ttk.Frame):
         self._drag_name: Optional[str] = None
         self._trigger_entries: list[dict] = []
         self._trigger_rows: list[dict] = []
+        # 独立任务页：卡片列表（隐藏 Treeview 仅作兼容 / 选中态后备）
+        self._task_cards: dict[str, dict] = {}
+        self._task_cards_expanded: set[str] = set()
+        self._task_selected: Optional[str] = None
+        self._task_buttons: dict[str, Any] = {}
         self._task_dialog = None
         self._task_dialog_state: Optional[dict] = None
         self.pipeline_app = None
@@ -962,7 +973,7 @@ class AppFrame(ttk.Frame):
                           bg=NAV, fg=DIM, hover='#e6e9f0', active='#e6e9f0', radius=10,
                           padx=12, pady=9, font=(FONT, 10), width=158, height=40)
             b.pack(fill='x'); self._nav_buttons[key] = b
-        # 左下角信息区（照 BetterGI 的样式：名称 / 版本 / 链接，小字贴底）
+        # 左下角信息区（参考同类工具的样式：名称 / 版本 / 链接，小字贴底）
         foot = tk.Frame(nav, bg=NAV); foot.pack(side='bottom', fill='x', padx=18, pady=(0, 14))
         self._label(foot, 'BsoGI 助手', 9, TEXT, bold=True, anchor='w').pack(fill='x')
         self._label(foot, 'v1.0 · Beta', 8, '#9aa3b2', anchor='w').pack(fill='x')
@@ -1260,10 +1271,7 @@ class AppFrame(ttk.Frame):
         self._log(f'已保存 {name}: {shown[:180]}')
         if 'enabled' in coerced and hasattr(self, 'tree'):
             try:
-                vals = list(self.tree.item(name, 'values'))
-                if len(vals) > 1:
-                    vals[1] = '是' if coerced['enabled'] else '否'
-                    self.tree.item(name, values=vals)
+                self._sync_task_enabled(name, bool(coerced['enabled']))
             except Exception:  # noqa: BLE001  树里可能没有这个任务
                 pass
         if rebuild and hasattr(self, '_pipeline_cards_frame'):
@@ -1883,11 +1891,16 @@ class AppFrame(ttk.Frame):
     def _open_task_config_dialog(self, name=None):
         """打开某个任务的参数配置弹窗（独立任务页「配置」按钮 / 列表双击）。"""
         if name is None:
-            sel = self.tree.selection() if hasattr(self, 'tree') else ()
-            if not sel:
-                self._log('先在任务列表里选一个任务，再点「配置」')
+            sel = ()
+            if hasattr(self, 'tree'):
+                try:
+                    sel = self.tree.selection()
+                except Exception:  # noqa: BLE001
+                    sel = ()
+            name = sel[0] if sel else getattr(self, '_task_selected', None)
+            if not name:
+                self._log('先点一下任务卡片选中它，再点「配置」')
                 return None
-            name = sel[0]
         try:
             registry = task_registry()
         except Exception:  # noqa: BLE001
@@ -2150,40 +2163,234 @@ class AppFrame(ttk.Frame):
         t.tag_configure('ok', foreground=GREEN); t.tag_configure('err', foreground='#ff8a80')
         return t
 
+    # ══ 独立任务：卡片列表（图标徽章 + 标题 + 说明 + 启用开关 + ▶ 启动 + 箭头展开配置）══
     def _build_tasks(self, parent):
-        head = self._section(parent, '独立任务', '任务列表与运行记录', top=18)
+        head = tk.Frame(parent, bg=BG); head.pack(fill='x', padx=24, pady=(18, 4))
+        self._label(head, '独立任务', 16, TEXT, bold=True).pack(anchor='w')
+        self._label(head, '每张卡片可单独启用 / 立即启动；点右侧箭头展开「配置」打开参数弹窗；'
+                           '启用状态写回 configs/tasks/<name>.yaml', 10, DIM).pack(anchor='w', pady=(3, 0))
+
+        # 兼容旧接口：Treeview 只作为数据 / 选中态的隐藏后备，不再显示在页面上
         cols = ('label', 'enabled', 'state', 'next', 'count', 'last')
-        self.tree = ttk.Treeview(head, columns=cols, show='headings', height=8)
+        self.tree = ttk.Treeview(parent, columns=cols, show='headings', height=8)
         for c, t, w in (('label', '任务', 180), ('enabled', '启用', 60), ('state', '状态', 70),
                         ('next', '下次', 80), ('count', '已跑', 50), ('last', '上次结果', 360)):
             self.tree.heading(c, text=t); self.tree.column(c, width=w, anchor='w')
-        self.tree.pack(fill='x', padx=18, pady=12)
-        pane = ttk.PanedWindow(parent, orient='vertical'); pane.pack(fill='both', expand=True, padx=24)
+        # 故意不 pack：页面上显示的是卡片列表，不是表格
+
+        pane = ttk.PanedWindow(parent, orient='vertical')
+        pane.pack(fill='both', expand=True, padx=24, pady=(6, 0))
+        cards_wrap = tk.Frame(pane, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        pane.add(cards_wrap, weight=3)
+        self._task_cards_canvas, self._task_cards_frame = self._scroll_area(cards_wrap, bg=CARD)
         hist = tk.LabelFrame(pane, text='运行记录', bg=CARD, fg=DIM, bd=0)
         pane.add(hist, weight=2)
-        self.txt_hist = self._text(hist, height=8); hs = ttk.Scrollbar(hist, orient='vertical', command=self.txt_hist.yview)
-        self.txt_hist.configure(yscrollcommand=hs.set); self.txt_hist.pack(side='left', fill='both', expand=True); hs.pack(side='right', fill='y')
+        self.txt_hist = self._text(hist, height=6)
+        hs = ttk.Scrollbar(hist, orient='vertical', command=self.txt_hist.yview)
+        self.txt_hist.configure(yscrollcommand=hs.set)
+        self.txt_hist.pack(side='left', fill='both', expand=True); hs.pack(side='right', fill='y')
+
         row = tk.Frame(parent, bg=BG); row.pack(fill='x', padx=24, pady=10)
+        self._task_buttons = {}
         for text, fn in [('启用/禁用', self._toggle_task), ('立即跑一次', self._run_task_now),
                          ('配置', self._open_task_config_dialog),
                          ('刷新', self._reload_tasks),
                          ('刷新记录', self._refresh_history), ('生成桌面快捷方式', self._make_shortcut)]:
-            self._btn(row, text=text, command=fn, padx=11, pady=6).pack(side='left', padx=(0, 6))
-        # 双击任务也能打开参数配置
-        try:
-            self.tree.bind('<Double-1>', lambda e: self._open_task_config_dialog())
-        except Exception:  # noqa: BLE001
-            pass
-        # 启动时就把任务列表填上（之前只有点「刷新」才填，所以页面是空的）
+            b = self._btn(row, text=text, command=fn, padx=11, pady=6)
+            b.pack(side='left', padx=(0, 6))
+            self._task_buttons[text] = b
+        # 启动时就把卡片列表填上
         try:
             self._reload_tasks()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            self._log(f'任务列表加载失败: {e}')
         # 启动后也把游戏内叠加层挂上（不用等「启动游戏」）
         try:
             self.master.after(1500, self._attach_overlay)
         except Exception:  # noqa: BLE001
             pass
+
+    def _task_enabled_from_cfg(self, name, cls=None):
+        """卡片 / 列表显示用：读 configs/tasks/<name>.yaml 的 enabled（优先于 default_enabled）。"""
+        try:
+            cfg = load_task_cfg_for(name, self.config_dir)
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        if 'enabled' in cfg:
+            return bool(cfg['enabled'])
+        if cls is None:
+            cls = task_registry().get(name)
+        return bool(getattr(cls, 'default_enabled', False)) if cls else False
+
+    def _build_task_badge(self, parent, label, color):
+        """首字圆形徽章：圆底 + 任务标题第一个字。"""
+        c = tk.Canvas(parent, width=40, height=40, bg=CARD, highlightthickness=0, bd=0)
+        c.create_oval(2, 2, 38, 38, fill=color, outline='')
+        ch = (str(label or '?').strip() or '?')[:1]
+        c.create_text(20, 20, text=ch, fill='white', font=(FONT, 13, 'bold'))
+        return c
+
+    def _rebuild_task_cards(self, registry=None):
+        """重建独立任务页的卡片列表（任务顺序 = 注册表顺序）。"""
+        frame = getattr(self, '_task_cards_frame', None)
+        if frame is None:
+            return
+        for w in frame.winfo_children():
+            w.destroy()
+        self._task_cards = {}
+        if registry is None:
+            try:
+                registry = task_registry()
+            except Exception:  # noqa: BLE001
+                registry = {}
+        if not registry:
+            tk.Label(frame, text='没有加载到任务。', bg=CARD, fg=DIM,
+                     font=(FONT, 9)).pack(anchor='w', padx=12, pady=12)
+            return
+        for i, (name, cls) in enumerate(registry.items()):
+            self._build_task_card(name, cls, i)
+        self._update_task_selection()
+
+    def _build_task_card(self, name, cls, index):
+        color = TASK_BADGE_COLORS[index % len(TASK_BADGE_COLORS)]
+        card = tk.Frame(self._task_cards_frame, bg=CARD, highlightbackground=BORDER,
+                        highlightthickness=1)
+        card.pack(fill='x', padx=6, pady=5)
+        top = tk.Frame(card, bg=CARD); top.pack(fill='x', padx=10, pady=8)
+        badge = self._build_task_badge(top, cls.label, color)
+        badge.pack(side='left', padx=(0, 10))
+        mid = tk.Frame(top, bg=CARD); mid.pack(side='left', fill='x', expand=True)
+        title_row = tk.Frame(mid, bg=CARD); title_row.pack(fill='x')
+        title = tk.Label(title_row, text=cls.label, bg=CARD, fg=TEXT,
+                         font=(FONT, 11, 'bold'), anchor='w')
+        title.pack(side='left')
+        tk.Label(title_row, text=name, bg=CARD, fg=DIM, font=(FONT, 8)).pack(
+            side='left', padx=(8, 0))
+        desc = tk.Label(mid, text=cls.description, bg=CARD, fg=DIM, font=(FONT, 9),
+                        anchor='w')
+        desc.pack(fill='x', pady=(1, 0))
+
+        right = tk.Frame(top, bg=CARD); right.pack(side='right')
+        enabled = self._task_enabled_from_cfg(name, cls)
+        var = tk.BooleanVar(value=enabled)
+        chk = tk.Checkbutton(right, text='启用', variable=var, bg=CARD, fg=TEXT,
+                             activebackground=CARD, selectcolor=CARD, font=(FONT, 9),
+                             command=lambda n=name, v=var: self._set_task_enabled(n, v.get()))
+        chk.pack(side='left', padx=(0, 6))
+        run_btn = self._btn(right, text='▶ 启动', command=lambda n=name: self._run_task_now(n),
+                            bg=BLUE, fg='white', hover='#669dff', active=BLUE,
+                            radius=10, padx=12, pady=6)
+        run_btn.pack(side='left', padx=(0, 4))
+        open_now = name in self._task_cards_expanded
+        arrow = self._btn(right, text='▾' if open_now else '▸',
+                          command=lambda n=name: self._toggle_task_card(n),
+                          bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE,
+                          radius=10, padx=8, pady=6)
+        arrow.pack(side='left')
+
+        body = tk.Frame(card, bg=CARD)
+        line = tk.Frame(body, bg=CARD); line.pack(fill='x', padx=10, pady=(0, 8))
+        cfg_btn = self._btn(line, text='⚙ 配置',
+                            command=lambda n=name: self._open_task_config_dialog(n),
+                            bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE,
+                            radius=10, padx=12, pady=6)
+        cfg_btn.pack(side='left')
+        tk.Label(line, text=f'参数保存在 configs/tasks/{name}.yaml，'
+                            '也可以点卡片上的「启用」开关直接启用 / 停用',
+                 bg=CARD, fg=DIM, font=(FONT, 8)).pack(side='left', padx=(10, 0))
+        if open_now:
+            body.pack(fill='x')
+
+        # 点卡片任意位置 = 选中（底部「启用/禁用」「立即跑一次」「配置」对选中任务生效）
+        for w in (card, top, badge, mid, title_row, title, desc, right):
+            w.bind('<Button-1>', lambda e, n=name: self._select_task(n), add='+')
+        self._task_cards[name] = {
+            'card': card, 'top': top, 'badge': badge, 'title': title, 'desc': desc,
+            'var': var, 'check': chk, 'run_btn': run_btn, 'arrow': arrow,
+            'body': body, 'config_btn': cfg_btn, 'open': open_now, 'name': name,
+        }
+
+    def _select_task(self, name):
+        if name not in getattr(self, '_task_cards', {}):
+            return
+        self._task_selected = name
+        try:
+            self.tree.selection_set(name)
+        except Exception:  # noqa: BLE001
+            pass
+        self._update_task_selection()
+
+    def _update_task_selection(self):
+        for name, info in getattr(self, '_task_cards', {}).items():
+            try:
+                info['card'].configure(
+                    highlightbackground=BLUE if name == self._task_selected else BORDER,
+                    highlightthickness=2 if name == self._task_selected else 1)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _toggle_task_card(self, name):
+        info = self._task_cards.get(name)
+        if not info:
+            return
+        info['open'] = not info['open']
+        if info['open']:
+            self._task_cards_expanded.add(name)
+            info['body'].pack(fill='x')
+            try:
+                info['arrow'].configure(text='▾')
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            self._task_cards_expanded.discard(name)
+            info['body'].pack_forget()
+            try:
+                info['arrow'].configure(text='▸')
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _set_task_enabled(self, name, value):
+        """卡片开关 / 底部「启用/禁用」共用：写回 configs/tasks/<name>.yaml 并同步各处显示。"""
+        value = bool(value)
+        try:
+            d = load_task_cfg_for(name, self.config_dir)
+            d['enabled'] = value
+            save_task_cfg_for(name, d, self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'写配置失败: {e}')
+            return False
+        self._sync_task_enabled(name, value)
+        try:
+            cls = task_registry().get(name)
+            label = getattr(cls, 'label', name)
+            self._log(f"{label} → {'启用' if value else '停用'}")
+        except Exception:  # noqa: BLE001
+            pass
+        # 一条龙右栏的参数卡片也同步显示 enabled
+        if hasattr(self, '_pipeline_cards_frame'):
+            try:
+                self._rebuild_pipeline_cards()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def _sync_task_enabled(self, name, value):
+        """不碰 YAML，只把隐藏 Treeview / 卡片开关同步成 value。"""
+        value = bool(value)
+        try:
+            vals = list(self.tree.item(name, 'values'))
+            if len(vals) > 1:
+                vals[1] = '是' if value else '否'
+                self.tree.item(name, values=vals)
+        except Exception:  # noqa: BLE001
+            pass
+        info = getattr(self, '_task_cards', {}).get(name)
+        if info is not None:
+            try:
+                if bool(info['var'].get()) != value:
+                    info['var'].set(value)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _build_log(self, parent):
         head = self._section(parent, '运行日志', '实时输出', top=18)
@@ -2274,22 +2481,30 @@ class AppFrame(ttk.Frame):
         self.txt_status.configure(state='normal'); self.txt_status.delete('1.0', 'end'); self.txt_status.insert('1.0', text); self.txt_status.configure(state='disabled')
 
     def _reload_tasks(self):
-        for iid in self.tree.get_children(): self.tree.delete(iid)
+        """刷新独立任务：隐藏 Treeview（兼容）+ 卡片列表。enabled 读 YAML，读不到才退回 default_enabled。"""
         try:
-            from bso_gi.tasks.registry import all_tasks
-            for name, cls in all_tasks().items():
-                enabled = cls.default_enabled
-                try:
-                    import yaml as _yaml
-                    _p = os.path.join(ROOT, 'configs', 'tasks', name + '.yaml')
-                    if os.path.exists(_p):
-                        _d = _yaml.safe_load(open(_p, encoding='utf-8')) or {}
-                        if 'enabled' in _d:
-                            enabled = bool(_d['enabled'])
-                except Exception:  # noqa: BLE001
-                    pass
-                self.tree.insert('', 'end', iid=name, values=(cls.label, '是' if enabled else '否', '就绪', '-', 0, cls.description[:90]))
-        except Exception as e: self._log(f'任务加载失败: {e}')
+            for iid in self.tree.get_children():
+                self.tree.delete(iid)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            registry = task_registry()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'任务加载失败: {e}')
+            registry = {}
+        for name, cls in registry.items():
+            enabled = self._task_enabled_from_cfg(name, cls)
+            try:
+                self.tree.insert('', 'end', iid=name, values=(
+                    cls.label, '是' if enabled else '否', '就绪', '-', 0, cls.description[:90]))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            if self._task_selected and self.tree.exists(self._task_selected):
+                self.tree.selection_set(self._task_selected)
+        except Exception:  # noqa: BLE001
+            pass
+        self._rebuild_task_cards(registry)
 
     def _refresh_history(self):
         try:
@@ -2331,26 +2546,39 @@ class AppFrame(ttk.Frame):
     def _record(self): self._log('录制请运行 tools/record.py')
     def _replay_latest(self): self._run_tool('replay.py', os.path.join(ROOT, 'logs', 'flow.json'), '--yes')
     def _make_shortcut(self): self._run_tool('make_shortcut.py')
+    def _selected_task_name(self):
+        """当前选中的任务：优先隐藏 Treeview 的选中项（兼容旧调用），再退回卡片选中项。"""
+        if hasattr(self, 'tree'):
+            try:
+                sel = self.tree.selection()
+                if sel:
+                    self._task_selected = sel[0]
+                    return sel[0]
+            except Exception:  # noqa: BLE001
+                pass
+        return getattr(self, '_task_selected', None)
+
     def _toggle_task(self):
-        sel = self.tree.selection()
-        if not sel: return
-        iid = sel[0]; cur = list(self.tree.item(iid, 'values')); cur[1] = '否' if cur[1] == '是' else '是'; self.tree.item(iid, values=cur)
+        name = self._selected_task_name()
+        if not name:
+            self._log('先点一下任务卡片选中它（或直接点卡片上的「启用」开关）')
+            return
+        cls = task_registry().get(name)
+        cur = self._task_enabled_from_cfg(name, cls)
+        self._set_task_enabled(name, not cur)
+
+    def _run_task_now(self, name=None):
+        """立即跑一次。name 为空时用当前选中的任务（卡片上的「▶ 启动」会直接传 name）。"""
+        if name is None:
+            name = self._selected_task_name()
+        if not name:
+            self._log('先选中一个任务（或直接点卡片上的「▶ 启动」）')
+            return
         try:
-            d = load_task_cfg_for(str(iid), self.config_dir)
-            d['enabled'] = (cur[1] == '是')
-            save_task_cfg_for(str(iid), d, self.config_dir)
-            self._log(f'{cur[0]} → {"启用" if cur[1] == "是" else "停用"}')
-            # 一条龙右栏的参数卡片也同步显示 enabled
-            if hasattr(self, '_pipeline_cards_frame'):
-                self._rebuild_pipeline_cards()
-        except Exception as e:
-            self._log(f'写配置失败: {e}')
-    def _run_task_now(self):
-        sel = self.tree.selection()
-        if not sel: return
-        name = sel[0]
-        cur = list(self.tree.item(name, 'values'))
-        label = cur[0] if cur else name
+            cls = task_registry().get(name)
+            label = getattr(cls, 'label', None) or name
+        except Exception:  # noqa: BLE001
+            label = name
         self._log(f'立即运行：{label}')
         try:
             if getattr(self, '_overlay', None) is not None:

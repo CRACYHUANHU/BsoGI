@@ -284,6 +284,101 @@ if "order_board" in app2.tree.get_children():
 else:
     check("独立任务列表有 order_board", False, str(app2.tree.get_children()))
 
+# ── 独立任务页：卡片列表（替代 Treeview 表格）──────────────────────────
+print("\n独立任务卡片")
+_cards = getattr(app2, "_task_cards", {})
+_registry = gui_tk.task_registry()
+check("独立任务页是卡片列表（每任务一张卡）",
+      bool(_cards) and list(_cards.keys()) == list(_registry.keys()), str(list(_cards.keys())))
+_card_keys = ("badge", "title", "desc", "var", "check", "run_btn", "arrow", "body", "config_btn")
+check("卡片有徽章 / 标题 / 说明 / 启用开关 / ▶ 启动 / 箭头 / 配置按钮",
+      bool(_cards) and all(all(k in c for k in _card_keys) for c in _cards.values()),
+      str([n for n, c in _cards.items() if not all(k in c for k in _card_keys)]))
+_mismatch = []
+for _n, _cls in _registry.items():
+    _cfg = gui_tk.load_task_cfg_for(_n, tmp_cfg)
+    _exp = bool(_cfg.get("enabled", getattr(_cls, "default_enabled", False)))
+    if _n in _cards and bool(_cards[_n]["var"].get()) != _exp:
+        _mismatch.append((_n, bool(_cards[_n]["var"].get()), _exp))
+check("卡片启用开关 = configs/tasks/*.yaml 的 enabled（不读 default_enabled）",
+      not _mismatch, str(_mismatch))
+check("daily_commission 配置 false（default_enabled=true）→ 卡片显示关闭",
+      "daily_commission" in _cards and _cards["daily_commission"]["var"].get() is False)
+
+if "combat" in _cards:
+    _before = gui_tk.load_task_cfg_for("combat", tmp_cfg).get("enabled")
+    _cards["combat"]["check"].invoke()
+    root2.update_idletasks()
+    _after = gui_tk.load_task_cfg_for("combat", tmp_cfg).get("enabled")
+    _tree_val = list(app2.tree.item("combat", "values"))[1] if app2.tree.exists("combat") else None
+    check("卡片启用开关写回 configs/tasks/combat.yaml",
+          _before is False and _after is True and _cards["combat"]["var"].get() is True
+          and _tree_val == "是",
+          f"before={_before} after={_after} var={_cards['combat']['var'].get()} tree={_tree_val}")
+    _cards["combat"]["check"].invoke()
+    root2.update_idletasks()
+    check("卡片启用开关再点一次恢复 false",
+          gui_tk.load_task_cfg_for("combat", tmp_cfg).get("enabled") is False)
+else:
+    check("卡片列表包含 combat", False, str(list(_cards)))
+
+app2._toggle_task_card("home_base")
+root2.update_idletasks()
+check("卡片箭头展开出配置区",
+      _cards["home_base"]["open"] and _cards["home_base"]["body"].winfo_manager() == "pack")
+_cfg_btn = _cards["home_base"].get("config_btn")
+try:
+    if hasattr(_cfg_btn, "invoke"):
+        _cfg_btn.invoke()
+    else:
+        _cfg_btn._command()
+    root2.update_idletasks()
+    _st = app2._task_dialog_state or {}
+    check("展开的「配置」按钮打开参数弹窗", _st.get("name") == "home_base", str(_st.get("name")))
+    if getattr(app2, "_task_dialog", None) is not None:
+        app2._task_dialog.destroy()
+except Exception as _e:  # noqa: BLE001
+    check("展开的「配置」按钮打开参数弹窗", False, repr(_e))
+app2._toggle_task_card("home_base")
+root2.update_idletasks()
+check("卡片箭头可以收起",
+      not _cards["home_base"]["open"] and _cards["home_base"]["body"].winfo_manager() == "")
+
+_called = []
+_orig_run = app2._run_task_now
+app2._run_task_now = lambda name=None: _called.append(name)
+try:
+    _rb = _cards["home_base"]["run_btn"]
+    if hasattr(_rb, "invoke"):
+        _rb.invoke()
+    else:
+        _rb._command()
+finally:
+    app2._run_task_now = _orig_run
+check("卡片 ▶ 启动 走 _run_task_now(name)", _called == ["home_base"], str(_called))
+
+app2._select_task("claim_rewards")
+root2.update_idletasks()
+check("点击卡片选中（隐藏 Treeview 同步）",
+      app2._selected_task_name() == "claim_rewards"
+      and tuple(app2.tree.selection()) == ("claim_rewards",),
+      f"{app2._selected_task_name()} {app2.tree.selection()}")
+_rw_before = gui_tk.load_task_cfg_for("claim_rewards", tmp_cfg).get("enabled")
+app2._toggle_task()   # 底部「启用/禁用」
+_rw_after = gui_tk.load_task_cfg_for("claim_rewards", tmp_cfg).get("enabled")
+check("底部「启用/禁用」切换选中任务并写回 YAML",
+      _rw_before is True and _rw_after is False
+      and _cards["claim_rewards"]["var"].get() is False,
+      f"{_rw_before}->{_rw_after} var={_cards['claim_rewards']['var'].get()}")
+app2._toggle_task()
+check("再点一次恢复启用", gui_tk.load_task_cfg_for("claim_rewards", tmp_cfg).get("enabled") is True)
+
+_btn_names = set(getattr(app2, "_task_buttons", {}).keys())
+check("底部 6 个按钮都在",
+      {"启用/禁用", "立即跑一次", "配置", "刷新", "刷新记录", "生成桌面快捷方式"} <= _btn_names,
+      str(sorted(_btn_names)))
+check("运行记录文本框还在", hasattr(app2, "txt_hist"))
+
 # ── 实时触发页 ────────────────────────────────────────────────────────
 _entries = app2._trigger_entries
 check("实时触发页列出现有触发器（两种文件 / 列表与映射写法）",
