@@ -327,7 +327,10 @@ class AppFrame(ttk.Frame):
         for k, b in self._nav_buttons.items():
             b.configure(bg='#dce6fa' if k == key else NAV, fg=TEXT if k == key else DIM)
         # 首页用白色底，其它页面保持深色（左侧导航始终黑色）
-        for k, f in self._pages.items():
+        # 注意：_pages 里还有 task/tool 两个别名指向同一 Frame；这里只遍历正经 8 个 key，
+        # 否则别名会把刚 pack 出来的页面又 pack_forget 掉（表现为整页空白）。
+        for k in ('home', 'trigger', 'tasks', 'pipeline', 'tools', 'log', 'status', 'settings'):
+            f = self._pages[k]
             f.configure(bg='#ffffff' if k == 'home' else BG)
             f.pack(fill='both', expand=True) if k == key else f.pack_forget()
 
