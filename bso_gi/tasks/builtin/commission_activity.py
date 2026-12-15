@@ -585,7 +585,7 @@ class CommissionActivityTask(Task):
         self._wait_until(
             ctx,
             lambda: self._has_text_box(ctx, ROW_REGION, (self.target,)) is not None,
-            min(3.0, max(0.1, self.open_timeout)))
+            min(15.0, max(0.1, self.open_timeout)))
         # 有 OCR 时必须真的看到目标条目才点；同级的「管管奇波，救救草药」不选
         box = self._has_text_box(ctx, ROW_REGION, (self.target,))
         if box is None:
