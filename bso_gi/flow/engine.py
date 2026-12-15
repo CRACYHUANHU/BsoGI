@@ -467,30 +467,31 @@ class FlowRunner:
 
     def _fallback_try(self, ctx: Any, cfg: Mapping[str, Any], esc_in_wait: int) -> str:
         """目标一直没出现时的兜底轮：popup_close 模板 → ESC → 点空白。返回做了什么。"""
-        template = str(cfg.get("template") or "popup_close")
-        spec: dict[str, Any] = {
-            "type": "template", "name": template,
-            "threshold": float(cfg.get("threshold", 0.82)),
-        }
-        if cfg.get("region") is not None:
-            spec["region"] = cfg["region"]
-        frame = _fresh_frame(ctx)
-        hit = self._recognize(ctx, spec, frame)
-        if hit.ok and hit.center is not None:
-            x, y = hit.center
-            self._log(ctx, "action",
-                      "[兜底] 目标没出现，尝试关弹窗 → 点到 %s (%d,%d)", template, x, y)
-            try:
-                ctx.click(x, y)
-            except Exception as e:  # noqa: BLE001
-                self._log(ctx, "warn", "[兜底] 点 %s 失败: %s", template, e)
-                return "click_failed"
-            try:
-                ctx.sleep(float(cfg.get("wait", self.flow.nudge.get("wait", 0.3)) or 0.3))
-            except Exception:  # noqa: BLE001
-                pass
-            _safe_invalidate(ctx)
-            return "template"
+        template = str(cfg.get("template") or "")
+        if template:
+            spec: dict[str, Any] = {
+                "type": "template", "name": template,
+                "threshold": float(cfg.get("threshold", 0.82)),
+            }
+            if cfg.get("region") is not None:
+                spec["region"] = cfg["region"]
+            frame = _fresh_frame(ctx)
+            hit = self._recognize(ctx, spec, frame)
+            if hit.ok and hit.center is not None:
+                x, y = hit.center
+                self._log(ctx, "action",
+                          "[兜底] 目标没出现，尝试关弹窗 → 点到 %s (%d,%d)", template, x, y)
+                try:
+                    ctx.click(x, y)
+                except Exception as e:  # noqa: BLE001
+                    self._log(ctx, "warn", "[兜底] 点 %s 失败: %s", template, e)
+                    return "click_failed"
+                try:
+                    ctx.sleep(float(cfg.get("wait", self.flow.nudge.get("wait", 0.3)) or 0.3))
+                except Exception:  # noqa: BLE001
+                    pass
+                _safe_invalidate(ctx)
+                return "template"
         esc_max = int(cfg.get("esc_max", 2) or 0)
         esc_total = int(cfg.get("esc_total", 4) or 0)
         if esc_in_wait < esc_max and self._fallback_esc_used < esc_total:
@@ -797,6 +798,19 @@ class FlowRunner:
         r = int(step.retry) if getattr(step, "retry", 0) else self.default_retry
         return 1 + max(0, r)
 
+    def _emit_recognition(self, ctx: Any, step_id: str, phase: str, hit: Hit) -> None:
+        """可选识别可视化钩子：把命中结果（框/文字/分数/中心）交给 Overlay 绘制。"""
+        cb = getattr(ctx, "on_recognition", None) or getattr(ctx, "recognition_sink", None)
+        if not callable(cb) or not getattr(hit, "ok", False):
+            return
+        try:
+            cb({"flow": getattr(self.flow, "name", ""), "step": step_id, "phase": phase,
+                "kind": getattr(hit, "kind", ""), "desc": getattr(hit, "desc", ""),
+                "box": getattr(hit, "box", None), "center": getattr(hit, "center", None),
+                "text": getattr(hit, "text", ""), "score": getattr(hit, "score", None)})
+        except Exception:  # noqa: BLE001
+            pass
+
     def _save_fail_frame(self, ctx: Any, step_id: str) -> None:
         """失败/没命中时把 fresh frame 存进 logs/frames（名字带流程名与步骤），便于重裁模板。"""
         try:
@@ -863,6 +877,7 @@ class FlowRunner:
                     continue
                 return StepOutcome(False, last_err)
             self._log(ctx, "info", "[流] 命中 %s: %s", step.id, hit.desc)
+            self._emit_recognition(ctx, step.id, "recognize", hit)
             act_out = self._do_action(ctx, step, hit)
             if not act_out.ok:
                 last_err = act_out.message or "动作失败"
@@ -896,6 +911,7 @@ class FlowRunner:
                     self._save_fail_frame(ctx, step.id)
                     return StepOutcome(False, last_err, value=act_out.value)
                 self._log(ctx, "info", "[确认] 点%s → 看到%s", step.id, exp.desc)
+                self._emit_recognition(ctx, step.id, "expect", exp)
             else:
                 self._log(ctx, "info", "[流] 步骤 %s 完成：%s", step.id,
                           act_out.message or hit.desc)

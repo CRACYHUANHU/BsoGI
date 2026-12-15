@@ -1,12 +1,11 @@
-# 领取邮件 + 活跃结算 —— Flow 流程
+# 领取邮件 —— Flow 流程（用户要求：暂时不进活动，只领邮件）
 #
-# 文字按钮优先 OCR（读「活跃 / 全部领取 / 日常活跃」→ 点文字框中心），模板只做兜底；
-# 图标入口（信封 menu_btn_mail）用模板。
-# 页面跳转都给 20-30s（加载动画/弹窗由 interrupts + 兜底 ESC 处理）。
+# 文字按钮优先 OCR（「全部领取」），信封图标 menu_btn_mail 用模板。
+# 页面跳转给 20-30s（加载/弹窗由 interrupts + 兜底 ESC 处理）。
 name: claim_rewards
-description: ESC 菜单 → 邮件全部领取 → 活跃奖励逐个领取 → 回主界面
-done_message: 领取流程完成
-fail_prefix: 领取流程未完成：
+description: ESC 菜单 → 邮件全部领取 → 回菜单
+done_message: 邮件领取完成
+fail_prefix: 邮件领取未完成：
 defer_seconds: 1800
 defaults:
   timeout: 20.0
@@ -40,35 +39,3 @@ steps:
     expect: {type: template, name: menu_btn_mail, threshold: 0.82}
     timeout: 20.0
     stats_key: 邮件
-
-  - id: open_activity
-    recognize:
-      type: any
-      of:
-        - {type: ocr_text, keywords: ["活跃"], region: [1280, 20, 600, 140], min_conf: 0.35}
-        - {type: template, name: menu_btn_activity, threshold: 0.82}
-    action: {type: click}
-    expect:
-      type: any
-      of:
-        - {type: ocr_text, keywords: ["日常活跃", "周常活跃"], region: [690, 8, 570, 76],
-           min_conf: 0.4}
-        - {type: template, name: activity_page, threshold: 0.82}
-    timeout: 30.0
-
-  - id: claim_activity
-    recognize:
-      type: any
-      of:
-        - {type: ocr_text, keywords: ["日常活跃", "周常活跃"], region: [690, 8, 570, 76],
-           min_conf: 0.4}
-        - {type: template, name: activity_page, threshold: 0.82}
-    action: {type: call, name: claim_activity}
-    expect:
-      type: any
-      of:
-        - {type: ocr_text, keywords: ["家园中枢", "离开家园"], region: [1500, 650, 420, 220],
-           min_conf: 0.4}
-        - {type: template, name: hud_minimap, threshold: 0.80, region: [0, 0, 280, 220]}
-    timeout: 20.0
-    stats_key: 活跃

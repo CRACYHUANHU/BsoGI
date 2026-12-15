@@ -19,7 +19,10 @@ fallback:
   esc_max: 2
   esc_total: 4
   timeout_add: 4.5
-  template: popup_close
+  # 不再默认点 popup_close：它匹配通用右上角 X（ESC 菜单/出售页/信件都命中），
+  # 实机会把正常页面关掉（02:22 日志连续点到 (1865,47)）；已知弹窗交给 interrupts 识别后关，
+  # 未知弹窗用 ESC / 点空白。需要时可在具体 flow 里显式配置 template: popup_close。
+  template: ""
 
 interrupts:
   - id: home_level_up

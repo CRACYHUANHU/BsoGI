@@ -44,6 +44,9 @@ class Overlay:
         self.game_hwnd = int(game_hwnd)
         self._lines = list(lines or ["BsoGI · 就绪"])
         self._win: tk.Toplevel | None = None
+        self._mark_win: tk.Toplevel | None = None
+        self._mark_canvas: tk.Canvas | None = None
+        self._boxes: list[dict] = []
         self._jobs: list[str] = []
         self._visible = True
         self._create()
@@ -135,6 +138,85 @@ class Overlay:
         except Exception:  # noqa: BLE001
             pass
         self._job = self.root.after(300, self._follow)
+
+    # ── 识别框（参考 BetterGI 的识别结果可视化行为：透明、点击穿透、框+文字） ──
+    def set_recognition_boxes(self, boxes: list[dict] | None):
+        """画识别框：boxes=[{box:[x,y,w,h] 或 center:[x,y], text/desc, score, kind}]。
+
+        坐标按 1920x1080 参考画面给出，按游戏窗口客户区缩放；独立透明点击穿透窗口，
+        不阻挡游戏输入。外部未调用时不创建，不影响原文字 HUD。
+        """
+        self._boxes = list(boxes or [])
+        self._ensure_mark_window()
+        self._draw_marks()
+
+    def _ensure_mark_window(self):
+        if self._mark_win is not None:
+            return
+        w = tk.Toplevel(self.root)
+        w.overrideredirect(True)
+        w.configure(bg="#010203")
+        w.attributes("-topmost", True)
+        try:
+            w.attributes("-transparentcolor", "#010203")
+        except tk.TclError:
+            pass
+        c = tk.Canvas(w, bg="#010203", highlightthickness=0)
+        c.pack(fill="both", expand=True)
+        self._mark_win = w
+        self._mark_canvas = c
+        w.update_idletasks()
+        hwnd = w.winfo_id()
+        try:
+            parent = u.GetParent(hwnd)
+            if parent:
+                hwnd = parent
+        except Exception:  # noqa: BLE001
+            pass
+        ex = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        u.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                         ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                         | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+        self._mark_hwnd = hwnd
+
+    def _draw_marks(self):
+        c = self._mark_canvas
+        if c is None or self._win is None:
+            return
+        try:
+            rect = wt.RECT()
+            u.GetClientRect(self.game_hwnd, ctypes.byref(rect))
+            cw, ch = max(1, rect.right), max(1, rect.bottom)
+            # 游戏窗口客户区在屏幕上的位置
+            pt = wt.POINT(0, 0)
+            u.ClientToScreen(self.game_hwnd, ctypes.byref(pt))
+            c.delete("all")
+            sx, sy = cw / 1920.0, ch / 1080.0
+            for b in self._boxes:
+                box = b.get("box")
+                if box and len(box) >= 4:
+                    x, y, bw, bh = [float(v) for v in box[:4]]
+                elif b.get("center"):
+                    cx0, cy0 = b["center"]
+                    x, y, bw, bh = cx0 - 12, cy0 - 12, 24, 24
+                else:
+                    continue
+                x1, y1 = x * sx, y * sy
+                x2, y2 = (x + bw) * sx, (y + bh) * sy
+                color = "#ff3b30" if b.get("phase") == "recognize" else "#34c759"
+                c.create_rectangle(x1, y1, x2, y2, outline=color, width=2)
+                label = str(b.get("text") or b.get("desc") or b.get("kind") or "")
+                if b.get("score") is not None:
+                    label += f" {float(b['score']):.2f}"
+                if label:
+                    c.create_text(x1 + 2, max(2, y1 - 10), anchor="sw", fill=color,
+                                  text=label[:40], font=("Microsoft YaHei UI", 8))
+            self._mark_win.geometry(f"{cw}x{ch}+{pt.x}+{pt.y}")
+            self._mark_win.deiconify()
+            u.SetWindowPos(getattr(self, "_mark_hwnd", 0), -1, 0, 0, 0, 0,
+                           SWP_NOZORDER | SWP_NOACTIVATE)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ── 开关 ────────────────────────────────────────────────────────────
     def set_visible(self, visible: bool):

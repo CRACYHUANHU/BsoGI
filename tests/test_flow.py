@@ -756,6 +756,24 @@ check("_common.yaml 自动合并：所有流程带 interrupts（家园等级提�
 check("_common.yaml 自动合并：nudge 开启 + blank_point=(960,900)",
       bool(sample.nudge.get("enabled")) and sample.nudge.get("max_times", 0) >= 1
       and tuple(sample.blank_point) == (960, 900), f"{sample.nudge} {sample.blank_point}")
+check("_common 通用兜底不再默认点 popup_close（避免误关页面右上角 X）",
+      bool(sample.fallback.get("enabled")) and not sample.fallback.get("template"),
+      str(sample.fallback))
+
+print("\nflow：识别结果钩子（Overlay 识别框数据）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.add_template("hook_src", (12, 34), 0.95)
+_records = []
+ctx.on_recognition = _records.append
+flow = flow_from_dict({"name": "t_hook", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+                       "steps": [{"id": "hook", "recognize": {"type": "template", "name": "hook_src"},
+                                  "action": {"type": "none"}}]})
+res = run_flow(ctx, flow)
+check("recognize 命中时发布识别钩子（flow/step/phase/center/score）",
+      res.verb is Verb.DONE and _records and _records[0].get("flow") == "t_hook"
+      and _records[0].get("phase") == "recognize" and tuple(_records[0].get("center")) == (12, 34),
+      str(_records[:2]))
 
 print("\nflow：home_base 样板流程等价性（全部走模板/OCR + 回调）")
 print("-" * 58)

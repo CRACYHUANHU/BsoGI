@@ -329,7 +329,7 @@ check("claim_rewards.run（Flow）：打不开 ESC 菜单 → defer，不假 don
       f"presses={presses(ctx)} verb={res.verb} msg={res.message}")
 check("claim_rewards.run：没有 hotkey 直调、失败步骤统计为 ×",
       all(e[0] != "hotkey" for e in ctx.input.events)
-      and res.stats.get("邮件") == "×" and res.stats.get("活跃") == "×",
+      and res.stats.get("邮件") == "×" and "活跃" not in res.stats,
       str(res.stats))
 
 # 奖励弹窗：只点 OCR 命中的提示文字中心（不再点固定 (960,900)），并确认弹窗消失
@@ -353,14 +353,14 @@ check("claim_rewards 关奖励弹窗：点 OCR 文字框中心 (940,575)，不�
 # Flow YAML 的 call 名称必须能在回调表里找到（之前 claim_mail_flow 漏注册导致 mail 步直接 defer）
 # 这里用「所有入口模板都在」的假 ctx 走完整条 Flow：open_menu → open_mail → claim_mail →
 # open_activity → claim_activity → 回大世界；FakeCtx.find 永远 None，所以领取动作会报点击失败但流程本身跑通。
-ctx = FakeCtx(found={"menu_btn_mail", "mail_claim_all", "menu_btn_activity",
-                     "activity_page", "hud_minimap"})
+ctx = FakeCtx(found={"menu_btn_mail", "mail_claim_all"})
 res = ClaimRewardsTask({}).run(ctx)
-check("claim_rewards Flow 全流程可跑：所有 call 回调已注册（不报「回调不存在」）→ done",
+check("claim_rewards Flow（只领邮件）：所有 call 回调已注册（不报「回调不存在」）→ done",
       "回调不存在" not in res.message and res.verb.value == "done",
       f"{res.verb} {res.message} stats={res.stats}")
-check("claim_rewards Flow：邮件/活跃步骤都执行并记录统计（没领到不假称领取成功）",
-      "点击失败" in str(res.stats.get("邮件")) and "0 次" in str(res.stats.get("活跃")),
+check("claim_rewards Flow：只做邮件（没有活跃步骤/活跃统计），没领到不假称领取成功",
+      "点击失败" in str(res.stats.get("邮件")) and "活跃" not in res.stats
+      and "活跃" not in res.message,
       str(res.stats))
 
 # ════════════════════════════════════════════════════════════════════════

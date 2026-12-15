@@ -25,8 +25,8 @@ REWARD_TEXTS = ("点击下方空白处关闭", "获得", "恭喜获得")
 
 class ClaimRewardsTask(Task):
     name = "claim_rewards"
-    label = "领取邮件活跃"
-    description = "邮件全部领取 / 每日活跃奖励领取"
+    label = "领取邮件"
+    description = "邮件全部领取（暂时不进活动页）"
     default_interval = 4 * 3600
     default_enabled = True
 

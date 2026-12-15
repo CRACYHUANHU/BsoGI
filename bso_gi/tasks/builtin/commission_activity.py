@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import os
 import time
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from ..base import Task, TaskContext, TaskResult, Verb
@@ -518,10 +519,27 @@ class CommissionActivityTask(Task):
                          DIFFICULTY_TEMPLATE)
             ctx.sleep(self.poll_interval)
         if m is None:
-            ctx.log.warn("[没找到] 难度 %s 按钮，取消选择（不盲点）", self.difficulty)
-            return False
-        ctx.log.action("选难度 %s（模板 %.2f）", self.difficulty,
-                       float(getattr(m, "score", 0.0) or 0.0))
+            # 文字/罗马数字按钮 OCR 兜底：难度 II / 难度II / 难度Ⅱ / II / Ⅱ（区域 + 全屏）
+            roman = str(self.difficulty or "II")
+            texts = (f"难度 {roman}", f"难度{roman}", f"难度 {roman.upper()}", f"难度{roman.upper()}",
+                     roman, roman.upper())
+            box = None
+            for region in (DIFFICULTY_REGION, (0, 0, 1920, 1080)):
+                items = self._read_text(ctx, region, min_conf=0.3)
+                box = pick_text_box(items, texts, exclude=("I", "III", "IV", "V", "难度 I", "挑战"))
+                if box is not None:
+                    break
+            if box is not None:
+                cx, cy = box_center(box)
+                ctx.log.action("选难度 %s（模板没命中，OCR 兜底 %d,%d）", self.difficulty, cx, cy)
+                m = SimpleNamespace(score=0.0, center=(cx, cy))
+            else:
+                ctx.log.warn("[没找到] 难度 %s 按钮（模板 %s / OCR 变体都没命中），取消选择（不盲点）",
+                             self.difficulty, DIFFICULTY_TEMPLATE)
+                return False
+        else:
+            ctx.log.action("选难度 %s（模板 %.2f）", self.difficulty,
+                           float(getattr(m, "score", 0.0) or 0.0))
         ctx.click_match(m)
         ctx.sleep(self.click_delay)
         if not self._ocr_available(ctx):
