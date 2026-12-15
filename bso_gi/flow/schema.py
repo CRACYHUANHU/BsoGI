@@ -102,6 +102,8 @@ class Step:
     retry: int = 0
     optional: bool = False
     stats_key: str = ""
+    skip_if: Optional[dict[str, Any]] = None
+    skip_to: str = ""
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Step":
@@ -134,6 +136,9 @@ class Step:
             retry_n = max(0, int(retry))
         except (TypeError, ValueError):
             retry_n = 0
+        skip_if = data.get("skip_if")
+        if isinstance(skip_if, str):
+            skip_if = _parse_recognize_string(skip_if)
         return cls(
             id=sid,
             recognize=dict(rec),
@@ -145,6 +150,8 @@ class Step:
             retry=retry_n,
             optional=bool(data.get("optional", False)),
             stats_key=str(data.get("stats_key", data.get("stats", "")) or ""),
+            skip_if=dict(skip_if) if skip_if is not None else None,
+            skip_to=str(data.get("skip_to") or ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -156,6 +163,9 @@ class Step:
             "retry": self.retry,
             "optional": self.optional,
         }
+        if self.skip_if is not None:
+            out["skip_if"] = dict(self.skip_if)
+            out["skip_to"] = self.skip_to
         if self.expect is not None:
             out["expect"] = dict(self.expect)
         if self.timeout is not None:

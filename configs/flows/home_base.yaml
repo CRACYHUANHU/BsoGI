@@ -357,6 +357,12 @@ steps:
       name: home_collect_all
       threshold: 0.8
       optional: true
+    - type: ocr_text
+      keywords:
+      - 收获箱空空如也
+      - 空空如也
+      - 暂时还没有产物
+      min_conf: 0.3
   action:
     type: click
   expect:
@@ -380,6 +386,17 @@ steps:
   timeout: 15.0
   stats_key: 一键收取
   retry: 2
+  skip_if:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 收获箱空空如也
+      - 空空如也
+      - 暂时还没有产物
+      - 暂时还没有产物哦
+      min_conf: 0.3
+  skip_to: seed_manage
 - id: collect_popup
   recognize:
     type: any

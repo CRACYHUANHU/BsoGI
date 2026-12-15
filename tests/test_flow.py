@@ -800,6 +800,27 @@ try:
 except Exception as _e:  # noqa: BLE001
     check("真实帧颜色回放检查", False, str(_e))
 
+print("\nflow：skip_if 条件跳过（收获箱空空如也 → 不点击等待，直接跳种子管理）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.ocr_items = [FakeText("收获箱空空如也，暂时还没有产物哦", (500, 300, 400, 30))]
+flow = flow_from_dict({
+    "name": "t_skip", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [
+        {"id": "collect", "recognize": {"type": "ocr_text", "keywords": ["一键收取"]},
+         "action": {"type": "click"},
+         "skip_if": {"type": "ocr_text", "keywords": ["收获箱空空如也"], "min_conf": 0.3},
+         "skip_to": "seed_manage"},
+        {"id": "collect_popup", "recognize": {"type": "ocr_text", "keywords": ["获得"]},
+         "action": {"type": "click"}},
+        {"id": "seed_manage", "recognize": {"type": "always"}, "action": {"type": "none"}},
+    ]})
+res = run_flow(ctx, flow)
+check("命中 skip_if → 不点击 collect/collect_popup，直接执行 seed_manage → done",
+      res.verb is Verb.DONE and ctx.clicks == []
+      and any("[跳过] 步骤 collect" in t for _, t in ctx.log.lines),
+      f"{res.verb} clicks={ctx.clicks} logs={log_text(ctx)[-400:]}")
+
 print("\nflow：取消（cancel）/ 复用 TaskContext 状态")
 print("-" * 58)
 print("-" * 58)

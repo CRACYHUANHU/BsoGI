@@ -786,7 +786,7 @@ class CommissionActivityTask(Task):
                 continue
             if any(ex in text for ex in GIVEUP_CONFIRM_EXCLUDE):
                 continue
-            if not any(k in text for k in GIVEUP_CONFIRM_TEXTS):
+            if not (any(k in text for k in GIVEUP_CONFIRM_TEXTS) or text.endswith("认")):
                 continue
             b = getattr(it, "box", None)
             if b is not None and len(b) >= 4:
@@ -850,6 +850,16 @@ class CommissionActivityTask(Task):
                         present = full_present
                     if box is None:
                         box = full_box
+            if box is None and present:
+                # 花体「确认」OCR 读不出（读成 角认/耳消）→ 用「取消」按钮位置：同一行右侧 300px 是确认
+                for _it in items:
+                    _t = self._compact(getattr(_it, "text", "") or "")
+                    _b = getattr(_it, "box", None)
+                    if "取消" in _t and _b is not None and len(_b) >= 4:
+                        box = (int(_b[0] + _b[2] + 200), int(_b[1] + _b[3] // 2 - 25), 260, 50)
+                        ctx.log.info("[确认框] OCR 没读出「确认」，按「取消」位置右移估算确认按钮 (%d,%d)",
+                                     box[0] + box[2] // 2, box[1] + box[3] // 2)
+                        break
             if not present:
                 if clicked > 0:
                     ctx.log.info("[确认框] 已点「确认」，确认框消失")

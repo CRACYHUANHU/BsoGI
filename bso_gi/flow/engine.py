@@ -1130,6 +1130,29 @@ class FlowRunner:
                 return TaskResult.defer(60, msg, reason="cancelled", **stats)
             step = steps[idx]
             steps_run += 1
+            # 条件跳过：命中 skip_if（如收获箱空空如也）→ 不点击/不等待，直接跳到 skip_to
+            if getattr(step, "skip_if", None):
+                try:
+                    sframe = _fresh_frame(ctx)
+                    shit = self._recognize(ctx, step.skip_if, sframe)
+                except Exception:  # noqa: BLE001
+                    shit = Hit.miss("skip_if 识别异常")
+                if shit.ok:
+                    self._log(ctx, "info", "[跳过] 步骤 %s：%s → 跳到 %s",
+                              step.id, shit.desc, step.skip_to or "下一步")
+                    if step.stats_key:
+                        stats[step.stats_key] = "跳过"
+                    executed.append({"id": step.id, "ok": True, "message": "跳过"})
+                    tgt = step.skip_to or ""
+                    if tgt in ("end", "END"):
+                        idx = None
+                    elif tgt:
+                        if tgt not in by_id:
+                            return self._fail(ctx, f"skip_to 指向不存在的步骤: {tgt}", stats)
+                        idx = order[tgt]
+                    else:
+                        idx = idx + 1 if idx + 1 < len(steps) else None
+                    continue
             out = self._run_step(ctx, step)
             executed.append({"id": step.id, "ok": bool(out.ok), "message": out.message})
             if out.ok:

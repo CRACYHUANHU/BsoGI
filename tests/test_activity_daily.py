@@ -1285,6 +1285,46 @@ check("ESC 按了至少 1 次、仍停在大世界、没有盲点任何坐标",
       ctx.input.presses.count(27) >= 1 and ctx.state == "world" and ctx.clicks == [],
       f"presses={ctx.input.presses} state={ctx.state} clicks={ctx.clicks}")
 
+print()
+print("确认框兜底：花体误读 / 取消右移")
+_task = CommissionActivityTask(FAST_CFG)
+_box = _task._pick_giveup_confirm_box([
+    FakeText("取消", (760, 488, 60, 24)),
+    FakeText("角认", (940, 488, 60, 24)),
+])
+check("确认框：OCR 读成「角认」（endsWith 认）也识别为确认按钮",
+      _box is not None and box_center(_box) == (970, 500), repr(_box))
+check("确认框：「耳消」不当作确认（排除；留给右移兜底）",
+      _task._pick_giveup_confirm_box([FakeText("耳消", (940, 488, 60, 24))]) is None)
+ctx = CommissionCtx(state="giveup_dialog", giveup_region_blind=True)
+_done = {"clicked": False}
+_orig_read = ctx.read_text
+
+
+def _fake_read(region, min_conf=0.4):
+    if _done["clicked"]:
+        return []
+    r = tuple(region)
+    if r in (ca.GIVEUP_DIALOG_REGION, ca.GIVEUP_CONFIRM_REGION, ca.GIVEUP_FULLSCREEN_REGION):
+        return [FakeText("是否放弃领取奖励并结算？", (700, 380, 440, 44)),
+                FakeText("取消", (760, 488, 60, 24)),
+                FakeText("耳消", (940, 488, 60, 24))]
+    return _orig_read(region, min_conf)
+
+
+def _fake_click(x, y, button="left", jitter=True):
+    ctx.clicks.append((int(x), int(y)))
+    _done["clicked"] = True
+
+
+ctx.read_text = _fake_read
+ctx.click = _fake_click
+_ok = CommissionActivityTask(FAST_CFG)._confirm_giveup_dialog(ctx)
+check("确认框：OCR 只读「取消」+「耳消」→ 取消按钮右移 200+ 推确认并点击 (1150,500)",
+      _ok is True and (1150, 500) in ctx.clicks
+      and any("右移估算确认按钮" in str(x) for x in ctx.log.lines),
+      f"ok={_ok} clicks={ctx.clicks}")
+
 print("--------------------------------------------------------------")
 if fails == 0:
     print("all ok")
