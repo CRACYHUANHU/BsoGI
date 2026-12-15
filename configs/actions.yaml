@@ -1,0 +1,131 @@
+# 语义动作 → 键位映射（《蓝色星原：旅谣》B 服）
+#
+# 任务/脚本里写动作名（如 actions.press(ctx, "home_hub")），不直接写 VK 码；
+# 游戏改键后只改这个文件，不用改代码。
+#
+# 结构：
+#   schema_version: 1
+#   defaults:
+#     hold: 0.03          # 动作没写 hold 时的默认按住秒数
+#     combo_gap: 0.015    # 组合键：相邻两个键按下的间隔（秒）
+#     sequence_gap: 0.06  # Actions.sequence() 两个动作之间的默认间隔（秒）
+#   actions:
+#     <动作名>:
+#       vk: 27            # 单键：虚拟键码（VK_ESCAPE=27）；和 keys 二选一
+#       keys: [17, 65]    # 组合键：按顺序按下、倒序抬起（Ctrl+A = [17, 65]）
+#       hold: 0.03        # 按住秒数
+#       desc: "..."       # 说明（依据：B 服已确认 / 占位默认未实测）
+#
+# 覆盖规则：
+#   - 只写要改的字段即可：如 `escape: {hold: 0.1}`，其余沿用内置默认；
+#   - 新动作必须写 vk 或 keys；未知字段会原样保留；
+#   - desc 标「B 服已确认」的来自仓库里实机跑过的任务代码/调研文档；
+#     标「占位默认」的是常见键位占位值，没在 B 服逐项实测，改了请顺手改 desc。
+schema_version: 1
+defaults:
+  hold: 0.03
+  combo_gap: 0.015
+  sequence_gap: 0.06
+actions:
+  escape:
+    vk: 27
+    hold: 0.03
+    desc: 返回 / 关闭当前界面（ESC）。B 服已确认：各任务 ctx.key(0x1B)
+  back:
+    vk: 27
+    hold: 0.03
+    desc: 同 escape（返回）。B 服已确认
+  open_menu:
+    vk: 27
+    hold: 0.03
+    desc: 打开菜单（ESC）。B 服已确认：claim_rewards「ESC 开菜单」
+  home_hub:
+    vk: 71
+    hold: 0.03
+    desc: 家园中枢（G）。B 服已确认：home_base.py VK_G=0x47；HOME.md「按 G 打开家园中枢」
+  home_leave:
+    vk: 72
+    hold: 0.03
+    desc: 进入 / 离开家园（H，随后弹确认框）。B 服已确认：home_base.py VK_H=0x48；HOME.md「按 H 进入/离开家园」
+  activity:
+    vk: 116
+    hold: 0.03
+    desc: 活跃奖励页（F5）。B 服已确认：claim_rewards.py「活跃入口…快捷键 F5」
+  enter:
+    vk: 13
+    hold: 0.03
+    desc: 回车（VK_RETURN=13）。键值已确认：hotkey.py enter=0x0D
+  dodge:
+    vk: 16
+    hold: 0.03
+    desc: 闪避（左 Shift）。B 服已确认：combat.py key_dodge=0x10
+  attack:
+    vk: 32
+    hold: 0.03
+    desc: 普通攻击（空格）。B 服已确认：combat.py key_normal_attack=0x20
+  skill_1:
+    vk: 69
+    hold: 0.03
+    desc: 技能 1（E）。B 服已确认：combat.py key_skill_1=0x45
+  skill_2:
+    vk: 81
+    hold: 0.03
+    desc: 技能 2（Q）。B 服已确认：combat.py key_skill_2=0x51
+  select_all:
+    keys:
+    - 17
+    - 65
+    hold: 0.03
+    desc: 全选（Ctrl+A，组合键）。B 服已确认：order_board.py ctx.input.hotkey(VK_CTRL, VK_A)
+  confirm:
+    vk: 13
+    hold: 0.03
+    desc: 确认弹窗（占位默认回车；目前弹窗确认走点击确认按钮，Enter 是否确认未实测）
+  interact:
+    vk: 70
+    hold: 0.03
+    desc: 交互（占位默认 F，未实机确认）
+  sprint:
+    vk: 16
+    hold: 0.03
+    desc: 疾跑（占位默认左 Shift；与 dodge 同键，未实机确认）
+  jump:
+    vk: 32
+    hold: 0.03
+    desc: 跳跃（占位默认空格；导航执行层按空格跳，B 服未单独实测）
+  skill:
+    vk: 69
+    hold: 0.03
+    desc: 技能（占位默认 = skill_1 的 E，按实际键位改）
+  ultimate:
+    vk: 82
+    hold: 0.03
+    desc: 终结技（占位默认 R，未实机确认）
+  switch_char_1:
+    vk: 49
+    hold: 0.03
+    desc: 切换角色 1（占位默认数字键 1，未实机确认）
+  switch_char_2:
+    vk: 50
+    hold: 0.03
+    desc: 切换角色 2（占位默认数字键 2，未实机确认）
+  switch_char_3:
+    vk: 51
+    hold: 0.03
+    desc: 切换角色 3（占位默认数字键 3，未实机确认）
+  switch_char_4:
+    vk: 52
+    hold: 0.03
+    desc: 切换角色 4（占位默认数字键 4，未实机确认）
+  open_map:
+    vk: 77
+    hold: 0.03
+    desc: 打开地图（占位默认 M，未实机确认）
+  open_bag:
+    vk: 66
+    hold: 0.03
+    desc: 打开背包（占位默认 B，未实机确认）
+  tab:
+    vk: 9
+    hold: 0.03
+    desc: Tab 键（占位：只定义键值，具体界面切换用途未确认）
