@@ -962,7 +962,11 @@ class AppFrame(ttk.Frame):
                           bg=NAV, fg=DIM, hover='#e6e9f0', active='#e6e9f0', radius=10,
                           padx=12, pady=9, font=(FONT, 10), width=158, height=40)
             b.pack(fill='x'); self._nav_buttons[key] = b
-        self._label(nav, 'v1.0  ·  Beta', 8, '#9aa3b2').pack(side='bottom', pady=16)
+        # 左下角信息区（照 BetterGI 的样式：名称 / 版本 / 链接，小字贴底）
+        foot = tk.Frame(nav, bg=NAV); foot.pack(side='bottom', fill='x', padx=18, pady=(0, 14))
+        self._label(foot, 'BsoGI 助手', 9, TEXT, bold=True, anchor='w').pack(fill='x')
+        self._label(foot, 'v1.0 · Beta', 8, '#9aa3b2', anchor='w').pack(fill='x')
+        self._label(foot, 'github.com/CRACYHUANHU/BsoGI', 8, '#7f8aa0', anchor='w').pack(fill='x')
 
     def _show_page(self, key):
         for k, b in self._nav_buttons.items():

@@ -67,11 +67,14 @@ class HomeBaseTask(Task):
         ctx.invalidate()
         d["订单看板"] = "✓"
 
-        # ③ 回中枢（ESC ×2）→ 耕作小屋
+        # ③ 回中枢：ESC ×2 → 菜单 → 点菜单底部「家园中枢」→ 2.5s → 耕作小屋
         ctx.key(VK_ESC)
         ctx.sleep(1.2)
         ctx.key(VK_ESC)
         ctx.sleep(1.2)
+        ctx.invalidate()
+        ctx.click(MENU_HUB[0], MENU_HUB[1])
+        ctx.sleep(2.5)
         ctx.invalidate()
         d["耕作小屋"] = "✓" if self._tap(ctx, "home_hub_farm", 3.0) else "×"
 
