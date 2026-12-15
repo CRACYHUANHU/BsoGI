@@ -192,12 +192,27 @@ class OrderBoardTask(Task):
                 return p
         return ""
 
+    def _on_order_board(self, ctx: TaskContext) -> bool:
+        """当前画面是不是订单看板：模板或 OCR 任一确认（不拿单一模板判决）。"""
+        if ctx.has("order_board_title", threshold=0.75):
+            return True
+        try:
+            texts = ctx.read_text((0, 0, 1920, 1080), min_conf=0.3)
+        except Exception:  # noqa: BLE001
+            return False
+        for t in texts:
+            s = str(getattr(t, "text", "") or "")
+            if any(k in s for k in ("订单看板", "订单看扳", "订单看版",
+                                    "订单上限", "提交材料", "总刷新次数")):
+                return True
+        return False
+
     def _cb_ensure_board(self, ctx: TaskContext, step) -> dict:
-        if ctx.has("order_board_title", threshold=0.82):
+        if self._on_order_board(ctx):
             return {"ok": True, "message": "已在订单看板"}
         if not self._goto_hub(ctx):
             return {"ok": False, "message": "不在家园中枢（先进入家园）"}
-        if not ctx.has("order_board_title", threshold=0.82):
+        if not self._on_order_board(ctx):
             clicked = False
             try:
                 clicked = bool(click_if_found(ctx, "home_hub_orders", threshold=0.82))
@@ -208,9 +223,9 @@ class OrderBoardTask(Task):
             if not clicked:
                 return {"ok": False, "message": "找不到订单看板按钮（模板/OCR 都不命中）"}
             ctx.sleep(1.0)
-            if not self._wait_for(ctx, lambda: ctx.has("order_board_title", threshold=0.82), 3.0):
-                return {"ok": False, "message": "没进入订单看板页面（未确认到 order_board_title）"}
-            ctx.log.info("[确认] 点订单看板 → 看到 order_board_title")
+            if not self._wait_for(ctx, lambda: self._on_order_board(ctx), 6.0):
+                return {"ok": False, "message": "没进入订单看板页面（模板/OCR 都没确认到）"}
+            ctx.log.info("[确认] 点订单看板 → 看到订单看板页面")
         return {"ok": True, "message": "已进入订单看板"}
 
     def _cb_process_orders(self, ctx: TaskContext, step) -> dict:
