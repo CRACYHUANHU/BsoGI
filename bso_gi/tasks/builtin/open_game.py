@@ -19,6 +19,8 @@ class OpenGameTask(Task):
     description = "确认游戏进程与窗口就绪；没开就按配置路径拉起"
     default_interval = 3600
     default_enabled = True
+    #: 不需要 App 运行环境（抓图/输入）：没窗口时也要能跑，才能拉起游戏/等窗口
+    needs_window = False
 
     # 你机器上的实际路径，可在 configs/tasks/open_game.yaml 里覆盖
     DEFAULT_LAUNCHER = r"F:\AzurPromilia bilibili\1.0.2.3\launcher.exe"

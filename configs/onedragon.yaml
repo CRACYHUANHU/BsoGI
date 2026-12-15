@@ -1,7 +1,12 @@
-# 一条龙配置（GUI「一条龙」页维护，也可以手改）
+# 一条龙配置 v2（GUI / CLI 维护，也可以手改）
+# schema_version: 2
 # current: 当前使用的配置名
 # configs.<配置名>.order: 任务执行顺序（任务名，来自 bso_gi.tasks.registry）
-# configs.<配置名>.enabled: 这套配置里每个任务是否启用
+# configs.<配置名>.enabled: {任务名: bool} 这套配置里每个任务是否启用
+# configs.<配置名>.params: {任务名: {...}} 一条龙级参数覆写（覆盖 configs/tasks/<任务>.yaml）
+# configs.<配置名>.after_action: 跑完后的动作：""(留空) / stop / wait
+# configs.<配置名>.on_failure: 任务失败策略：continue(默认) / stop
+schema_version: 2
 current: 默认配置
 configs:
   默认配置:
@@ -25,3 +30,6 @@ configs:
       activity_daily: false
       combat: false
       menu_roundtrip: false
+    params: {}
+    after_action: ''
+    on_failure: continue

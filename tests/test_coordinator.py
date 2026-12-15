@@ -24,6 +24,7 @@ import tempdir as _td  # noqa: E402  统一清理
 
 from bso_gi.session import SessionStore  # noqa: E402
 from bso_gi.tasks.base import Task, TaskContext, TaskResult, Verb  # noqa: E402
+from bso_gi.tasks.builtin.open_game import OpenGameTask  # noqa: E402
 from bso_gi.tasks.coordinator import (  # noqa: E402
     TaskCoordinator,
     get_coordinator,
@@ -160,6 +161,70 @@ class Work(Task):
             return self.result
         self.log.append(self.name)
         return TaskResult.done("ok", steps=self.steps)
+
+
+class WindowlessOpenGame(Task):
+    """模拟 open_game：不需要窗口/App 就能跑（按名字 open_game 走无窗口分支）。
+
+    只用 ctx.log / ctx.sleep / ctx.should_stop；可模拟「拉起游戏后窗口出现」。
+    """
+
+    name = "open_game"
+    label = "启动游戏"
+    default_enabled = True
+
+    def __init__(self, win_ref=None, *, launch=True, result=None, on_run=None):
+        super().__init__({})
+        self.win_ref = win_ref
+        self.launch = launch
+        self.result = result
+        self.on_run = on_run
+        self.ran = threading.Event()
+        self.had_capture = None
+        self.had_input = None
+        self.ctx_seen = []
+
+    def run(self, ctx):
+        self.ctx_seen.append(ctx)
+        self.had_capture = ctx.capture is not None
+        self.had_input = ctx.input is not None
+        ctx.log.info("假 open_game: 窗口=%s", bool(self.win_ref and self.win_ref[0]))
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断")
+        ctx.sleep(0.005)
+        if self.on_run is not None:
+            try:
+                self.on_run()
+            except Exception:  # noqa: BLE001
+                pass
+        self.ran.set()
+        if self.result is not None:
+            return self.result
+        if self.win_ref is not None and self.launch:
+            self.win_ref[0] = True
+        return TaskResult.done("已启动")
+
+
+class AttrWindowless(Task):
+    """显式声明 needs_window=False 的任意名字任务（不再靠名字兜底）。"""
+
+    name = "custom_windowless"
+    label = "无窗口任务"
+    default_enabled = True
+    needs_window = False
+
+    def __init__(self, win_ref=None):
+        super().__init__({})
+        self.win_ref = win_ref
+        self.ran = threading.Event()
+        self.had_capture = None
+
+    def run(self, ctx):
+        self.had_capture = ctx.capture is not None
+        self.ran.set()
+        if self.win_ref is not None:
+            self.win_ref[0] = True
+        return TaskResult.done("ok")
 
 
 def make_coord(session, tasks_by_name=None, events=None, provider_tasks=None,
@@ -498,7 +563,147 @@ check("超时记录写 session（reason=timeout / verb=retry / run_id 对得上�
       str(rec11[0] if rec11 else None))
 coord.stop()
 
-# ── 12. 进程级单例 ──────────────────────────────────────────────────
+# ── 12. 没窗口时一条龙：open_game 先跑（不需要 App）→ 后续任务再建 App ──
+print("\n没窗口时一条龙：open_game 不依赖 App")
+check("OpenGameTask 声明 needs_window=False",
+      getattr(OpenGameTask, "needs_window", None) is False)
+check("TaskCoordinator._task_needs_app：open_game 不需要 / 普通任务需要 / 显式属性生效",
+      TaskCoordinator._task_needs_app(WindowlessOpenGame()) is False
+      and TaskCoordinator._task_needs_app(Work("w")) is True
+      and TaskCoordinator._task_needs_app(AttrWindowless()) is False,
+      "needs_window 判断错误")
+
+s12 = SessionStore(path=os.path.join(TMP, "s12.jsonl"), keep=100)
+ev12 = []
+win12 = [False]          # 一开始没有游戏窗口
+observed12 = {}
+open12 = WindowlessOpenGame(win12, on_run=lambda: observed12.update(
+    apps_at_open=len(created12), starts_at_open=(created12[0].start_calls if created12 else 0)))
+after12 = Work("after", steps=1, delay=0.001)
+coord, created12, win = make_coord(s12, {"open_game": open12, "after": after12},
+                                   events=ev12, win_ref=win12)
+jid12 = coord.run_pipeline(["open_game", "after"], source="pipeline", stop_on_failure=True)
+check("没窗口时一条龙仍被受理", jid12 is not None)
+ok12 = coord.wait_idle(5.0)
+check("open_game 在 App 创建之前就跑（没有先 _ensure_app 卡死）",
+      ok12 and open12.ran.is_set() and observed12.get("apps_at_open") == 0
+      and observed12.get("starts_at_open") == 0, str(observed12))
+check("open_game 拿到的是轻量 ctx（capture/input 都为 None，只用 log/sleep/should_stop）",
+      open12.had_capture is False and open12.had_input is False,
+      f"capture={open12.had_capture} input={open12.had_input}")
+check("open_game 把窗口拉起来后，后续任务自动建 App 并执行",
+      after12.done.is_set() and len(created12) == 1 and created12[0].start_calls == 1,
+      f"after={after12.done.is_set()} created={len(created12)} "
+      f"starts={(created12[0].start_calls if created12 else '?')}")
+recs12 = s12.recent(10)
+check("session 记录顺序：open_game:done → after:done",
+      [r.task for r in recs12] == ["open_game", "after"]
+      and [r.verb for r in recs12] == ["done", "done"],
+      str([(r.task, r.verb) for r in recs12]))
+pf12 = [e for e in ev12 if e.kind == "pipeline_finish"]
+check("pipeline_finish 汇总两条都 done",
+      bool(pf12) and [r["task"] for r in pf12[-1].stats.get("results", [])] == ["open_game", "after"]
+      and all(r["verb"] == "done" for r in pf12[-1].stats.get("results", [])),
+      str(pf12[-1].stats if pf12 else None))
+check("没有「运行环境不可用」错误事件",
+      not any(e.kind == "error" and "运行环境" in e.message for e in ev12),
+      str([e.message for e in ev12 if e.kind == "error"]))
+coord.stop()
+
+print("\n没窗口时单跑 open_game：完全不需要 App")
+s13 = SessionStore(path=os.path.join(TMP, "s13.jsonl"), keep=100)
+ev13 = []
+win13 = [False]
+open13 = WindowlessOpenGame(win13, launch=False,
+                            result=TaskResult.defer(60, "找不到游戏可执行文件"))
+coord, created13, win = make_coord(s13, {"open_game": open13}, events=ev13, win_ref=win13)
+rid13 = coord.run("open_game")
+ok13 = coord.wait_idle(5.0)
+recs13 = s13.recent(5)
+check("open_game 能跑完并记录 defer；全程没建 App",
+      ok13 and rid13 is not None and open13.ran.is_set() and len(created13) == 0
+      and len(recs13) == 1 and recs13[0].task == "open_game" and recs13[0].verb == "defer",
+      f"created={len(created13)} recs={[(r.task, r.verb) for r in recs13]}")
+check("没有「运行环境不可用」错误事件",
+      not any(e.kind == "error" and "运行环境" in e.message for e in ev13),
+      str([e.message for e in ev13 if e.kind == "error"]))
+coord.stop()
+
+print("\n没窗口时 open_game 没拉起游戏 + 后续需要窗口的任务")
+s14 = SessionStore(path=os.path.join(TMP, "s14.jsonl"), keep=100)
+ev14 = []
+win14 = [False]
+open14 = WindowlessOpenGame(win14, launch=False, result=TaskResult.defer(60, "没窗口"))
+after14 = Work("after", steps=1, delay=0.001)
+coord, created14, win = make_coord(s14, {"open_game": open14, "after": after14},
+                                   events=ev14, win_ref=win14)
+coord.run_pipeline(["open_game", "after"], source="pipeline", stop_on_failure=True)
+coord.wait_idle(5.0)
+check("stop_on_failure=True：open_game defer 后停，不再建 App/不跑 after",
+      open14.ran.is_set() and not after14.done.is_set() and len(created14) == 0
+      and any(e.kind == "pipeline_finish" and e.stats.get("stopped_early") for e in ev14),
+      f"created={len(created14)} after={after14.done.is_set()}")
+coord.stop()
+
+s15 = SessionStore(path=os.path.join(TMP, "s15.jsonl"), keep=100)
+ev15 = []
+win15 = [False]
+open15 = WindowlessOpenGame(win15, launch=False, result=TaskResult.defer(60, "没窗口"))
+after15 = Work("after", steps=1, delay=0.001)
+coord, created15, win = make_coord(s15, {"open_game": open15, "after": after15},
+                                   events=ev15, win_ref=win15)
+coord.run_pipeline(["open_game", "after"], source="pipeline", stop_on_failure=False)
+coord.wait_idle(5.0)
+recs15 = s15.recent(10)
+check("continue 模式下后续仍没窗口：open_game 已记录，after 不跑，报运行环境错误、不崩",
+      open15.ran.is_set() and not after15.done.is_set()
+      and [r.task for r in recs15] == ["open_game"]
+      and "运行环境" in coord.last_error
+      and any(e.kind == "error" and "运行环境" in e.message for e in ev15),
+      f"last_error={coord.last_error!r} recs={[r.task for r in recs15]}")
+check("continue 模式下仍发 pipeline_finish 并保留 open_game 的结果",
+      any(e.kind == "pipeline_finish"
+          and [r["task"] for r in e.stats.get("results", [])] == ["open_game"]
+          for e in ev15),
+      str([e.stats for e in ev15 if e.kind == "pipeline_finish"]))
+coord.stop()
+
+print("\n有窗口时 open_game + 后续任务行为不变")
+s16 = SessionStore(path=os.path.join(TMP, "s16.jsonl"), keep=100)
+ev16 = []
+win16 = [True]
+open16 = WindowlessOpenGame(win16, launch=False)
+after16 = Work("after", steps=1, delay=0.001)
+coord, created16, win = make_coord(s16, {"open_game": open16, "after": after16},
+                                   events=ev16, win_ref=win16)
+coord.run_pipeline(["open_game", "after"], source="pipeline", stop_on_failure=True)
+coord.wait_idle(5.0)
+recs16 = s16.recent(10)
+check("有窗口时：open_game done → 后续任务用 App 正常执行",
+      open16.ran.is_set() and after16.done.is_set()
+      and [r.task for r in recs16] == ["open_game", "after"]
+      and all(r.verb == "done" for r in recs16)
+      and len(created16) == 1 and created16[0].start_calls == 1,
+      f"created={len(created16)} recs={[(r.task, r.verb) for r in recs16]}")
+coord.stop()
+
+print("\n显式 needs_window=False 的自定义任务名同样免 App")
+s17 = SessionStore(path=os.path.join(TMP, "s17.jsonl"), keep=100)
+ev17 = []
+win17 = [False]
+attr17 = AttrWindowless(win17)
+after17 = Work("after", steps=1, delay=0.001)
+coord, created17, win = make_coord(s17, {"custom_windowless": attr17, "after": after17},
+                                   events=ev17, win_ref=win17)
+coord.run_pipeline(["custom_windowless", "after"], source="pipeline", stop_on_failure=True)
+coord.wait_idle(5.0)
+check("needs_window=False 的任务先跑（无 capture），拉起窗口后 after 正常执行",
+      attr17.ran.is_set() and attr17.had_capture is False and after17.done.is_set()
+      and len(created17) == 1 and created17[0].start_calls == 1,
+      f"created={len(created17)} after={after17.done.is_set()}")
+coord.stop()
+
+# ── 13. 进程级单例 ──────────────────────────────────────────────────
 print("\n进程级单例")
 reset_coordinator(shutdown=False)
 c1 = get_coordinator()

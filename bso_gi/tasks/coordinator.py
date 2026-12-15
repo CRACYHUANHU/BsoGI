@@ -41,6 +41,10 @@ from .scheduler import SchedulerEvent, execute_task
 
 log = logging.getLogger(__name__)
 
+#: 不需要游戏窗口 / App 运行环境就能跑的任务（按名字兜底；任务类也可写 ``needs_window = False``）。
+#: ``open_game`` 就是用来拉起游戏 / 等窗口的——没窗口时不能先要求 App，否则一条龙第一步就死。
+_WINDOWLESS_TASK_NAMES = ("open_game",)
+
 
 # ── 默认依赖（测试可注入）────────────────────────────────────────────────────
 def _default_app_factory():
@@ -575,6 +579,41 @@ class TaskCoordinator:
         return app
 
     # ── 执行 ────────────────────────────────────────────────────────────
+    @staticmethod
+    def _task_needs_app(task: Task) -> bool:
+        """任务是否需要 App 运行环境（抓图/输入/窗口）。
+
+        任务类可用属性 ``needs_window = False`` 声明自己不需要窗口（open_game 就是）；
+        没有该属性的旧任务 / 插件按名字兜底（``open_game`` 也不需要）。
+        """
+        flag = getattr(task, "needs_window", None)
+        if flag is not None:
+            return bool(flag)
+        return getattr(task, "name", "") not in _WINDOWLESS_TASK_NAMES
+
+    def _windowless_context(self, run_id: str) -> Any:
+        """给不需要窗口的任务（open_game）造一个轻量 TaskContext：只有 log/sleep/should_stop。
+
+        不依赖 App / 抓图 / 输入；execute_task 仍会正常绑定取消 / 暂停 / 超时 / run_id。
+        """
+        from ..config import AppConfig, TEMPLATE_DIR
+        from ..logger import TaskLogger
+        from .base import TaskContext
+
+        try:
+            config = AppConfig.load()
+        except Exception:  # noqa: BLE001
+            config = None
+        return TaskContext(
+            capture=None,
+            input_=None,
+            config=config,
+            logger=TaskLogger("scheduler"),
+            template_dir=TEMPLATE_DIR,
+            frame_source=None,
+            run_id=run_id,
+        )
+
     def _session_for(self, app: Any) -> Any:
         if self._session_cache is not None:
             return self._session_cache
@@ -701,15 +740,15 @@ class TaskCoordinator:
                     "index": 0, "total": len(job.tasks),
                     "names": [t.name for t in job.tasks], "done": [],
                 }
-        try:
-            app = self._ensure_app()
-        except Exception as e:  # noqa: BLE001
-            msg = str(e) or type(e).__name__
+        # App 运行环境延迟到「第一个需要窗口的任务」再建：
+        # 一条龙第一步是 open_game（拉起游戏/等窗口），它本来就不需要 App。
+        app = None
+
+        def _app_unavailable(err: Exception, task_name: str) -> None:
+            msg = str(err) or type(err).__name__
             with self._cond:
                 self._last_error = f"运行环境启动失败: {msg}"
                 self._bump_locked()
-            if job.kind == "resident" and job.tasks:
-                job.tasks[0].next_run = time.time() + self.resident_retry_delay
             emit_err = True
             if job.kind == "resident":
                 now = time.time()
@@ -719,9 +758,7 @@ class TaskCoordinator:
                         self._resident_err_at = now
             if emit_err:
                 self._emit(SchedulerEvent(
-                    "error", job.tasks[0].name if job.tasks else "",
-                    f"运行环境不可用: {msg}", source=source))
-            return
+                    "error", task_name, f"运行环境不可用: {msg}", source=source))
 
         results: list[tuple[Task, TaskResult]] = []
         stopped_early = False
@@ -744,8 +781,28 @@ class TaskCoordinator:
                 self._current_started_at = started_at
                 self._current_started_mono = time.monotonic()
                 self._bump_locked()
+            needs_app = self._task_needs_app(task)
+            if needs_app and app is None:
+                try:
+                    app = self._ensure_app()
+                except Exception as e:  # noqa: BLE001
+                    if idx == 0:
+                        # 和旧行为一致：第一个任务就需要 App 但窗口不在 → 报错退出本 job
+                        if job.kind == "resident" and job.tasks:
+                            job.tasks[0].next_run = time.time() + self.resident_retry_delay
+                        _app_unavailable(e, task.name)
+                        return
+                    # 前面不需要窗口的任务（如 open_game）已经跑完，但后面需要窗口时仍没有窗口：
+                    # 记错误、保留已完成结果，中止本 job（pipeline 仍会发 pipeline_finish 汇总）
+                    if job.kind == "resident":
+                        task.next_run = time.time() + self.resident_retry_delay
+                    _app_unavailable(e, task.name)
+                    break
             try:
-                ctx = app.new_context(run_id=run_id)
+                if needs_app:
+                    ctx = app.new_context(run_id=run_id)
+                else:
+                    ctx = self._windowless_context(run_id)
             except Exception as e:  # noqa: BLE001
                 with self._cond:
                     self._last_error = f"创建任务上下文失败: {e}"
@@ -759,7 +816,8 @@ class TaskCoordinator:
                 task, ctx, run_id=run_id, source=source,
                 cancel_event=job_cancel, pause_event=self._pause_event,
                 on_event=self._emit,
-                prepare=lambda c=ctx: self._prepare(c),
+                # 无窗口任务（open_game）不跑 back_to_main 之类的界面准备
+                prepare=(lambda c=ctx: self._prepare(c)) if needs_app else None,
             )
             ended_at = time.time()
             if job.kind == "resident":
