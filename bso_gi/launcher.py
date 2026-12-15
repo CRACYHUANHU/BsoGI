@@ -41,6 +41,37 @@ DEFAULT_TIMEOUT = 240.0
 LAUNCHER_WINDOW_WAIT = 20.0
 #: 启动器主窗口标题关键字
 LAUNCHER_TITLE_KEYWORDS: tuple[str, ...] = ("蓝色星原", "AzurPromilia")
+
+
+def _looks_like_launcher_window(api_obj: Any, h: int) -> bool:
+    """判断 h 是不是「启动器主窗口」：标题含关键词 + 客户区够宽 + 进程是 launcher.exe。
+
+    排除助手自己（BsoGI）、对话窗口（DeepSeek Harness，标题里也有「蓝色星原」）等误匹配。
+    """
+    try:
+        t = str(api_obj.get_window_text(h) or "")
+    except Exception:  # noqa: BLE001
+        return False
+    if not any(k in t for k in LAUNCHER_TITLE_KEYWORDS):
+        return False
+    for bad in ("BsoGI", "助手", "DeepSeek", "Harness", "Harness.exe"):
+        if bad in t:
+            return False
+    try:
+        r = api_obj.get_client_rect(h)
+        if getattr(r, "width", 0) <= 500:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        pid = api_obj.get_window_process_id(h)
+        from bso_gi.win32.window import _query_image_name
+        exe = str(_query_image_name(pid) or "").rsplit("\\", 1)[-1].lower()
+        if exe and "launcher" not in exe:
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    return True
 #: 「启动游戏」OCR 关键字
 START_GAME_TEXTS: tuple[str, ...] = ("启动游戏", "啟動遊戲")
 #: 「开始旅程」OCR 关键字（OCR 可能把「开」认成「王」，做模糊匹配）
@@ -383,13 +414,9 @@ def launch_game(
     # 注意：Popen 的 OSError（含 winerror=740 需要提权）原样抛给调用方处理
     _existing = 0
     for _h in api_obj.enum_windows(visible_only=False):
-        _t = api_obj.get_window_text(_h)
-        _ts = str(_t or "")
-        if any(k in _ts for k in LAUNCHER_TITLE_KEYWORDS) and "BsoGI" not in _ts and "助手" not in _ts:
-            _r = api_obj.get_client_rect(_h)
-            if getattr(_r, "width", 0) > 500:
-                _existing = int(_h)
-                break
+        if _looks_like_launcher_window(api_obj, _h):
+            _existing = int(_h)
+            break
     if _existing:
         add(f"已有启动器窗口 0x{_existing:X}（不重复启动启动器）")
         hwnd = _existing
@@ -404,20 +431,16 @@ def launch_game(
     hidden_candidate = 0
     while True:
         for h in api_obj.enum_windows(visible_only=False):
-            t = api_obj.get_window_text(h)
-            _ts2 = str(t or "")
-            if any(k in _ts2 for k in LAUNCHER_TITLE_KEYWORDS) and "BsoGI" not in _ts2 and "助手" not in _ts2:
-                r = api_obj.get_client_rect(h)
-                if getattr(r, "width", 0) > 500:
-                    try:
-                        vis = bool(api_obj.user32.IsWindowVisible(h))
-                    except Exception:  # noqa: BLE001
-                        vis = False
-                    if vis:
-                        hwnd = int(h)
-                        break
-                    if not hidden_candidate:
-                        hidden_candidate = int(h)
+            if _looks_like_launcher_window(api_obj, h):
+                try:
+                    vis = bool(api_obj.user32.IsWindowVisible(h))
+                except Exception:  # noqa: BLE001
+                    vis = False
+                if vis:
+                    hwnd = int(h)
+                    break
+                if not hidden_candidate:
+                    hidden_candidate = int(h)
         if hwnd:
             break
         if mono() >= scan_deadline:
