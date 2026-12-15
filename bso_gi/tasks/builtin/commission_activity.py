@@ -8,6 +8,7 @@
     →「单人挑战」→「开始委托」→ 加载/自动战斗
     → 识别右上角「自动战斗」开关：没开就点开，已经开着不点（亮绿进度弧 = ON）
     →「打开宝箱」弹窗：固定点「不领取结算」（不点「领取结算」/「消耗 3 倍领取」）
+    → 二次确认框「是否放弃领取奖励并结算？」：OCR 找右下的「确认」按钮点它（不点「取消」）
     → MVP/评分页：点右上角「战斗统计」连点几下直到面板关闭/回结算页
     → 结算页点「返回」→ 回大世界。
 
@@ -73,6 +74,13 @@ SETTLE_REGION = (930, 690, 340, 150)
 SETTLE_TEXT_REGION = (960, 690, 270, 140)
 SETTLE_TEXTS = ("不领取结算",)
 SETTLE_FALLBACK = (1051, 760)
+#: 点「不领取结算」后的二次确认框：标题「提示」，正文「是否放弃领取奖励并结算？」，
+#: 按钮「取消」/「确认」（确认在右，绿色勾）。位置按用户手机拍照估算，用 OCR 定位不写死。
+GIVEUP_DIALOG_REGION = (240, 240, 1440, 640)
+GIVEUP_DIALOG_TEXTS = ("是否放弃领取奖励并结算", "是否放弃领取", "放弃领取奖励")
+GIVEUP_CONFIRM_REGION = (900, 480, 860, 400)
+GIVEUP_CONFIRM_TEXTS = ("确认",)
+GIVEUP_CONFIRM_EXCLUDE = ("取消",)
 #: MVP/结算页右上角「战斗统计」& 右下角「返回」
 STATS_BTN_REGION = (1650, 110, 260, 110)
 STATS_TEXT_REGION = (1650, 110, 260, 110)
@@ -194,6 +202,9 @@ class CommissionActivityTask(Task):
         self.min_stats_clicks = int(self.config.get("min_stats_clicks", 2))
         self.stats_click_delay = float(self.config.get("stats_click_delay", 0.9))
         self.stats_fallback_wait = float(self.config.get("stats_fallback_wait", 6.0))
+        # 「不领取结算」后的「是否放弃领取奖励并结算？」确认框
+        self.giveup_timeout = float(self.config.get("giveup_timeout", 12.0))
+        self.giveup_grace = float(self.config.get("giveup_grace", 1.5))
         # 阶段二：奇波对决
         self.match_timeout = float(self.config.get("match_timeout", 120.0))
         self.pvp_enter_timeout = float(self.config.get("pvp_enter_timeout", 60.0))
@@ -532,6 +543,72 @@ class CommissionActivityTask(Task):
             ctx.sleep(self.poll_interval)
         return False
 
+    def _pick_giveup_confirm_box(self, items):
+        """从确认框 OCR 结果里找「确认」按钮（排除「取消」）；优先确认区，其次全框取最右。"""
+        box = pick_text_box(items, GIVEUP_CONFIRM_TEXTS, exclude=GIVEUP_CONFIRM_EXCLUDE)
+        if box is not None:
+            return box
+        cands = []
+        for it in items:
+            text = str(getattr(it, "text", "") or "")
+            if not text or "确认" not in text or "取消" in text:
+                continue
+            b = getattr(it, "box", None)
+            if b is not None and len(b) >= 4:
+                cands.append((int(b[0]), int(b[1]), int(b[2]), int(b[3])))
+            else:
+                try:
+                    cands.append((int(getattr(it, "x", 0)), int(getattr(it, "y", 0)),
+                                  int(getattr(it, "w", 0)), int(getattr(it, "h", 0))))
+                except (TypeError, ValueError):
+                    pass
+        if not cands:
+            return None
+        # 确认在右：取中心 x 最大的那个
+        return max(cands, key=lambda b: b[0] + b[2] // 2)
+
+    def _confirm_giveup_dialog(self, ctx: TaskContext) -> bool:
+        """点「不领取结算」后：OCR 看到「是否放弃领取奖励并结算？」→ 点「确认」（不点取消）。
+
+        对话框居中，确认按钮在右下（用户手机拍照估算，坐标不写死，按 OCR 文字框中心点）。
+        返回 True=已点「确认」且弹窗消失；False=没等到弹窗/没点到（调用方继续后续步骤）。
+        """
+        deadline = time.time() + max(0.1, self.giveup_timeout)
+        clicked = 0
+        absent_since = None
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            items = self._read_text(ctx, GIVEUP_DIALOG_REGION)
+            joined = " ".join(str(getattr(x, "text", "") or "") for x in items)
+            present = any(k in joined for k in GIVEUP_DIALOG_TEXTS)
+            if not present:
+                if clicked > 0:
+                    return True  # 点了确认后弹窗消失
+                if absent_since is None:
+                    absent_since = time.time()
+                elif time.time() - absent_since >= self.giveup_grace:
+                    ctx.log.info("没出现「是否放弃领取奖励并结算？」确认框，继续后续步骤")
+                    return False
+                ctx.sleep(self.poll_interval)
+                continue
+            absent_since = None
+            box = self._pick_giveup_confirm_box(self._read_text(ctx, GIVEUP_CONFIRM_REGION))
+            if box is None:
+                box = self._pick_giveup_confirm_box(items)
+            if box is None:
+                ctx.sleep(self.poll_interval)
+                continue
+            cx, cy = box_center(box)
+            ctx.log.action("确认放弃领取奖励并结算：点「确认」(%d,%d)", cx, cy)
+            ctx.click(cx, cy)
+            clicked += 1
+            ctx.sleep(self.click_delay)
+            if clicked >= 3:
+                ctx.log.warn("「确认」已点 %d 次，确认框仍在（OCR/界面异常）", clicked)
+                return False
+        return clicked > 0
+
     def _wait_stats_and_return(self, ctx: TaskContext) -> bool:
         """结算页：先点「战斗统计」连点几下直到面板关闭/回结算页，再点「返回」。
 
@@ -812,6 +889,10 @@ class CommissionActivityTask(Task):
             return TaskResult.defer(
                 1800, f"战斗/结算超时：{self.battle_timeout:.0f}s 内没等到「打开宝箱 / 不领取结算」")
 
+        # 点「不领取结算」后会出现二次确认框：是否放弃领取奖励并结算？→ 点「确认」
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断")
+        self._confirm_giveup_dialog(ctx)
         ctx.sleep(1.5)
         if not self._wait_stats_and_return(ctx):
             if ctx.should_stop():

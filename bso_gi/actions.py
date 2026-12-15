@@ -541,6 +541,14 @@ class Actions:
             self._chord(tgt, spec.keys, h)
         else:
             tgt.inp.key_press(spec.keys[0], hold=h)
+        try:
+            if spec.is_combo:
+                log.info("动作 %s → 组合键 %s (%.2fs)", action,
+                         "+".join("0x%02X" % k for k in spec.keys), h)
+            else:
+                log.info("动作 %s → vk 0x%02X (%d)", action, spec.keys[0], spec.keys[0])
+        except Exception:  # noqa: BLE001
+            pass
         if tgt.invalidate is not None:
             tgt.invalidate()
 

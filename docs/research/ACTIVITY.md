@@ -108,6 +108,7 @@
 | 63–99s `f_63…f_99` | 自动战斗中；COMBO/伤害；开关一直亮绿（139–189）；f_117 为技能动画（HUD 隐藏、无亮绿 → unknown，不点） | 自动 | 只在 OFF 时点；ON 不点；动画过场不点 |
 | 102–123s `f_102/f_120/f_123` | 目标变「打开宝箱，领取任务奖励」；宝箱图标；开关亮绿 | 自动 | 目标含「打开宝箱」→ phase=cleared，不碰开关 |
 | 126–132s `f_126/f_129/f_132` | 「打开宝箱」弹窗：可能获得的奖励如下(获取宝箱需要消耗 3)；「消耗 3 倍领取」下拉；「不领取结算」(1096,760) 与「领取结算」(1398,760) | 光标悬停后最终点「不领取结算」 | 模板 `settlement_decline`（含 ✗ 图标；f_126 1.0 / f_129 0.998 / f_132 0.899；「领取结算」f_126 0.935 < 阈值 0.94 被排除）；OCR 只认「不领取结算」 |
+| （实机新增，录屏抽帧未拍到） | 点「不领取结算」后弹二次确认框：标题「提示」，正文「是否放弃领取奖励并结算？」，按钮「取消」/「确认」（确认在右，绿色勾） | 用户实机操作：点「确认」 | `_confirm_giveup_dialog`：OCR 区域 (240,240,1440,640) 找「是否放弃领取奖励并结算 / 是否放弃领取 / 放弃领取奖励」→ 在确认区 (900,480,860,400) 找「确认」（排除「取消」；找不到再在全框里取最右的「确认」文字框）→ 点 OCR 中心；位置按手机拍照估算，不写死 |
 | 135–138s `f_135/f_138` | 场地宝箱动画（计时 00:05/00:02；此时开关图标短暂回到 OFF 样 0.876/0.902，亮绿 22） | 等待 | phase=cleared → 不点开关 |
 | 141–147s `f_141/f_144/f_147` | MVP、评分页（63pt）；右上「战斗统计」(1772,157)；f_147 出现 SS 最高 1000 | 点「战斗统计」/等结算 | `_stats_button`：模板 `battle_stats_btn`（f_144 0.906 / f_147 0.941 / f_150 1.0）→ OCR「战斗统计」 |
 | 150s `f_150` | 1000pt SSS；完成委托/360秒/270秒全亮；右上「战斗统计」；右下黄色「返回」(1686,964) | 点「战斗统计」几下直到面板关/回结算页，再点「返回」 | `_wait_stats_and_return`：点战斗统计 → 连点同一位置（至少 2 次、最多 `stats_clicks=4` 次）直到统计按钮与返回按钮都回到画面 → 点返回（模板 `commission_return`，中心 (1689,964)；OCR「返回」） |
@@ -191,6 +192,7 @@
 | 战斗中（自动 ON） | 右上开关「括号+星+亮绿进度弧」；中下「自动战斗中..」；挑战目标仍是战斗文字 | 亮绿像素 ≥ ROI 面积 1.5%（录屏 139–189 px，OFF 0–7）；或 OCR「自动战斗」横幅 → ON（不点） |
 | 战斗结束/宝箱阶段 | 目标「打开宝箱，领取任务奖励」；f_135/138 开关图标回 OFF 样但不再点 | phase=cleared → `_auto_state` 返回 unknown |
 | 打开宝箱弹窗 | 标题「打开宝箱」(423,306)；`可能获得的奖励如下(获取宝箱需要消耗3)`；`消耗 3 倍领取`下拉 (1223,416)；奖励格 72 / 概率 / 1800；按钮「不领取结算」(1096,760)、「领取结算」(1398,760) | 模板 `settlement_decline`（含 ✗ 图标，f_126 1.0 / f_129 0.998 / f_132 0.899；「领取结算」0.935 低于阈值 0.94）；OCR 区域 (960,690,270,140) 只认「不领取结算」；兜底坐标 (1051,760)（模板中心，也在按钮内） |
+| 二次确认框（不领取结算后） | 标题「提示」；正文「是否放弃领取奖励并结算？」；按钮「取消」/「确认」（确认右、绿色勾） | 用户手机拍照 2560×1165 估算 → 1920×1080 下对话框居中、确认在右下（**不写死**）：OCR 对话框区域 (240,240,1440,640) 找正文；确认区 (900,480,860,400) 找「确认」（排除「取消」），找不到就在全框里取中心 x 最大的「确认」；点 OCR 文字框中心。点后复查正文消失；最多点 3 次；没等到确认框（`giveup_grace=1.5s`）就继续后续步骤（兼容旧流程） |
 | 结算页 | 右上「战斗统计」(1772,157)；右下「返回」(1686,964)；1000pt / 完成委托 / 360秒 / 270秒 | 模板 `battle_stats_btn`（f_144 0.906 / f_147 0.941 / f_150 1.0）或 OCR「战斗统计」；模板 `commission_return` 或 OCR「返回」 |
 | 返回后 | 加载 → 危机讨伐列表（f_162/165/180）→ 黑屏 → 大世界（f_189） | `_back_to_world`：`back_to_main(anchor="hud_minimap")` + ESC + OCR 家园中枢/离开家园复核 |
 
@@ -283,6 +285,7 @@
    - 先看「打开宝箱」是否出现（`_settle_button`：模板 `settlement_decline` → OCR 只认「不领取结算」）→ 命中即点，返回；
    - 否则 `_auto_state`：亮绿/横幅 → ON（不点）；战斗 HUD 且无亮绿 → OFF → 点开关 (1868,52)，复核（最多 `max_auto_clicks=4` 次）；目标含「打开宝箱/领取任务奖励」→ cleared → 不碰开关；OCR 不可用/过场用 `battle_auto_off` 模板只在开打后 `auto_window=30s` 内兜底；
    - 还停在单人挑战页（`commission_go` 可见）→ 重试点开始委托（最多 2 次）。
+6.5 `_confirm_giveup_dialog`（超时 `giveup_timeout=12s`，没弹窗宽限 `giveup_grace=1.5s`）：点「不领取结算」后 OCR 对话框区域找「是否放弃领取奖励并结算 / 是否放弃领取 / 放弃领取奖励」→ 在确认区 (900,480,860,400) 找「确认」按钮（排除「取消」；找不到再在全对话框文字框里取中心 x 最大的「确认」）→ 点 OCR 中心 → 等正文消失（点后弹窗消失返回 True）；若 1.5s 内根本没出现确认框 → 记日志继续后续步骤（兼容旧流程）；最多点 3 次仍不消失 → warn 返回 False，继续由 `_wait_stats_and_return` 判定（超时 defer）。
 7. `_wait_stats_and_return`（超时 `return_timeout=45s`）：
    - 统计按钮 `_stats_button`（模板 `battle_stats_btn` → OCR「战斗统计」）；返回按钮 `_return_button`（模板 `commission_return` → OCR「返回」）；
    - 点「战斗统计」→ 统计面板盖住按钮时继续连点同一位置（至少 `min_stats_clicks=2` 次、最多 `stats_clicks=4` 次、间隔 `stats_click_delay=0.9s`）→ 等统计按钮与返回按钮同时回到画面（面板已关/回结算页）→ 点返回；
@@ -305,7 +308,7 @@
     - `with_activity=False` 可关闭阶段三（只跑委托 + 对决，返回旧文案 `活跃流程完成：…`，`crisis=True, pvp=True`）。
 12. 阶段一失败 `defer(1800,…)`；阶段二失败 `defer(1800,"奇波对决未完成（…某一步超时）", crisis=True, pvp=False)`；被停 `defer(60,"被中断",…)`。
 
-配置键（可省略）：`target="被阻截的路线"`、`difficulty="II"`、`difficulty_xy=(90,268)`、`thresholds={}`、`menu_threshold=0.85`、`scales=(0.95,0.98,1.0,1.02,1.05)`、`battle_timeout=300`、`return_timeout=45`、`open_timeout=6.0`、`click_delay=0.9`、`poll_interval=0.8`、`max_auto_clicks=4`、`auto_wait=1.0`、`auto_toggle_click=(1868,52)`、`auto_window=30.0`、`stats_enabled=true`、`stats_clicks=4`、`min_stats_clicks=2`、`stats_click_delay=0.9`、`stats_fallback_wait=6.0`、`match_timeout=120`、`pvp_enter_timeout=60`、`pvp_abandon_timeout=15`、`pvp_end_timeout=30`、`world_timeout=30`、`abandon_pvp=true`、`pvp_pause_click=(1865,45)`、`pvp_abandon_click=(1253,674)`、`with_activity=true`、`activity={}`（给 activity_daily 的覆盖配置，如 `max_claims` / `scroll` / `claim_retries`）。
+配置键（可省略）：`target="被阻截的路线"`、`difficulty="II"`、`difficulty_xy=(90,268)`、`thresholds={}`、`menu_threshold=0.85`、`scales=(0.95,0.98,1.0,1.02,1.05)`、`battle_timeout=300`、`return_timeout=45`、`open_timeout=6.0`、`click_delay=0.9`、`poll_interval=0.8`、`max_auto_clicks=4`、`auto_wait=1.0`、`auto_toggle_click=(1868,52)`、`auto_window=30.0`、`stats_enabled=true`、`stats_clicks=4`、`min_stats_clicks=2`、`stats_click_delay=0.9`、`stats_fallback_wait=6.0`、`giveup_timeout=12.0`、`giveup_grace=1.5`、`match_timeout=120`、`pvp_enter_timeout=60`、`pvp_abandon_timeout=15`、`pvp_end_timeout=30`、`world_timeout=30`、`abandon_pvp=true`、`pvp_pause_click=(1865,45)`、`pvp_abandon_click=(1253,674)`、`with_activity=true`、`activity={}`（给 activity_daily 的覆盖配置，如 `max_claims` / `scroll` / `claim_retries`）。
 
 > 这两个任务**没有**新建 / 修改 `configs/tasks/*.yaml`；注册任务（`bso_gi/tasks/builtin/__init__.py` / `registry`）、`tools/all_checks.py` 登记测试、可选任务配置 yaml 由 lead 完成。
 > **合并后的一条线**：只挂 `commission_activity` 这一个任务（它内部最后调用 `ActivityDailyTask`）；`activity_daily` 仍保留为独立任务，可按需单独调度，但一条龙不需要再排它。
@@ -328,6 +331,7 @@
   - 两阶段完整流程：点击顺序 21 步 = 录屏链路（阶段一 12 步：菜单→星协→危机→难度→条目→单人→开始→自动开关→不领取结算→战斗统计×2→返回；阶段二 9 步：菜单→星协→奇波对决中心→多人对决→练习赛→开始匹配→暂停→放弃对决确认→退出挑战）；ESC 3 次；自动 OFF 点开 1 次；不领取结算 1 次；返回 1 次；战斗统计 2 次（面板开→关→回结算页）；结束状态 world；`crisis=True, pvp=True`；
   - 自动战斗已开着（合成 ON 图）→ 不点开关（`auto_toggled=0`，(1868,52) 不在点击里）；
   - 不领取结算 / 战斗统计 / 返回走 OCR 路径：点 (1095,760) 不是 (1398,760)；统计 (1768,157)×2；返回 (1684,962)；
+  - **不领取结算后的二次确认框**（新增）：OCR 看到「是否放弃领取奖励并结算？」→ 点「确认」(1120,680)，不点「取消」(820,677)；确认后弹窗消失才继续战斗统计；模板路径与 OCR 路径都断言；没有确认框的旧流程（`giveup_dialog=False`）宽限后继续、不卡住、不点确认；
   - OCR 没看到目标条目 → defer「没选到危机讨伐条目」且不点 (326,208)；没有 OCR → defer 且不盲点；
   - 战斗结算超时 defer；阶段一中途被停 defer；阶段二匹配超时 defer 且 `crisis=True, pvp=False`；入口打不开 defer（ESC 重试、只点过委托兜底坐标）。
   - **合并（with_activity=True）**：MergedCtx（CommissionCtx + 内嵌 ActivityCtx 页面状态机）走完整流程 → 在「退出挑战」之后才按 F5；活跃阶段领 2 行日常 + 1 行周常 + 2 个宝箱、关 5 次弹窗、关闭活跃页；stats `{crisis:True, pvp:True, activity_ok:True, daily:2, weekly:1, daily_boxes:1, weekly_boxes:1}`，文案含「活跃一条线完成」+「活跃领取完成」；
@@ -367,6 +371,7 @@
 12. **登录/排队/断线等异常**：两个任务只处理预期界面；未知界面多数会 defer 并留截图，不会乱点。
 13. **合并后的失败语义**：阶段一/阶段二失败仍各自 defer，不会进 F5；仅当委托+对决成功但最后活跃阶段失败时，返回 `defer("委托/对决已完成，但最后 F5 活跃领取未完成：…", crisis=True, pvp=True, activity_ok=False, …)`，调度器重跑时会从委托重新开始（阶段一/二没有幂等跳过逻辑；如需只补活跃，可单独跑 `activity_daily`）。
 14. **活跃页顺序**：严格按「每 tab 先列表逐项领取 → 再盒子」执行（日常：行→盒子；周常：行→盒子）。若用户实际要「日常行→周常行→再盒子」，需要调整 run 顺序（当前按「日常/周常两 tab 同样」理解）。
+15. **「不领取结算」二次确认框**（实机新增）：位置来自用户手机拍照 2560×1165 → 1920×1080 估算，没有截图/模板；当前全 OCR 定位（正文 + 「确认」右按钮，不写死坐标）。实机需确认：OCR 对「是否放弃领取奖励并结算？」整句或「放弃领取奖励」片段的识别率、确认按钮文字是否就是「确认」（若 OCR 把它拆字/认错，可能找不到 → 由 `giveup_timeout` 后走 `_wait_stats_and_return` 超时 defer）；`giveup_grace=1.5s` 是否够对话框弹出；对话框区域 (240,240,1440,640) 与确认区 (900,480,860,400) 是否覆盖实机位置（覆盖不到可调常量/配置）。若之后提供截图，可补 `giveup_confirm.png` 模板与关闭 X 模板。
 
 ---
 

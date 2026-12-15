@@ -290,16 +290,36 @@ class TaskContext:
             x += random.randint(-r, r)
             y += random.randint(-r, r)
         self.input.click(x, y, button)
+        try:
+            self.log.info("点击 (%d,%d) %s", x, y, "左键" if button == "left" else button)
+        except Exception:  # noqa: BLE001
+            pass
         self.invalidate()
         self._actions += 1
         self._maybe_long_pause()
 
     def click_match(self, m, button: str = "left") -> None:
         cx, cy = m.center
-        self.click(cx, cy, button)
+        try:
+            nm = getattr(getattr(m, "spec", None), "name", None) or getattr(m, "name", "") or ""
+        except Exception:  # noqa: BLE001
+            nm = ""
+        self.input.click(cx, cy, button)
+        try:
+            self.log.info("点击模板 %s (%d,%d) %s", nm or "?", cx, cy,
+                          "左键" if button == "left" else button)
+        except Exception:  # noqa: BLE001
+            pass
+        self.invalidate()
+        self._actions += 1
+        self._maybe_long_pause()
 
     def key(self, vk: int) -> None:
         self.input.key_press(vk)
+        try:
+            self.log.info("按键 vk=0x%02X (%d)", vk, vk)
+        except Exception:  # noqa: BLE001
+            pass
         self.invalidate()
         self._actions += 1
 
