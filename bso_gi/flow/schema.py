@@ -20,12 +20,19 @@
         stats_key: 篮1
 
 ``recognize`` 支持：
-- ``{type: template, name, threshold?, region?, scales?}``
+- ``{type: template, name, threshold?, region?, scales?, all_results?}``
+- ``{type: template_all, name, threshold?, region?, max_results?, sort?}``（列表，NMS 去重按分数）
 - ``{type: ocr_text, keywords?|regex?, region?, min_conf?, exclude?}``
+- ``{type: ocr_all, keywords?|regex?, region?, min_conf?, exclude?, sort?: row|score|x}``
+- ``{type: color, region?, hsv_min/hsv_max 或 rgb_mode/rgb/tolerance, min_ratio?, min_area?, max_results?, name?}``
+  （颜色连通域多候选；score=该块占区域像素比，按面积降序）
 - ``{type: state, state|states}``（screen_state 状态名）
 - ``{type: numeric, region?, regex?/pattern?, min?, max?, equals?, min_conf?}``
 - ``{type: any, of: [...]} / {type: all, of: [...]}``（组合）
 - ``{type: always, delay?}``
+
+action click 可用 ``index`` 选列表第 N 个（0 起，负数倒序）；``filter: {region?, exclude?, sort?: y|-y|x|-x}``
+先筛选/排序再取 index。
 
 ``action`` 支持：
 - ``{type: none}``

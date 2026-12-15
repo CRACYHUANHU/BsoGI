@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -39,6 +39,7 @@ class Hit:
     state: str = ""
     value: Optional[float] = None
     raw: Any = None
+    items: list["Hit"] = field(default_factory=list)
 
     @classmethod
     def miss(cls, desc: str) -> "Hit":
@@ -141,11 +142,14 @@ def describe(spec: Optional[Mapping[str, Any]]) -> str:
     if not isinstance(spec, Mapping):
         return str(spec)
     t = str(spec.get("type") or "").strip()
-    if t == "template":
+    if t in ("template", "template_all"):
         nm = spec.get("name", "?")
         th = spec.get("threshold")
-        return f"模板 {nm}" + (f"(阈值 {float(th):.2f})" if th is not None else "")
-    if t == "ocr_text":
+        return (f"模板{'列表' if t == 'template_all' else ''} {nm}"
+                + (f"(阈值 {float(th):.2f})" if th is not None else ""))
+    if t == "color":
+        return f"颜色 {spec.get('name', '')} {spec.get('region', '')} 占比≥{spec.get('min_ratio', 0)}"
+    if t in ("ocr_text", "ocr_all"):
         kws = _keywords(spec.get("keywords"))
         if kws:
             return "OCR「" + "/".join(kws) + "」"
@@ -222,7 +226,15 @@ class FlowRunner:
         t = str(spec.get("type") or "").strip().lower()
         try:
             if t == "template":
+                if spec.get("all_results"):
+                    return self._recognize_template_all(ctx, spec, frame)
                 return self._recognize_template(ctx, spec, frame)
+            if t == "template_all":
+                return self._recognize_template_all(ctx, spec, frame)
+            if t == "ocr_all":
+                return self._recognize_ocr_all(ctx, spec, frame)
+            if t == "color":
+                return self._recognize_color(ctx, spec, frame)
             if t == "ocr_text":
                 items = self._ocr_items(ctx, spec, frame)
                 hit = _match_ocr_text(items, spec)
@@ -268,6 +280,142 @@ class FlowRunner:
             return Hit.miss(f"未知识别类型: {t}")
         except Exception as e:  # noqa: BLE001
             return Hit.miss(f"{describe(spec)} 识别异常: {e}")
+
+    def _recognize_template_all(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        name = str(spec.get("name") or "").strip()
+        if not name:
+            return Hit.miss("模板(缺少 name)")
+        kwargs: dict[str, Any] = {"threshold": float(spec.get("threshold", 0.82))}
+        if spec.get("region") is not None:
+            kwargs["region"] = tuple(int(v) for v in spec["region"])
+        if spec.get("scales") is not None:
+            kwargs["scales"] = tuple(float(v) for v in spec["scales"])
+        limit = max(1, int(spec.get("max_results", spec.get("limit", 10)) or 10))
+        matches = []
+        fn = getattr(ctx, "find_all", None)
+        if callable(fn):
+            try:
+                matches = list(fn(name, limit=limit, **kwargs) or [])
+            except TypeError:
+                try:
+                    matches = list(fn(name, **kwargs) or [])
+                except Exception:  # noqa: BLE001
+                    matches = []
+            except Exception:  # noqa: BLE001
+                matches = []
+        if not matches and frame is not None:
+            try:
+                from ..vision.match import find_all as _find_all
+                tpl = getattr(ctx, "template", None)
+                if callable(tpl):
+                    sp = tpl(name, **kwargs)
+                    matches = list(_find_all(frame, sp, max_results=limit) or [])
+            except Exception:  # noqa: BLE001
+                matches = []
+        items = []
+        for m in matches:
+            center = _center_of(m)
+            box = _box_of(m)
+            score = float(getattr(m, "score", 0.0) or 0.0)
+            if center is None:
+                continue
+            items.append(Hit(ok=True, kind="template", desc=f"模板 {name} ({score:.2f}) @{center[0]},{center[1]}",
+                             center=center, box=box, score=score, raw=m))
+        if not items:
+            return Hit.miss(describe(spec))
+        items.sort(key=lambda h: (-h.score, h.center[1] if h.center else 0,
+                                  h.center[0] if h.center else 0))
+        items = items[:limit]
+        first = items[0]
+        return Hit(ok=True, kind="template_all", desc=f"{name}×{len(items)}（最佳 {first.score:.2f}）",
+                   center=first.center, box=first.box, score=first.score, raw=matches, items=items)
+
+    def _recognize_ocr_all(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        items_raw = self._ocr_items(ctx, spec, frame)
+        min_conf = float(spec.get("min_conf", 0.4))
+        hits: list[Hit] = []
+        for raw in items_raw:
+            try:
+                conf = float(getattr(raw, "confidence", 0.0) or 0.0)
+            except Exception:  # noqa: BLE001
+                conf = 0.0
+            if conf < min_conf:
+                continue
+            one = _match_ocr_text([raw], spec)
+            if one is None or not one.ok:
+                continue
+            one.kind = "ocr_all"
+            hits.append(one)
+        if not hits:
+            return Hit.miss(describe(spec))
+        sort = str(spec.get("sort") or "row")
+        if sort == "score":
+            hits.sort(key=lambda h: -h.score)
+        elif sort == "x":
+            hits.sort(key=lambda h: (h.center[0] if h.center else 0,
+                                     h.center[1] if h.center else 0))
+        else:
+            hits.sort(key=lambda h: (h.center[1] if h.center else 0,
+                                     h.center[0] if h.center else 0))
+        limit = max(1, int(spec.get("max_results", spec.get("limit", 20)) or 20))
+        hits = hits[:limit]
+        first = hits[0]
+        return Hit(ok=True, kind="ocr_all", desc=f"OCR×{len(hits)}（首个 {first.text!r}）",
+                   center=first.center, box=first.box, text=first.text, score=first.score,
+                   raw=items_raw, items=hits)
+
+    def _recognize_color(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        try:
+            from ..vision.color import find_color
+        except Exception as e:  # noqa: BLE001
+            return Hit.miss(f"颜色识别不可用: {e}")
+        if frame is None:
+            return Hit.miss(describe(spec))
+        matches = find_color(frame, spec, max_results=int(spec.get("max_results", 10) or 10))
+        items: list[Hit] = []
+        for m in matches:
+            items.append(Hit(ok=True, kind="color", desc=f"颜色 {m.name} 占比 {m.score:.3f} @{m.center[0]},{m.center[1]}",
+                             center=m.center, box=m.box, score=float(m.score), raw=m))
+        if not items:
+            return Hit.miss(describe(spec))
+        first = items[0]
+        return Hit(ok=True, kind="color", desc=first.desc, center=first.center,
+                   box=first.box, score=first.score, raw=matches, items=items)
+
+    def _pick_action_item(self, hit: Hit, act: Mapping[str, Any]) -> Optional[Hit]:
+        """click 的 index / filter：列表第 N 个；filter 支持 region/region 内、exclude、sort。"""
+        items = list(getattr(hit, "items", []) or [])
+        if not items:
+            return hit
+        flt = act.get("filter") or {}
+        if isinstance(flt, Mapping):
+            region = flt.get("region")
+            if region is not None:
+                rx, ry, rw, rh = [int(v) for v in region]
+                items = [h for h in items if h.center and rx <= h.center[0] <= rx + rw
+                         and ry <= h.center[1] <= ry + rh]
+            excl = flt.get("exclude") or []
+            if isinstance(excl, str):
+                excl = [excl]
+            if excl:
+                items = [h for h in items if not any(str(x) in (h.text or "") for x in excl)]
+            sort = str(flt.get("sort") or "")
+            if sort in ("y", "-y", "x", "-x"):
+                rev = sort.startswith("-")
+                if sort.endswith("y"):
+                    items.sort(key=lambda h: ((h.center[1] if h.center else 0),
+                                              (h.center[0] if h.center else 0)), reverse=rev)
+                else:
+                    items.sort(key=lambda h: ((h.center[0] if h.center else 0),
+                                              (h.center[1] if h.center else 0)), reverse=rev)
+        index = int(act.get("index", 0) or 0)
+        if not items:
+            return None
+        if index < 0:
+            index += len(items)
+        if index < 0 or index >= len(items):
+            return None
+        return items[index]
 
     def _recognize_template(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
         name = str(spec.get("name") or "").strip()
@@ -740,11 +888,14 @@ class FlowRunner:
             if not th.ok:
                 return ActionOutcome(False, f"没找到点击目标 {describe(spec)}")
             center, target_desc = th.center, th.desc
-        # 3) 用 recognize 命中的元素中心
+        # 3) 用 recognize 命中的元素中心（列表结果可按 index/filter 选）
         else:
             if not hit.ok or hit.center is None:
                 return ActionOutcome(False, f"识别结果没有可点击的坐标（{hit.desc}）")
-            center, target_desc = hit.center, hit.desc
+            chosen = self._pick_action_item(hit, act)
+            if chosen is None:
+                return ActionOutcome(False, f"列表结果里没有 index/filter 选中的目标（共 {len(hit.items)} 个）")
+            center, target_desc = chosen.center, chosen.desc
         if center is None:
             return ActionOutcome(False, f"点击目标没有坐标（{target_desc}）")
         button = str(act.get("button") or "left")

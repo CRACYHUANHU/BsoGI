@@ -211,6 +211,42 @@ def milestone_box_lit(image: Any, cx: int, cy: int) -> bool:
         return False
 
 
+def milestone_color_points(image: Any) -> list[tuple[str, int, int, str]]:
+    """颜色识别亮起的活跃度盒子（多结果）：ROI 内高饱和亮色连通域 → 1920 坐标中心。
+
+    OCR 数字读不到或漏读时用它兜底/补全；灰盒（已领/未达成）不是高饱和亮色，不会返回。
+    """
+    if image is None:
+        return []
+    try:
+        h, w = image.shape[:2]
+    except Exception:  # noqa: BLE001
+        return []
+    if w < 100 or h < 100:
+        return []
+    try:
+        from ...vision.color import find_color
+        from ...capture.frame import Frame
+    except Exception:  # noqa: BLE001
+        return []
+    sx, sy = w / 1920.0, h / 1080.0
+    rx, ry, rw, rh = MILESTONE_REGION
+    region = (max(0, int(rx * sx)), max(0, int(ry * sy)),
+              max(1, int(rw * sx)), max(1, int(rh * sy)))
+    min_area = max(4, int(24 * sx * sy))
+    matches = find_color(Frame(image=image), {
+        "region": region, "name": "milestone_lit",
+        "hsv_min": [0, 60, 110], "hsv_max": [180, 255, 255],
+        "min_ratio": 0.0002, "min_area": min_area, "max_results": 8,
+    })
+    out: list[tuple[str, int, int, str]] = []
+    for i, m in enumerate(matches, 1):
+        cx = int(round(m.center[0] / sx))
+        cy = int(round(m.center[1] / sy))
+        out.append((f"色{i}", cx, cy, f"color {m.score:.3f}"))
+    return out
+
+
 def pick_claim_match(matches: Iterable[Any]) -> Optional[Any]:
     """多个「领取」匹配里挑一个：分数最高优先，同分取最上面（y 最小）。"""
     best = None
@@ -504,7 +540,24 @@ class ActivityDailyTask(Task):
             ctx.sleep(self.poll_interval)
             ctx.invalidate()
         if not points:
-            ctx.log.warn("[没找到] 活跃度宝箱数字 OCR（区域 %s），本轮不点宝箱（不盲点）",
+            ctx.log.warn("[没找到] 活跃度宝箱数字 OCR（区域 %s），改用颜色亮/灰识别",
+                         MILESTONE_REGION)
+        # 颜色多结果：亮起的盒子（高饱和）才点；OCR 已读到的按 x 去重补全
+        try:
+            _img0 = self._grab_image(ctx)
+            color_pts = milestone_color_points(_img0)
+            added = []
+            for cp in color_pts:
+                if all(abs(cp[1] - p[1]) > 45 for p in points):
+                    added.append(cp)
+            if added:
+                points = points + added
+                ctx.log.info("[颜色] 活跃度宝箱亮起色块 %d 个（%s）",
+                             len(added), "、".join(f"{c[0]}@{c[1]},{c[2]}" for c in added))
+        except Exception:  # noqa: BLE001
+            pass
+        if not points:
+            ctx.log.warn("[没找到] 活跃度宝箱数字/颜色亮块，本轮不点宝箱（不盲点）",
                          MILESTONE_REGION)
         confirmed = 0
         for num, x, y, source in points:

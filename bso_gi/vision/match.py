@@ -209,8 +209,11 @@ def find_one(frame: Frame, spec: TemplateSpec) -> Optional[Match]:
     return Match(name=spec.name, x=m.x, y=m.y, w=m.w, h=m.h, score=m.score, kind="template")
 
 
-def find_all(frame: Frame, spec: TemplateSpec, limit: int = 10) -> list[Match]:
-    """找出所有匹配位置（NMS 去重，按分数降序）。"""
+def find_all(frame: Frame, spec: TemplateSpec, limit: int = 10,
+             max_results: Optional[int] = None) -> list[Match]:
+    """找出所有匹配位置（NMS 去重，按分数降序）。max_results 为 limit 的别名。"""
+    if max_results is not None:
+        limit = max_results
     res = match_template(
         frame, spec.image(), scales=spec.scales, threshold=spec.threshold,
         region=spec.region, max_results=limit,

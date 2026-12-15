@@ -673,6 +673,112 @@ check("newspaper 中断在 _common 中配置 max_times=10 且关键词含今日�
                          encoding="utf-8").read(),
       "common newspaper interrupt missing")
 
+print("\nflow：多结果 FindAll（template_all / ocr_all）+ click index/filter")
+print("-" * 58)
+
+
+class AllCtx(FakeFlowCtx):
+    def find_all(self, name, **kw):
+        return [
+            SimpleNamespace(name=name, center=(100, 200), box=(90, 190, 20, 20), score=0.90),
+            SimpleNamespace(name=name, center=(300, 200), box=(290, 190, 20, 20), score=0.97),
+            SimpleNamespace(name=name, center=(100, 400), box=(90, 390, 20, 20), score=0.85),
+        ]
+
+
+ctx = AllCtx()
+flow = flow_from_dict({
+    "name": "t_all_tpl", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [{"id": "multi", "recognize": {"type": "template_all", "name": "box", "max_results": 5},
+               "action": {"type": "click", "index": 1}}]})
+res = run_flow(ctx, flow)
+check("template_all 返回全部候选（按分数排序），click index=1 点第二高分 (100,200)",
+      res.verb is Verb.DONE and ctx.clicks == [(100, 200)] and "×3" in log_text(ctx),
+      f"{res.verb} clicks={ctx.clicks}")
+
+ctx = AllCtx()
+flow = flow_from_dict({
+    "name": "t_all_filter", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [{"id": "multi", "recognize": {"type": "template_all", "name": "box"},
+               "action": {"type": "click", "filter": {"sort": "y", "region": [0, 0, 500, 500]},
+                          "index": 0}}]})
+res = run_flow(ctx, flow)
+check("filter sort=y → 取最上面的候选 (100,200)", res.verb is Verb.DONE and ctx.clicks == [(100, 200)],
+      f"{res.verb} clicks={ctx.clicks}")
+
+ctx = FakeFlowCtx()
+ctx.ocr_items = [FakeText("领取", (100, 100, 50, 20)), FakeText("领取", (100, 300, 50, 20)),
+                 FakeText("已领取", (100, 500, 50, 20))]
+flow = flow_from_dict({
+    "name": "t_ocr_all", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [{"id": "rows", "recognize": {"type": "ocr_all", "keywords": ["领取"],
+                                            "exclude": ["已领取"], "sort": "row"},
+               "action": {"type": "click", "index": 1}}]})
+res = run_flow(ctx, flow)
+check("ocr_all 返回全部「领取」并排除「已领取」；按行排序取 index=1 (125,310)",
+      res.verb is Verb.DONE and ctx.clicks == [(125, 310)],
+      f"{res.verb} clicks={ctx.clicks}")
+
+print("\nflow：颜色识别 ColorMatch（HSV/RGB + 占比 + 连通域多候选）")
+print("-" * 58)
+import numpy as np  # noqa: E402
+
+_img = np.zeros((120, 240, 3), dtype=np.uint8)
+_img[20:60, 20:70] = (0, 0, 255)     # 红块 50x40（最大）
+_img[30:55, 140:170] = (0, 0, 255)   # 红块 30x25
+from bso_gi.capture.frame import Frame  # noqa: E402
+from bso_gi.vision.color import find_color  # noqa: E402
+
+
+class ColorCtx(FakeFlowCtx):
+    def __init__(self, image):
+        super().__init__()
+        self._image = image
+
+    def frame(self, force=False):
+        self.frames += 1
+        return SimpleNamespace(image=self._image, offset=(0, 0))
+
+
+_fc = find_color(Frame(image=_img), {"region": [0, 0, 240, 120], "rgb": [255, 0, 0],
+                                     "tolerance": 40, "min_ratio": 0.001, "min_area": 10,
+                                     "max_results": 5})
+check("颜色多候选：两个红块按面积降序返回，score=区域像素占比",
+      len(_fc) == 2 and _fc[0].area > _fc[1].area and _fc[0].score > 0,
+      str([(m.box, round(m.score, 3)) for m in _fc]))
+ctx = ColorCtx(_img)
+flow = flow_from_dict({
+    "name": "t_color", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [{"id": "red", "recognize": {"type": "color", "region": [0, 0, 240, 120],
+                                           "rgb": [255, 0, 0], "tolerance": 40,
+                                           "min_ratio": 0.001, "min_area": 10},
+               "action": {"type": "click", "index": 1}}]})
+res = run_flow(ctx, flow)
+check("color 识别多块后 click index=1 点较小红块中心 (155,42)",
+      res.verb is Verb.DONE and ctx.clicks == [(155, 42)],
+      f"{res.verb} clicks={ctx.clicks} logs={log_text(ctx)[-300:]}")
+_hsv = np.zeros((60, 60, 3), dtype=np.uint8)
+_hsv[10:40, 10:40] = (0, 255, 0)  # BGR 绿
+check("color HSV 模式命中绿色块（min_ratio 过滤）",
+      len(find_color(Frame(image=_hsv), {"region": [0, 0, 60, 60], "hsv_min": [35, 70, 90],
+                                         "hsv_max": [95, 255, 255], "min_ratio": 0.01,
+                                         "min_area": 5})) == 1)
+try:
+    import cv2 as _cv2
+    from bso_gi.tasks.builtin.activity_daily import milestone_box_lit, milestone_color_points
+    _rf = os.path.join(ROOT, "logs", "rec", "v2", "f_0.png")
+    _rimg = _cv2.imread(_rf) if os.path.exists(_rf) else None
+    if _rimg is not None:
+        _lit = [k for k, (x, y) in {"20": (800, 1015), "40": (1016, 1015), "60": (1234, 1015),
+                                     "80": (1439, 1015), "100": (1637, 1015)}.items()
+                if milestone_box_lit(_rimg, x, y)]
+        _cpts = milestone_color_points(_rimg)
+        check("真实帧(v2/f_0)颜色识别能给出亮块候选（多结果）",
+              bool(_lit) and len(_cpts) >= 1,
+              f"lit={_lit} color_pts={_cpts[:3]}")
+except Exception as _e:  # noqa: BLE001
+    check("真实帧颜色回放检查", False, str(_e))
+
 print("\nflow：取消（cancel）/ 复用 TaskContext 状态")
 print("-" * 58)
 print("-" * 58)
