@@ -3338,7 +3338,7 @@ class AppFrame(ttk.Frame):
             try:
                 ov = getattr(self, '_overlay', None)
                 if ov is not None:
-                    self._ov_lines = (getattr(self, '_ov_lines', []) + [msg])[-5:]
+                    self._ov_lines = [str(m)[:36] for m in (getattr(self, '_ov_lines', []) + [msg])[-2:]]
                     ov.set_lines(['BsoGI · 助手'] + self._ov_lines)
             except Exception:  # noqa: BLE001
                 pass

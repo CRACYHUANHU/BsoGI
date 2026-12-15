@@ -58,7 +58,7 @@ class Overlay:
         w.configure(bg="#000000")         # 稍后整体透明
         w.attributes("-topmost", True)
         try:
-            w.attributes("-alpha", 0.85)  # 半透明（原来设 0.0 后面没人改回来 → 永远看不见）
+            w.attributes("-alpha", 0.55)
         except tk.TclError:
             pass
         self._win = w
@@ -66,8 +66,8 @@ class Overlay:
         # 文字：左对齐，带一点阴影才有可读性
         self._label = tk.Label(
             w, text="", bg="#000000", fg="#ffffff",
-            font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
-            padx=10, pady=8)
+            font=("Microsoft YaHei UI", 8), justify="left", anchor="w",
+            padx=8, pady=5)
         self._label.pack(fill="both", expand=True)
 
         # 设置穿透 / 置顶 / 不进任务栏
