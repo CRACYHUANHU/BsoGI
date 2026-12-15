@@ -2588,6 +2588,19 @@ class AppFrame(ttk.Frame):
         if self.core and getattr(self.core, 'scheduler', None):
             self.core.scheduler.run_task_now(name)
         else:
+            # 照 BetterGI：没开游戏就先把游戏拉起来，拉起来后再跑这个任务
+            try:
+                from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
+                if find_game_window(AZUR_PROMILIA) is None:
+                    self._log('没找到游戏窗口 → 先自动拉起游戏')
+                    self._launch_game()
+                    try:
+                        self.master.after(60000, lambda: self._run_task_now(name))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+            except Exception:  # noqa: BLE001
+                pass
             self._start_manage(run_task=name)
     def _start(self):
         if self.worker and self.worker.is_alive(): return
