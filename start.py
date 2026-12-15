@@ -105,5 +105,58 @@ def main() -> int:
     return subprocess.call(cmd, cwd=ROOT)
 
 
+def _frozen_main() -> int:
+    """PyInstaller 冻结入口（BsoGI.exe）：默认直接开 GUI；带子命令时走 CLI。
+
+    - 窗口版（--windowed）下 sys.stdout/stderr 可能是 None：先兜底到 devnull；
+    - 先 ensure_user_data：把 _MEIPASS 的 configs/templates/assets 只补缺失复制到 exe 同级；
+    - 日志写到 exe 同级 logs/（可写数据）；
+    - 默认 GUI；`BsoGI.exe doctor` 等 CLI 子命令仍可用（不依赖外部 Python）。
+    """
+    import io
+
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    from bso_gi.paths import BUNDLE_DIR, LOG_DIR, ensure_user_data
+    from bso_gi.config import ensure_dirs
+
+    try:
+        ensure_user_data()
+    except Exception:  # noqa: BLE001
+        pass
+    ensure_dirs()
+    try:
+        from bso_gi.win32 import api
+
+        api.set_process_dpi_aware()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from bso_gi.logger import setup_logging
+
+        setup_logging(level="INFO", log_dir=LOG_DIR, to_console=False, prefix="BsoGI")
+    except Exception:  # noqa: BLE001
+        pass
+
+    args = [a for a in sys.argv[1:] if a not in ("--windowed", "--noconsole")]
+    if not args or args[0] in ("gui", "--gui"):
+        tools_dir = os.path.join(BUNDLE_DIR, "tools")
+        if os.path.isdir(tools_dir) and tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        from gui_tk import launch  # type: ignore[no-redef]
+
+        return launch()
+    from bso_gi.cli import main as _cli_main
+
+    return _cli_main(args)
+
+
 if __name__ == "__main__":
+    if getattr(sys, "frozen", False):
+        sys.exit(_frozen_main())
     sys.exit(main())

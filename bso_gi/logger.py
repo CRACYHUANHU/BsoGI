@@ -60,9 +60,13 @@ def setup_logging(level: str = "INFO", log_dir: str = "logs", to_console: bool =
     fh._bso_gi = True  # type: ignore[attr-defined]
     root.addHandler(fh)
 
-    if to_console:
+    # PyInstaller --windowed 下 sys.stdout 可能是 None：此时不挂控制台 handler
+    if to_console and getattr(sys, "stdout", None) is not None:
         ch = logging.StreamHandler(sys.stdout)
-        use_color = sys.stdout.isatty() or os.environ.get("TERM") is not None
+        try:
+            use_color = sys.stdout.isatty() or os.environ.get("TERM") is not None
+        except Exception:  # noqa: BLE001
+            use_color = False
         ch.setFormatter(_ColorFormatter(fmt, use_color=use_color))
         ch._bso_gi = True  # type: ignore[attr-defined]
         root.addHandler(ch)

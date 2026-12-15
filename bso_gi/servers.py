@@ -15,8 +15,9 @@ import os
 
 import yaml
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVERS_PATH = os.path.join(ROOT, "configs", "servers.yaml")
+from .paths import CONFIG_DIR, ROOT
+
+SERVERS_PATH = os.path.join(CONFIG_DIR, "servers.yaml")
 
 
 def load_servers() -> dict:

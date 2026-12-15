@@ -58,8 +58,18 @@ class TextResult:
 def find_ppocr_model() -> Optional[str]:
     """找 ppocrv5 模型目录（含 det/rec/cls 的那一级）。"""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        from ..paths import APP_DIR, BUNDLE_DIR
+
+        model_cands = [
+            os.path.join(APP_DIR, "models", "ppocrv5"),      # 外部覆盖（exe 同级 / 源码根）
+            os.path.join(BUNDLE_DIR, "models", "ppocrv5"),   # 打包进 _MEIPASS 的模型
+        ]
+    except Exception:  # noqa: BLE001
+        model_cands = []
     cands = [
         os.environ.get("AP_LITE_OCR_MODEL", ""),
+        *model_cands,
         os.path.join(here, "models", "ppocrv5"),
         r"E:\YanYunHelper\_internal\onnxocr\models\ppocrv5",
         r"F:\BsoGI\Models\ppocrv5",

@@ -10,14 +10,31 @@
 - ``configs/triggers*.yaml``：实时触发器清单（GUI 里可勾选启用，写回 ``enabled``）。
 """
 from __future__ import annotations
-import os, queue, re, subprocess, sys, threading, time, tkinter as tk
+import logging, os, queue, re, subprocess, sys, threading, time, tkinter as tk
 from dataclasses import dataclass
 from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Optional
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-TOOLS = os.path.join(ROOT, "tools")
+_SOURCE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SOURCE_ROOT not in sys.path:
+    sys.path.insert(0, _SOURCE_ROOT)
+# 路径解析：源码=仓库根；冻结 exe=exe 同级（可写）+ _MEIPASS（只读资源，启动时只补缺失复制到 exe 同级）
+from bso_gi.paths import (  # noqa: E402
+    APP_DIR as ROOT,
+    BUNDLE_DIR as _BUNDLE_DIR,
+    CONFIG_DIR as _CONFIG_DIR,
+    LOG_DIR as _LOG_DIR,
+    TEMPLATE_DIR as _TEMPLATE_DIR,
+    TOOLS_DIR as TOOLS,
+    ensure_user_data as _ensure_user_data,
+)
+
+try:
+    _ensure_user_data()
+except Exception:  # noqa: BLE001
+    pass
+if TOOLS not in sys.path:
+    sys.path.insert(0, TOOLS)
 try:
     from gui_widgets import RoundButton
 except Exception:
@@ -55,7 +72,7 @@ except ImportError:  # pragma: no cover
 # ══════════════════════════════════════════════════════════════════════════
 # 配置读写（纯函数，测试可以直接调，不依赖 Tk）
 # ══════════════════════════════════════════════════════════════════════════
-CONFIG_DIR = os.path.join(ROOT, "configs")
+CONFIG_DIR = _CONFIG_DIR
 DEFAULT_DRAGON_CONFIG = "默认配置"
 #: 新建 onedragon.yaml 时的默认任务顺序（registry 里有就按这个排，其余追加在后面）
 DEFAULT_PIPELINE_ORDER = ("open_game", "self_check", "claim_rewards", "daily_commission",
@@ -2955,12 +2972,25 @@ class AppFrame(ttk.Frame):
             self._log(f'叠加层挂载失败: {e}')
 
     def _elevate_and_launch(self, path: str):
-        """非管理员起不了启动器 → 走 start.bat 自动提权（弹一次 UAC，不弹黑框）。"""
+        """非管理员起不了启动器 → 走 start.bat 自动提权（弹一次 UAC，不弹黑框）。
+
+        冻结 exe 没有 start.bat：用 ShellExecuteW(runas) 以管理员重启 exe（不开参数，
+        和源码版 start.bat 无参提权重开 GUI 的做法一致；新窗口里再点启动）。
+        """
         # 重启 / 提权前先把手头有未保存改动的配置落盘
         try:
             _cfg_flush_all()
         except Exception:  # noqa: BLE001
             pass
+        if getattr(sys, 'frozen', False):
+            try:
+                import ctypes
+                rc = ctypes.windll.shell32.ShellExecuteW(
+                    None, "runas", sys.executable, None, ROOT, 1)
+                self._log(f'已请求以管理员身份重新启动（ShellExecuteW={rc}）')
+            except Exception as e2:  # noqa: BLE001
+                self._log(f'提权启动失败: {e2}')
+            return
         bat = os.path.join(ROOT, 'start.bat')
         self._log(f'需要管理员权限启动启动器，正在提权：{bat}')
         try:
@@ -3037,6 +3067,7 @@ class AppFrame(ttk.Frame):
         try:
             self._reload_tasks()
         except Exception as e:  # noqa: BLE001
+            logging.getLogger(__name__).exception('任务列表加载失败: %s', e)
             self._log(f'任务列表加载失败: {e}')
         # 启动后也把游戏内叠加层挂上（不用等「启动游戏」）
         try:
@@ -3330,7 +3361,9 @@ class AppFrame(ttk.Frame):
             pass
         try:
             registry = task_registry()
+            logging.getLogger(__name__).info('任务列表：注册 %d 个任务', len(registry))
         except Exception as e:  # noqa: BLE001
+            logging.getLogger(__name__).exception('任务加载失败: %s', e)
             self._log(f'任务加载失败: {e}')
             registry = {}
         for name, cls in registry.items():
@@ -3347,7 +3380,12 @@ class AppFrame(ttk.Frame):
                 self.tree.selection_set(self._task_selected)
         except Exception:  # noqa: BLE001
             pass
-        self._rebuild_task_cards(registry)
+        try:
+            self._rebuild_task_cards(registry)
+            logging.getLogger(__name__).info('任务卡片：已显示 %d 张', len(self._task_cards))
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).exception('任务卡片加载失败')
+            raise
 
     def _refresh_history(self):
         try:
@@ -3357,6 +3395,11 @@ class AppFrame(ttk.Frame):
             if hasattr(self, 'txt_hist'): self.txt_hist.delete('1.0', 'end'); self.txt_hist.insert('end', f'读取运行记录失败: {e}')
 
     def _run_tool(self, script, *args):
+        if getattr(sys, 'frozen', False):
+            # 打包版没有外部 Python 解释器可跑 tools/*.py；这些按钮在 exe 里提示用源码版/命令行
+            self._log(f'打包版不提供外部工具脚本（需要时请用源码版/命令行）：{script}')
+            return
+
         def work():
             path = os.path.join(TOOLS, script); cmd = [sys.executable, path, *args]
             self._log('$ ' + ' '.join(cmd))

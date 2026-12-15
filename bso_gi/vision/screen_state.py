@@ -58,9 +58,9 @@ if TYPE_CHECKING:  # 只在类型检查时导入，运行时不拉 numpy
 
 log = logging.getLogger(__name__)
 
-#: 项目根目录（bso_gi/vision/screen_state.py → 上三级）
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TEMPLATE_DIR = os.path.join(ROOT, "templates")
+#: 路径：源码 = 仓库根；冻结 = exe 同级（模板已从 _MEIPASS 复制/补全到外部）
+from ..paths import BUNDLE_DIR, ROOT, TEMPLATE_DIR  # noqa: E402
+
 ANCHORS_FILE = os.path.join(TEMPLATE_DIR, "anchors.yaml")
 
 #: anchors.yaml 里没写 scales / threshold 时的默认值（与已采集模板的惯例一致）

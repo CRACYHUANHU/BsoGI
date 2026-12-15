@@ -45,7 +45,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
 
-from .config import CONFIG_DIR, ROOT, read_yaml
+from .config import CONFIG_DIR, LOG_DIR, ROOT, read_yaml
 
 log = logging.getLogger(__name__)
 
@@ -56,7 +56,7 @@ NOTIFY_EVENT_KINDS: tuple[str, ...] = (
     "start", "finish", "timeout", "cancelled", "error",
     "pipeline_finish", "window", "after_action",
 )
-NOTIFY_LOG_PATH = os.path.join(ROOT, "logs", "notify.log")
+NOTIFY_LOG_PATH = os.path.join(LOG_DIR, "notify.log")
 EVENT_KEYS_FIELD = "event"
 
 

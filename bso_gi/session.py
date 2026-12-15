@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional, Sequence
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from .paths import LOG_DIR, ROOT  # 路径解析：源码=仓库根 / 冻结=exe 同级
 
 
 @dataclass
@@ -52,7 +52,7 @@ class SessionStore:
     """会话记录存储（线程安全）。"""
 
     def __init__(self, path: Optional[str] = None, keep: int = 500):
-        self.path = path or os.path.join(ROOT, "logs", "session.jsonl")
+        self.path = path or os.path.join(LOG_DIR, "session.jsonl")
         self.keep = keep
         self._records: list[SessionRecord] = []
         self._lock = threading.RLock()

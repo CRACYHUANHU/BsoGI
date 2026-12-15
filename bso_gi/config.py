@@ -55,11 +55,18 @@ except ImportError:  # pragma: no cover
     yaml = None
 
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_DIR = os.path.join(ROOT, "configs")
-TASK_DIR = os.path.join(CONFIG_DIR, "tasks")
-LOG_DIR = os.path.join(ROOT, "logs")
-TEMPLATE_DIR = os.path.join(ROOT, "templates")
+# 路径统一由 bso_gi.paths 解析：源码运行时 ROOT=仓库根；冻结（PyInstaller one-dir）时
+# ROOT=exe 同级目录（logs/configs/templates/assets 可写），只读资源在 sys._MEIPASS。
+from .paths import (  # noqa: E402
+    APP_DIR,
+    BUNDLE_DIR,
+    CONFIG_DIR,
+    LOG_DIR,
+    ROOT,
+    TASK_DIR,
+    TEMPLATE_DIR,
+    ensure_user_data,
+)
 
 #: 配置结构版本。改动字段语义 / 重命名字段时 +1，并在 AppConfig.from_dict 里加迁移。
 CONFIG_SCHEMA_VERSION = 1
@@ -909,5 +916,10 @@ def save_task_config(name: str, data: dict[str, Any]) -> str:
 
 
 def ensure_dirs() -> None:
+    # 冻结运行时：先把 _MEIPASS 的默认 configs/templates/assets 只补缺失复制到 exe 同级
+    try:
+        ensure_user_data()
+    except Exception:  # noqa: BLE001
+        pass
     for d in (CONFIG_DIR, TASK_DIR, LOG_DIR, TEMPLATE_DIR, os.path.join(LOG_DIR, "frames")):
         os.makedirs(d, exist_ok=True)

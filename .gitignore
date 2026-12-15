@@ -35,3 +35,6 @@ _python.txt
 # 旧命名遗留的打包产物
 ap-lite.exe
 
+
+# PyInstaller spec: keep BsoGI.spec tracked (build/dist still ignored)
+!BsoGI.spec
