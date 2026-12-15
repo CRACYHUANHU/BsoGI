@@ -23,6 +23,23 @@ try:
 except Exception:
     RoundButton = None
 
+# 配置读写统一走 bso_gi.config 的原子写（不再自己写 .tmp 文件）
+from bso_gi.config import (
+    atomic_write_yaml as _cfg_atomic_write_yaml,
+    atomic_write_text as _cfg_atomic_write_text,
+    dump_yaml as _cfg_dump_yaml,
+    flush_all as _cfg_flush_all,
+    read_yaml as _cfg_read_yaml,
+)
+# 触发器内核化：数据模型 / 读写 / 执行器都在 bso_gi.tasks.triggers（GUI 只做配置编辑、开关、显示状态）
+from bso_gi.tasks.triggers import (
+    TRIGGER_STATES, TRIGGER_TYPE_LABELS, TRIGGERS_DEFAULT_TEXT, TriggerEngine,
+    ensure_triggers_file, load_trigger_entries, load_trigger_items, save_trigger_items,
+    set_trigger_enabled, trigger_config_path, trigger_delete_item, trigger_files,
+    trigger_record_from_item, trigger_type_key, trigger_type_label, trigger_upsert_item,
+    _trigger_name_of,
+)
+
 BG = '#ffffff'; NAV = '#f6f7fa'; CARD = '#ffffff'; CARD2 = '#f2f4f8'
 TEXT = '#181a20'; DIM = '#7a8190'; BLUE = '#4f8cff'; GREEN = '#43c58a'; BORDER = '#e3e7ef'
 FONT = 'Microsoft YaHei UI'
@@ -68,29 +85,23 @@ def config_dir_of(config_dir: Optional[str] = None) -> str:
 
 
 def _write_text_atomic(path: str, text: str) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    """原子写文本（转调 bso_gi.config.atomic_write_text：临时文件 + fsync + os.replace）。"""
+    _cfg_atomic_write_text(path, text)
 
 
 def _read_yaml(path: str, default: Any = None) -> Any:
-    if yaml is None or not path or not os.path.exists(path):
-        return default
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except Exception:  # noqa: BLE001
-        return default
-    return default if data is None else data
+    """读 YAML（转调 bso_gi.config.read_yaml；读不到 / 坏文件返回 default）。"""
+    return _cfg_read_yaml(path, default)
 
 
 def _dump_yaml(data: Any, header: str = "") -> str:
-    if yaml is None:
-        raise RuntimeError("需要 pyyaml：pip install pyyaml")
-    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
-    return (header + text) if header else text
+    """YAML 序列化（转调 bso_gi.config.dump_yaml）。"""
+    return _cfg_dump_yaml(data, header)
+
+
+def _atomic_write_yaml(path: str, data: Any, header: str = "") -> None:
+    """原子写 YAML（转调 bso_gi.config.atomic_write_yaml）。"""
+    _cfg_atomic_write_yaml(path, data, header=header)
 
 
 # ── 任务参数控件定义 ──────────────────────────────────────────────────────
@@ -350,7 +361,7 @@ def load_task_cfg_for(name: str, config_dir: Optional[str] = None) -> dict:
 
 
 def save_task_cfg_for(name: str, data: dict, config_dir: Optional[str] = None) -> None:
-    _write_text_atomic(task_cfg_path(name, config_dir), _dump_yaml(data))
+    _cfg_atomic_write_yaml(task_cfg_path(name, config_dir), data)
 
 
 # ── 一条龙（configs/onedragon.yaml）─────────────────────────────────────────
@@ -444,7 +455,7 @@ def save_onedragon(data: dict, config_dir: Optional[str] = None) -> None:
         "# configs.<配置名>.order: 任务执行顺序（任务名，来自 bso_gi.tasks.registry）\n"
         "# configs.<配置名>.enabled: 这套配置里每个任务是否启用\n"
     )
-    _write_text_atomic(onedragon_path(config_dir), _dump_yaml(data, header))
+    _cfg_atomic_write_yaml(onedragon_path(config_dir), data, header=header)
 
 
 def ensure_onedragon_file(config_dir: Optional[str] = None) -> None:
@@ -495,261 +506,6 @@ def dragon_delete_config(data: dict, name: str) -> dict:
     return data
 
 
-# ── 实时触发（configs/triggers*.yaml）───────────────────────────────────────
-TRIGGERS_DEFAULT_TEXT = (
-    "# 实时触发配置（GUI「实时触发」页维护，也可以手改）\n"
-    "#\n"
-    "# 规范写法（GUI 的「触发器编辑」保存出来的就是这种）：\n"
-    "#   triggers:\n"
-    "#     - name: 检测到主界面就领奖励\n"
-    "#       type: state          # state=画面状态 / always=定时或总是 / window=游戏窗口存在\n"
-    "#       interval: 30         # 间隔（秒）：也当冷却时间，两次触发至少隔这么久\n"
-    "#       state: main_hud      # type=state 时要等的画面状态\n"
-    "#       task: claim_rewards  # 触发后运行的任务名（bso_gi.tasks.registry 里的名字）\n"
-    "#       enabled: false       # 也可以写成 enable / switch\n"
-    "#\n"
-    "# 也兼容旧写法：label / when: {state: ...} / action: {task: ...} / cooldown: 300，\n"
-    "# 以及在 triggers_*.yaml 里用列表 / 映射写的其它触发器（GUI 里同样能勾选开关）。\n"
-    "#\n"
-    "# 页面上的「启用实时触发（轮询执行器）」打开后，会按 configs/app.yaml 的\n"
-    "# capture.trigger_interval_ms 轮询画面，满足条件时调用对应任务的 run。\n"
-    "triggers: []\n"
-)
-
-
-def trigger_files(config_dir: Optional[str] = None) -> list[str]:
-    import glob
-
-    base = config_dir_of(config_dir)
-    return sorted(glob.glob(os.path.join(base, "triggers*.yaml")))
-
-
-def ensure_triggers_file(config_dir: Optional[str] = None) -> str:
-    """没有任何 triggers*.yaml 时，建一个空结构（triggers: []）。"""
-    files = trigger_files(config_dir)
-    if files:
-        return files[0]
-    path = os.path.join(config_dir_of(config_dir), "triggers.yaml")
-    _write_text_atomic(path, TRIGGERS_DEFAULT_TEXT)
-    return path
-
-
-def _trigger_entry(path: str, item: Any, fmt: str, key: Any, default_name: str) -> Optional[dict]:
-    if not isinstance(item, dict):
-        return None
-    for candidate in ("enabled", "enable", "switch"):
-        if candidate in item:
-            enabled_key = candidate
-            break
-    else:
-        enabled_key = "enabled"
-    name = str(item.get("name") or default_name)
-    label = str(item.get("label") or item.get("title") or item.get("description")
-                or item.get("desc") or name)
-    description = str(item.get("description") or item.get("desc") or "")
-    if description == label:
-        description = ""
-    enabled_raw = item.get(enabled_key, False)
-    return {
-        "file": path,
-        "format": fmt,
-        "key": key,
-        "name": name,
-        "label": label,
-        "description": description,
-        "enabled": bool(enabled_raw),
-        "enabled_key": enabled_key,
-        "record": trigger_record_from_item(item),
-    }
-
-
-def _entries_from_trigger_raw(path: str, raw: Any) -> list[dict]:
-    out: list[dict] = []
-    stem = os.path.splitext(os.path.basename(path))[0]
-    if isinstance(raw, list):
-        for i, item in enumerate(raw):
-            entry = _trigger_entry(path, item, "list", i, f"{stem}#{i + 1}")
-            if entry:
-                out.append(entry)
-        return out
-    if not isinstance(raw, dict):
-        return out
-    trg = raw.get("triggers")
-    if isinstance(trg, list):
-        for i, item in enumerate(trg):
-            entry = _trigger_entry(path, item, "triggers_list", i, f"{stem}#{i + 1}")
-            if entry:
-                out.append(entry)
-    elif isinstance(trg, dict):
-        for name, item in trg.items():
-            entry = _trigger_entry(path, item, "triggers_map", str(name), str(name))
-            if entry:
-                out.append(entry)
-    else:
-        meta = {"version", "enabled", "current", "config", "name"}
-        for name, item in raw.items():
-            if name in meta or not isinstance(item, dict):
-                continue
-            entry = _trigger_entry(path, item, "map", str(name), str(name))
-            if entry:
-                out.append(entry)
-    return out
-
-
-def load_trigger_entries(config_dir: Optional[str] = None) -> list[dict]:
-    entries: list[dict] = []
-    for path in trigger_files(config_dir):
-        raw = _read_yaml(path, None)
-        entries.extend(_entries_from_trigger_raw(path, raw))
-    return entries
-
-
-def set_trigger_enabled(entry: dict, enabled: bool) -> None:
-    """把某个触发器的 enabled 写回它所在的 triggers*.yaml。"""
-    path = entry["file"]
-    fmt = entry["format"]
-    key = entry["key"]
-    raw = _read_yaml(path, None)
-    target: Any = None
-    if fmt == "list":
-        if isinstance(raw, list) and isinstance(key, int) and 0 <= key < len(raw):
-            target = raw[key]
-    elif fmt == "triggers_list":
-        seq = raw.get("triggers") if isinstance(raw, dict) else None
-        if isinstance(seq, list) and isinstance(key, int) and 0 <= key < len(seq):
-            target = seq[key]
-    elif fmt == "triggers_map":
-        seq = raw.get("triggers") if isinstance(raw, dict) else None
-        if isinstance(seq, dict):
-            target = seq.get(key)
-    else:  # map：顶层 name → dict
-        if isinstance(raw, dict):
-            target = raw.get(key)
-    if not isinstance(target, dict):
-        raise ValueError(f"触发器已不存在（文件被改过）：{entry.get('name')}")
-    target[entry.get("enabled_key") or "enabled"] = bool(enabled)
-    _write_text_atomic(path, _dump_yaml(raw))
-
-
-# ── 触发器结构（GUI 编辑用）─────────────────────────────────────────────────
-#: 触发器类型：key → 中文显示名
-TRIGGER_TYPE_LABELS: dict[str, str] = {
-    "state": "画面状态",
-    "always": "定时 / 总是",
-    "window": "游戏窗口存在",
-}
-#: 画面状态的候选（对应 bso_gi.vision.screen_state.STATE_LABELS）
-TRIGGER_STATES: tuple[str, ...] = (
-    "main_hud", "menu", "mail", "activity", "title", "loading",
-    "home_inside", "home_hub", "home_farm", "home_feed", "harvest_popup", "unknown",
-)
-
-
-def trigger_config_path(config_dir: Optional[str] = None) -> str:
-    """GUI 编辑的那份触发器清单：configs/triggers.yaml（其它 triggers_*.yaml 只读 + 开关）。"""
-    return os.path.join(config_dir_of(config_dir), "triggers.yaml")
-
-
-def _trigger_name_of(item: Any) -> str:
-    if not isinstance(item, dict):
-        return ""
-    return str(item.get("name") or item.get("label") or "")
-
-
-def trigger_record_from_item(item: Any) -> dict:
-    """把一条触发器（兼容旧 when/action/cooldown 写法）规整成编辑器/执行器用的字段。"""
-    item = item if isinstance(item, dict) else {}
-    when = item.get("when") if isinstance(item.get("when"), dict) else {}
-    action = item.get("action") if isinstance(item.get("action"), dict) else {}
-    ttype = str(item.get("type") or "")
-    state = str(item.get("state", when.get("state", "")) or "")
-    task = str(item.get("task", action.get("task", "")) or "")
-    if not ttype:
-        ttype = "state" if state else "always"
-    if ttype not in TRIGGER_TYPE_LABELS:
-        ttype = "always"
-    interval_raw = item.get("interval", item.get("cooldown", 30))
-    try:
-        interval = int(round(float(interval_raw)))
-    except (TypeError, ValueError):
-        interval = 30
-    return {
-        "name": _trigger_name_of(item) or "触发器",
-        "type": ttype,
-        "interval": max(1, interval),
-        "state": state,
-        "task": task,
-        "enabled": bool(item.get("enabled", item.get("enable", item.get("switch", False)))),
-    }
-
-
-def load_trigger_items(config_dir: Optional[str] = None) -> list[dict]:
-    """读 configs/triggers.yaml 的触发器列表（原样 dict 列表，供编辑 / 增删）。"""
-    raw = _read_yaml(trigger_config_path(config_dir), None)
-    if isinstance(raw, list):
-        return [dict(x) for x in raw if isinstance(x, dict)]
-    if isinstance(raw, dict):
-        trg = raw.get("triggers")
-        if isinstance(trg, list):
-            return [dict(x) for x in trg if isinstance(x, dict)]
-        if isinstance(trg, dict):
-            out = []
-            for name, item in trg.items():
-                if isinstance(item, dict):
-                    d = dict(item)
-                    d.setdefault("name", str(name))
-                    out.append(d)
-            return out
-    return []
-
-
-def save_trigger_items(items: list[dict], config_dir: Optional[str] = None) -> None:
-    header = (
-        "# 实时触发配置（GUI「实时触发」页维护，也可以手改）\n"
-        "# 每条：name 名称 / type 类型(state|always|window) / interval 间隔秒 / "
-        "state 画面状态 / task 触发任务 / enabled 启用\n"
-    )
-    _write_text_atomic(trigger_config_path(config_dir), _dump_yaml({"triggers": list(items)}, header))
-
-
-def trigger_upsert_item(record: dict, config_dir: Optional[str] = None,
-                        original_name: Optional[str] = None) -> None:
-    """新增或更新一条触发器（original_name 给定时按旧名找条目并保留它其它字段）。"""
-    items = load_trigger_items(config_dir)
-    rec = dict(record)
-    name = str(rec.get("name") or "").strip()
-    if not name:
-        raise ValueError("触发器名称不能为空")
-    rec["name"] = name
-    if original_name is not None:
-        for i, it in enumerate(items):
-            if _trigger_name_of(it) == str(original_name):
-                for j, other in enumerate(items):
-                    if j != i and _trigger_name_of(other) == name:
-                        raise ValueError(f"触发器名称已存在：{name}")
-                merged = dict(it)
-                merged.update(rec)
-                merged["name"] = name
-                items[i] = merged
-                save_trigger_items(items, config_dir)
-                return
-        raise ValueError(f"触发器不存在：{original_name}")
-    if any(_trigger_name_of(it) == name for it in items):
-        raise ValueError(f"触发器名称已存在：{name}")
-    rec.setdefault("enabled", False)
-    items.append(rec)
-    save_trigger_items(items, config_dir)
-
-
-def trigger_delete_item(name: str, config_dir: Optional[str] = None) -> bool:
-    items = load_trigger_items(config_dir)
-    keep = [it for it in items if _trigger_name_of(it) != str(name)]
-    if len(keep) == len(items):
-        return False
-    save_trigger_items(keep, config_dir)
-    return True
-
-
 # ── 全局设置（configs/app.yaml）─────────────────────────────────────────────
 #: 启动页「截屏模式」下拉：显示名 → capture.backend
 CAPTURE_MODE_CHOICES: tuple[tuple[str, str], ...] = (
@@ -779,7 +535,7 @@ def load_app_cfg(config_dir: Optional[str] = None) -> dict:
 
 
 def save_app_cfg(data: dict, config_dir: Optional[str] = None) -> None:
-    _write_text_atomic(app_cfg_path(config_dir), _dump_yaml(data))
+    _cfg_atomic_write_yaml(app_cfg_path(config_dir), data)
 
 
 def capture_mode_label(backend: Any) -> str:
@@ -856,6 +612,7 @@ class AppFrame(ttk.Frame):
         self.pipeline_app = None
         self._pipeline_thread = None
         self._pipeline_stop = threading.Event()
+        self.trigger_engine = None
         # 没配置文件就建空的（onedragon.yaml / triggers.yaml）
         ensure_onedragon_file(self.config_dir)
         ensure_triggers_file(self.config_dir)
@@ -1156,11 +913,21 @@ class AppFrame(ttk.Frame):
             pass
 
     def _on_close(self):
-        """关窗口：取消正在跑的任务（协调器会等它收尾），再销毁窗口。"""
+        """关窗口：停触发器执行器 → 取消正在跑的任务 → 配置落盘（flush_all）→ 销毁窗口。"""
+        try:
+            engine = getattr(self, 'trigger_engine', None)
+            if engine is not None:
+                engine.stop(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             coord = getattr(self, 'coordinator', None)
             if coord is not None:
                 coord.stop(timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _cfg_flush_all()
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -1974,6 +1741,17 @@ class AppFrame(ttk.Frame):
         self.lbl_trigger_count = tk.Label(top, text='', bg=CARD, fg=DIM, font=(FONT, 9))
         self.lbl_trigger_count.pack(side='left', padx=(10, 0))
         self._trigger_canvas, self._trigger_frame = self._scroll_area(card)
+        # 执行器内核化：TriggerEngine（后台线程按 trigger_interval_ms 轮询）；
+        # GUI 只负责配置编辑、开关与显示状态
+        try:
+            self.trigger_engine = TriggerEngine(
+                coordinator=getattr(self, 'coordinator', None),
+                config_dir=self.config_dir,
+                on_event=self._on_trigger_engine_event,
+            )
+        except Exception as e:  # noqa: BLE001
+            self.trigger_engine = None
+            self._log(f'触发器执行器初始化失败: {e}')
         self._refresh_triggers()
 
     def _refresh_trigger_task_choices(self):
@@ -2177,11 +1955,48 @@ class AppFrame(ttk.Frame):
         self._log(f"触发器 {entry.get('name')}：{'启用' if enabled else '停用'}")
         return True
 
-    # ── 实时触发执行器（简单轮询）──────────────────────────────────────────
-    def _set_trigger_status(self, text):
+    # ── 实时触发执行器（TriggerEngine，内核在 bso_gi.tasks.triggers）──────────
+    def _update_trigger_status_label(self):
+        """按引擎快照刷新状态标签（运行中 / 未启动 + 命中 / 跳过计数）。"""
         try:
+            engine = getattr(self, 'trigger_engine', None)
+            snap = engine.snapshot() if engine is not None else {}
+            if bool(snap.get('running')):
+                text = (f"执行器：运行中 · 命中 {int(snap.get('fired', 0) or 0)}"
+                        f" · 跳过（忙）{int(snap.get('skipped_busy', 0) or 0)}")
+            else:
+                text = '执行器：未启动'
             if hasattr(self, 'lbl_trigger_status'):
                 self.lbl_trigger_status.configure(text=text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_trigger_engine_event(self, ev):
+        """TriggerEngine 事件（引擎线程里调用）：只写日志队列 + 回主线程刷新界面。"""
+        try:
+            kind = str(ev.get('kind') or '')
+            name = ev.get('name') or ''
+            task = ev.get('task') or ''
+            msg = ev.get('message') or ''
+            if kind == 'fire':
+                self._log(f'触发器[{name}] 命中 → 运行任务 {task}')
+                try:
+                    self.master.after(0, lambda n=name, t=task: self._notify(
+                        f'触发器「{n}」触发 → 运行任务 {t}'))
+                except Exception:  # noqa: BLE001
+                    pass
+            elif kind == 'busy':
+                self._log(f'触发器[{name}] 命中但协调器忙，已跳过：{msg}')
+            elif kind == 'error':
+                self._log(f'触发器错误：{msg}')
+            elif kind == 'start':
+                self._log('实时触发执行器已启动')
+            elif kind == 'stop':
+                self._log('实时触发执行器已停止')
+            try:
+                self.master.after(0, self._update_trigger_status_label)
+            except Exception:  # noqa: BLE001
+                pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -2192,141 +2007,36 @@ class AppFrame(ttk.Frame):
             self._stop_trigger_executor()
 
     def _start_trigger_executor(self):
-        th = getattr(self, '_trigger_thread', None)
-        if th is not None and th.is_alive():
-            return True
-        self._trigger_stop = threading.Event()
-        self._trigger_thread = threading.Thread(target=self._trigger_loop,
-                                                args=(self._trigger_stop,),
-                                                daemon=True, name='BsoGI-triggers')
-        self._trigger_thread.start()
-        self._set_trigger_status('执行器：运行中')
-        self._log('实时触发执行器已启动')
-        return True
+        engine = getattr(self, 'trigger_engine', None)
+        if engine is None:
+            self._log('实时触发执行器不可用')
+            return False
+        ok = engine.start()
+        self._trigger_thread = engine.thread
+        self._update_trigger_status_label()
+        return bool(ok)
 
     def _stop_trigger_executor(self):
-        ev = getattr(self, '_trigger_stop', None)
-        if ev is not None:
-            ev.set()
-        th = getattr(self, '_trigger_thread', None)
-        if th is not None and th.is_alive():
+        engine = getattr(self, 'trigger_engine', None)
+        if engine is not None:
             try:
-                th.join(timeout=2.0)
-            except Exception:  # noqa: BLE001
-                pass
+                engine.stop(timeout=2.0)
+            except Exception as e:  # noqa: BLE001
+                self._log(f'停止实时触发执行器失败: {e}')
         self._trigger_thread = None
         try:
             if hasattr(self, 'var_trigger_running') and self.var_trigger_running.get():
                 self.var_trigger_running.set(False)
         except Exception:  # noqa: BLE001
             pass
-        self._set_trigger_status('执行器：未启动')
-        self._log('实时触发执行器已停止')
+        self._update_trigger_status_label()
         return True
 
-    def _trigger_loop(self, stop_event):
-        """简单执行器：按 capture.trigger_interval_ms 轮询，满足条件的触发器运行对应任务。
-
-        条件类型：
-          - state  ：抓一帧 → screen_state.detect_state(use_ocr=False) 等于配置的状态；
-          - window ：目标窗口存在（app.yaml 的 window.hwnd 有效，或自动找到游戏窗口）；
-          - always ：到间隔就触发。
-        触发器自己的 interval（秒）同时当冷却时间。触发后通过主线程 queue 调 _run_task_now(task)。
-        """
-        last_fire: dict[str, float] = {}
-        cap = None
-        cap_key = None
+    def _set_trigger_status(self, text):
+        """兼容旧调用：直接设置状态标签文字。"""
         try:
-            from bso_gi.capture import ScreenCapture
-            from bso_gi.vision.screen_state import detect_state
-        except Exception:  # noqa: BLE001
-            ScreenCapture = None
-            detect_state = None
-        while not stop_event.is_set():
-            try:
-                app_cfg = load_app_cfg(self.config_dir)
-                ms = int(cfg_get(app_cfg, 'capture.trigger_interval_ms', 50) or 50)
-            except Exception:  # noqa: BLE001
-                app_cfg = {}
-                ms = 50
-            tick = max(0.05, min(5.0, ms / 1000.0))
-            try:
-                entries = [e for e in load_trigger_entries(self.config_dir) if e.get('enabled')]
-            except Exception:  # noqa: BLE001
-                entries = []
-            now = time.monotonic()
-            for entry in entries:
-                if stop_event.is_set():
-                    break
-                rec = entry.get('record') or trigger_record_from_item({})
-                name = str(rec.get('name') or entry.get('name') or '触发器')
-                try:
-                    interval = max(1, int(rec.get('interval') or 30))
-                except (TypeError, ValueError):
-                    interval = 30
-                if now - last_fire.get(name, 0.0) < interval:
-                    continue
-                ttype = rec.get('type') or 'always'
-                fire = False
-                if ttype == 'window':
-                    fire = self._resolve_target_hwnd() is not None
-                elif ttype == 'state':
-                    want = str(rec.get('state') or '').strip()
-                    hwnd = self._resolve_target_hwnd()
-                    if want and hwnd and ScreenCapture is not None and detect_state is not None:
-                        try:
-                            backend = capture_mode_backend(cfg_get(app_cfg, 'capture.backend', 'auto'))
-                            if cap is None or cap_key != (hwnd, backend):
-                                if cap is not None:
-                                    try:
-                                        cap.stop()
-                                    except Exception:  # noqa: BLE001
-                                        pass
-                                cap = ScreenCapture(hwnd, backend=backend)
-                                cap.start()
-                                cap_key = (hwnd, backend)
-                            frame = cap.grab()
-                            state, _conf, _ev = detect_state(frame, use_ocr=False)
-                            fire = (state == want)
-                        except Exception as e:  # noqa: BLE001
-                            self._log(f'触发器[{name}] 抓图/识别失败: {e}')
-                            try:
-                                if cap is not None:
-                                    cap.stop()
-                            except Exception:  # noqa: BLE001
-                                pass
-                            cap = None
-                            cap_key = None
-                else:  # always
-                    fire = True
-                if fire:
-                    last_fire[name] = now
-                    task = str(rec.get('task') or '').strip()
-                    if task:
-                        self._trigger_fire(name, task)
-            try:
-                stop_event.wait(tick)
-            except Exception:  # noqa: BLE001
-                time.sleep(tick)
-        if cap is not None:
-            try:
-                cap.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            self.master.after(0, lambda: self._set_trigger_status('执行器：未启动'))
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _trigger_fire(self, trigger_name, task):
-        """触发器命中：回到主线程记日志 / 通知 / 立即运行对应任务。"""
-        def apply():
-            self._log(f'触发器[{trigger_name}] 满足条件 → 运行任务 {task}')
-            self._notify(f'触发器「{trigger_name}」触发 → 运行任务 {task}')
-            self._run_task_now(task)
-
-        try:
-            self.master.after(0, apply)
+            if hasattr(self, 'lbl_trigger_status'):
+                self.lbl_trigger_status.configure(text=text)
         except Exception:  # noqa: BLE001
             pass
 
@@ -3155,6 +2865,11 @@ class AppFrame(ttk.Frame):
 
     def _elevate_and_launch(self, path: str):
         """非管理员起不了启动器 → 走 start.bat 自动提权（弹一次 UAC，不弹黑框）。"""
+        # 重启 / 提权前先把手头有未保存改动的配置落盘
+        try:
+            _cfg_flush_all()
+        except Exception:  # noqa: BLE001
+            pass
         bat = os.path.join(ROOT, 'start.bat')
         self._log(f'需要管理员权限启动启动器，正在提权：{bat}')
         try:
