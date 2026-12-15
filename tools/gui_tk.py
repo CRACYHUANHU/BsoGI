@@ -1062,12 +1062,21 @@ class AppFrame(ttk.Frame):
 
         from bso_gi.input import InputController
 
-        api.try_set_foreground(hwnd)
-        _t.sleep(0.5)
-        with InputController(hwnd, backend="sendinput") as ctrl:
-            ctrl.move_to(cx, cy)
-            _t.sleep(0.3)
-            ctrl.click(cx, cy)
+        # 用窗口消息点击（postmessage）——不移动/不抢真实鼠标；不行才退回 sendinput
+        clicked = False
+        try:
+            with InputController(hwnd, backend="postmessage") as ctrl:
+                ctrl.click(cx, cy)
+            clicked = True
+        except Exception:  # noqa: BLE001
+            clicked = False
+        if not clicked:
+            api.try_set_foreground(hwnd)
+            _t.sleep(0.5)
+            with InputController(hwnd, backend="sendinput") as ctrl:
+                ctrl.move_to(cx, cy)
+                _t.sleep(0.3)
+                ctrl.click(cx, cy)
         out["steps"].append(f"点了 ({cx},{cy})")
 
         # 等游戏窗口（0.5s 轮询）
