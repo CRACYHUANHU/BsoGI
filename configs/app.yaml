@@ -4,7 +4,7 @@ capture:
   debug_save: false
   debug_dir: logs/frames
 input:
-  backend: postmessage
+  backend: sendinput
   key_mode: vk
   focus_on_demand: true
   click_interval: 0.12
