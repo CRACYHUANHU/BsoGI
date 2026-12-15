@@ -1,11 +1,15 @@
 """后台输入：PostMessage 投递鼠标/键盘消息，不移动真实光标、不抢焦点。
 
-PostMessage 方式的实测经验：
-- 游戏不在前台时，**每次操作前先补发 WM_ACTIVATE**，否则很多 Unity 游戏直接丢弃消息；
-- 后台支持左/右键、键盘；
-- 相对移动（转视角）、滚轮在多数 Unity 游戏里不生效，这里如实标记为不支持。
+- 鼠标：WM_MOUSEMOVE → WM_LBUTTONDOWN（wParam=MK_LBUTTON，lParam=MAKELPARAM(x,y)）
+  → 短 sleep（hold）→ WM_LBUTTONUP；客户区坐标。消息发给客户区 (x,y) 处最深的
+  可见子窗口（没有子窗口就是顶层窗口；``child_target=False`` 强制顶层）。
+- 键盘：WM_KEYDOWN / WM_KEYUP；lParam repeat=1、scan=MapVirtualKey(vk,0)<<16、
+  扩展键 bit24、首次按下 bit30=0、抬起 bit30=1 + bit31=1。
+- 激活：窗口不在前台时先投递 WM_ACTIVATEAPP / WM_ACTIVATE(WA_ACTIVE) / WM_SETFOCUS
+  （只是消息，不调用 SetForegroundWindow、不抢真实焦点；``activation=False`` 关掉）。
 
-注意：能否生效取决于游戏，所以上层用 probe() 实测后再决定是否采用。
+本游戏是否认窗口消息取决于游戏本身：默认后端见 configs/app.yaml（当前 sendinput），
+postmessage 为可选后端；相对移动、滚轮在多数 Unity 游戏不生效，如实标记不支持。
 """
 from __future__ import annotations
 
@@ -66,6 +70,14 @@ _BUTTON_UP_MSG = {
 # 这是 Win32 里少有的例外，打包 lParam 时必须先 ClientToScreen。
 WHEEL_DELTA = 120
 
+# ChildWindowFromPointEx 的跳过标志：不可见 / 禁用的子窗口不参与命中测试
+_CWP_SKIP = 0x0001 | 0x0002  # CWP_SKIPINVISIBLE | CWP_SKIPDISABLED
+try:  # 设好 argtypes，64 位下 POINT 按值传，不设会传错
+    api.user32.ChildWindowFromPointEx.argtypes = [wt.HWND, wt.POINT, wt.UINT]
+    api.user32.ChildWindowFromPointEx.restype = wt.HWND
+except AttributeError:  # pragma: no cover
+    pass
+
 
 class PostMessageBackend(InputBackend):
     name = "postmessage"
@@ -81,26 +93,56 @@ class PostMessageBackend(InputBackend):
         multi_monitor=True,
     )
 
-    def __init__(self, hwnd: int, activation: bool = True, click_settle: float = 0.04):
+    def __init__(self, hwnd: int, activation: bool = True, click_settle: float = 0.04,
+                 child_target: bool = True):
         super().__init__(hwnd, activation=activation)
         # 未调用过 move_to 时的默认点位（16,16）
         self._pointer: tuple[int, int] = (16, 16)
         self.click_settle = click_settle
+        # 鼠标消息发给客户区 (x,y) 下最深的子窗口（没有子窗口就是顶层窗口）。
+        # Electron/Chromium 这类启动器真正处理鼠标的是子窗口；Unity 游戏一般没有子窗口。
+        self.child_target = bool(child_target)
 
     # ── 内部 ────────────────────────────────────────────────────────────
     def _prepare(self) -> None:
-        """窗口不在前台时补发 WM_ACTIVATE / WM_SETFOCUS。"""
+        """窗口不在前台时先投递 WM_ACTIVATEAPP / WM_ACTIVATE / WM_SETFOCUS（不抢真实焦点）。"""
         if not self.activation:
             return
         if api.user32.GetForegroundWindow() != self.hwnd:
-            # Unity 后台输入：激活消息 + 焦点消息；不调用 SetForegroundWindow，不抢真实焦点
-            api.user32.PostMessageW(self.hwnd, 0x001C, 1, 0)          # WM_ACTIVATEAPP
-            api.user32.PostMessageW(self.hwnd, D.WM_ACTIVATE, 1, 0)
-            api.user32.PostMessageW(self.hwnd, D.WM_SETFOCUS, self.hwnd, 0)
+            u = api.user32
+            u.PostMessageW(self.hwnd, 0x001C, 1, 0)                 # WM_ACTIVATEAPP（激活）
+            u.PostMessageW(self.hwnd, D.WM_ACTIVATE, 1, self.hwnd)  # WA_ACTIVE + 被激活窗口
+            u.PostMessageW(self.hwnd, D.WM_SETFOCUS, 0, 0)          # 焦点给本窗口
 
-    def _post(self, msg: int, wparam: int, lparam: int) -> None:
-        if not api.user32.PostMessageW(self.hwnd, msg, wparam, lparam):
-            raise InputError(f"PostMessage 失败 msg=0x{msg:04X}")
+    def _post(self, msg: int, wparam: int, lparam: int, *, hwnd: int | None = None) -> None:
+        target = self.hwnd if hwnd is None else hwnd
+        if not api.user32.PostMessageW(target, msg, wparam, lparam):
+            err = ctypes.get_last_error()
+            raise InputError(
+                f"PostMessage 失败 msg=0x{msg:04X} hwnd=0x{target:X} err={err}"
+                f"（{ctypes.FormatError(err).strip() if err else '未知'}；"
+                "权限不足 / 窗口无效时会被系统拒绝）")
+
+    def _mouse_target(self, x: int, y: int) -> int:
+        """客户区 (x, y) 处负责接收鼠标消息的窗口：最深的可见子窗口，没有就是顶层窗口。"""
+        if not self.child_target:
+            return self.hwnd
+        cur = self.hwnd
+        cx, cy = int(x), int(y)
+        for _ in range(8):
+            try:
+                child = api.user32.ChildWindowFromPointEx(cur, wt.POINT(cx, cy), _CWP_SKIP)
+            except Exception:  # noqa: BLE001
+                break
+            if not child or child == cur:
+                break
+            try:
+                sx, sy = api.client_to_screen(cur, cx, cy)
+                cx, cy = api.screen_to_client(child, sx, sy)
+            except Exception:  # noqa: BLE001
+                break
+            cur = child
+        return cur
 
     def _lparam(self, x: int, y: int) -> int:
         return D_MAKELPARAM(x, y)
@@ -113,6 +155,11 @@ class PostMessageBackend(InputBackend):
         self._post(D.WM_MOUSEMOVE, 0, self._lparam(x, y))
 
     def click(self, x: int, y: int, button: str = "left", hold: float = 0.02) -> None:
+        """标准点击序列：WM_MOUSEMOVE → WM_LBUTTONDOWN(MK_LBUTTON) → 短 sleep → WM_LBUTTONUP。
+
+        坐标是客户区像素；发给 (x, y) 处最深的可见子窗口（没有子窗口就是顶层窗口）。
+        不移动真实光标、不抢焦点。
+        """
         button = button.lower()
         if button not in _BUTTON_DOWN_MSG:
             raise InputError(f"后台模式不支持鼠标键 {button}")
@@ -120,12 +167,13 @@ class PostMessageBackend(InputBackend):
         up_msg = _BUTTON_UP_MSG[button]
         with self._lock:
             self._prepare()
+            target = self._mouse_target(x, y)
             lp = self._lparam(x, y)
-            self._post(D.WM_MOUSEMOVE, 0, lp)
-            self._post(down_msg, mk, lp)
+            self._post(D.WM_MOUSEMOVE, 0, lp, hwnd=target)
+            self._post(down_msg, mk, lp, hwnd=target)
             if hold > 0:
                 time.sleep(hold)
-            self._post(up_msg, 0, lp)
+            self._post(up_msg, 0, lp, hwnd=target)
             self._pointer = (int(x), int(y))
         time.sleep(self.click_settle)
 
@@ -136,9 +184,10 @@ class PostMessageBackend(InputBackend):
         down_msg, mk = _BUTTON_DOWN_MSG[button]
         with self._lock:
             self._prepare()
+            target = self._mouse_target(x, y)
             lp = self._lparam(x, y)
-            self._post(D.WM_MOUSEMOVE, 0, lp)
-            self._post(down_msg, mk, lp)
+            self._post(D.WM_MOUSEMOVE, 0, lp, hwnd=target)
+            self._post(down_msg, mk, lp, hwnd=target)
             self._held_buttons.add(button)
             self._pointer = (int(x), int(y))
 
@@ -149,7 +198,8 @@ class PostMessageBackend(InputBackend):
             raise InputError(f"后台模式不支持鼠标键 {button}")
         with self._lock:
             self._prepare()
-            self._post(up_msg, 0, self._lparam(x, y))
+            target = self._mouse_target(x, y)
+            self._post(up_msg, 0, self._lparam(x, y), hwnd=target)
             self._held_buttons.discard(button)
             self._pointer = (int(x), int(y))
 

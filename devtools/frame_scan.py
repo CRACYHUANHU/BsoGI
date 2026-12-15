@@ -38,8 +38,9 @@ def collect_frames(quick: bool = False, max_frames: int | None = None) -> list[s
     curated_paths = [p for p in curated_paths if os.path.isfile(p)]
     snapshots = sorted(glob.glob(os.path.join(ROOT, "logs", "frames", "*.png")),
                        key=os.path.getmtime, reverse=True)
-    # quick 也先放代表帧 + 最新失败快照，避免只剩失败帧导致误报
-    cand += curated_paths[:8] + snapshots[:3] + curated_paths[8:]
+    reals = sorted(glob.glob(os.path.join(ROOT, "logs", "real", "*.png")))
+    # quick 也先放代表帧 + logs/real 用户新截图 + 最新失败快照，避免漏掉新 UI 画面报假警
+    cand += curated_paths[:6] + reals + snapshots[:3] + curated_paths[6:]
     # 2) 其余失败快照
     cand += snapshots[3:]
     # 2.5) 用户实机新截图 logs/real
@@ -69,7 +70,7 @@ def collect_frames(quick: bool = False, max_frames: int | None = None) -> list[s
         seen.add(p)
         out.append(p)
     if max_frames is None:
-        max_frames = 18 if quick else 0   # 0 = 全量
+        max_frames = 48 if quick else 0   # 0 = 全量（quick 含 curated + 全部 logs/real + 全部 logs/frames 快照）
     if max_frames and int(max_frames) > 0:
         out = out[:int(max_frames)]
     return out

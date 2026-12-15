@@ -54,10 +54,18 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     frames = collect_frames(quick=args.quick, max_frames=args.max_frames)
     anchors = load_anchors()
-    # 模板/颜色在全部真实帧上扫；OCR 全帧太慢，full 模式默认抽 60 帧（可用 --ocr-frames 调整）
-    ocr_frames = frames[:2] if args.quick else frames[:60]
+    # 模板/颜色在全部真实帧上扫；OCR 抽帧：quick 优先 logs/real 新截图 + 少量代表帧，
+    # full 默认抽 60 帧（可用 --ocr-frames 调整）
     if args.ocr_frames:
         ocr_frames = frames[:max(1, int(args.ocr_frames))]
+    elif args.quick:
+        real_frames = [f for f in frames if os.sep + "real" + os.sep in f]
+        snap_frames = [f for f in frames if os.sep + "frames" + os.sep in f]
+        ocr_frames = real_frames + snap_frames + frames[:3]
+        seen = set()
+        ocr_frames = [f for f in ocr_frames if not (f in seen or seen.add(f))]
+    else:
+        ocr_frames = frames[:60]
     flows = [f for f in sorted(glob.glob(os.path.join(FLOWS_DIR, "*.yaml")))
              if not os.path.basename(f).startswith("_")]
     if args.flows:
@@ -134,6 +142,7 @@ def main(argv=None) -> int:
                     b = ocr_hits[0]["box"]
                     click_xy = (b[0] + b[2] // 2, b[1] + b[3] // 2)
             exp_seen = False
+            exp_alt_hit = False
             exp_hits = {r["name"]: r["hits"] for r in exp_scan if r["hits"]}
             if exp_hits:
                 exp_seen = True
@@ -141,6 +150,7 @@ def main(argv=None) -> int:
                 for ofp in ocr_frames:
                     if ocr_spec_hit(spec, ofp):
                         exp_seen = True
+                        exp_alt_hit = True
                         break
                 if exp_seen:
                     break
@@ -153,6 +163,7 @@ def main(argv=None) -> int:
                         _im = _cv2.imread(ofp)
                         if _im is not None and _find_color(_Frame(image=_im), spec, max_results=3):
                             exp_seen = True
+                            exp_alt_hit = True
                             break
                     except Exception:  # noqa: BLE001
                         pass
@@ -189,11 +200,17 @@ def main(argv=None) -> int:
                 print(f"      潜在点击坐标: {click_xy}")
             if not seen_any:
                 all_unseen.append(f"{flow.name}:{step.id}")
-            for r in rec_scan + exp_scan:
-                if r["low"]:
+            # 模板只是参考不是判决：该步骤 OCR/颜色通道已成立时，不报模板低分假警
+            for r in rec_scan:
+                if r["low"] and not (ocr_hits or color_hits):
                     all_low.append({"flow": flow.name, "step": step.id, **r})
                     print(f"      [LOW] {r['name']} best={r['best']:.3f} < {r['threshold']:.2f}"
-                          f" @ {r['best_frame']} {r['best_pos']}")
+                          f" @ {r['best_frame']} {r['best_pos']}（无 OCR/颜色替代命中）")
+            for r in exp_scan:
+                if r["low"] and not exp_alt_hit:
+                    all_low.append({"flow": flow.name, "step": step.id, **r})
+                    print(f"      [LOW] {r['name']} best={r['best']:.3f} < {r['threshold']:.2f}"
+                          f" @ {r['best_frame']} {r['best_pos']}（expect 无 OCR/颜色替代命中）")
             if exp_scan or exp_ocr or exp_color:
                 if not exp_seen:
                     all_expect_unseen.append(f"{flow.name}:{step.id}")

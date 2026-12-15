@@ -448,12 +448,39 @@ class FlowRunner:
                     m = wait(name, timeout=0.05, **kwargs)
                 except Exception:  # noqa: BLE001
                     m = None
+        low_relaxed = False
+        if m is None:
+            # 模板只是参考，不是判决：严格阈值没命中时，先用放宽阈值定位候选，
+            # 并通过后续 expect / OCR / 颜色通道确认（不直接判“没有/跳过”）。
+            low_relaxed = True
+            strict = float(kwargs.get("threshold", 0.82))
+            relaxed = max(0.55, strict * 0.78)
+            if relaxed < strict:
+                kw2 = dict(kwargs)
+                kw2["threshold"] = relaxed
+                for fn_name in ("find_on", "find"):
+                    fn = getattr(ctx, fn_name, None)
+                    if not callable(fn):
+                        continue
+                    try:
+                        m = fn(frame, name, **kw2) if fn_name == "find_on" else fn(name, **kw2)
+                    except Exception:  # noqa: BLE001
+                        m = None
+                    if m is not None:
+                        break
+                if m is not None and callable(getattr(self, "_log", None)):
+                    self._log(ctx, "warn",
+                              "[复核] 模板 %s 严格阈值 %.2f 未命中，放宽到 %.2f 找到候选 "
+                              "score=%.2f @%s（继续用 expect/OCR/颜色确认）",
+                              name, strict, relaxed,
+                              float(getattr(m, "score", 0.0) or 0.0),
+                              _center_of(m))
         if m is None:
             return Hit.miss(describe(spec))
         score = float(getattr(m, "score", 0.0) or 0.0)
         center = _center_of(m)
         box = _box_of(m)
-        desc = f"模板 {name} (score={score:.2f})"
+        desc = (f"模板 {name} (score={score:.2f}" + ("，低分复核" if low_relaxed else "") + ")")
         if center is not None:
             desc += f" @{center[0]},{center[1]}"
         return Hit(ok=True, kind="template", desc=desc, center=center, box=box,

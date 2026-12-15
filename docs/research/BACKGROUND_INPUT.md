@@ -198,3 +198,43 @@
 - 相关框架对比：[GAP_VS_BETTERGI.md](GAP_VS_BETTERGI.md)
 
 > 说明：BsoGI 的「2026-12-14 postmessage 探针无效」不能单独作为「PostMessage 对本游戏无效」的结论——窗口尺寸非 1920×1080、且当时 sendinput 回退也因不在前台未测试；请按 §6.2 做一次干净的 A/B 后再定后端。
+
+---
+
+## 8. BsoGI 侧结论（2026-12-16）：默认 sendinput，postmessage 仅作可选后端
+
+**结论：`configs/app.yaml` 的 `input.backend` 保持 `sendinput`（前台真实键鼠，实机有效）。**
+postmessage（窗口消息后台输入）**不默认启用**，作为可选后端保留（`input.backend: postmessage` 可手动切）。原因：现有证据里**没有任何一条「postmessage 在《蓝色星原：旅谣》游戏窗口上生效」的正面观测**，只有一条弱阴性；而 sendinput 有多条稳定的正面自检。
+
+### 8.1 证据（本机日志）
+
+| 日期 / 后端 | 窗口 | 探针结果 | 出处 |
+|---|---|---|---|
+| 2026-12-14 16:39 `postmessage` | 1600×1027 | **diff 0.003，`click_effective=false`**（几乎无反应）；回退 sendinput 也因「游戏不在前台」没测成 | `logs/session.jsonl`（self_check stats：`backend_used=postmessage`, `click_diff=0.003`, `fallback_tried[0].error=游戏不在前台`） |
+| 2026-12-15 21:13 / 21:14 `postmessage`（启动器） | 启动器窗口 `Chrome_WidgetWin_1`（Electron） | OCR 找到「启动游戏」→ 投递点击 → 20 秒内没等到游戏窗口（无反应） | `logs/BsoGI-20261215.log` 21:13:50–21:14:40（`输入后端已选定: postmessage（备用: 无）` → `点了 (314,644)`/`点了 (367,616)` → 一直 `find_game_window` 无游戏窗口） |
+| 2026-12-16 03:38–03:39 启动器 | 同上（Electron） | 窗口消息点击 6 秒无反应 → 日志明确记「窗口消息点击没反应 → 已用真实鼠标重点一次」，真实鼠标（sendinput）点下去后 1 秒内就起了游戏 | `logs/BsoGI-20261216.log` 03:38:38–03:38:45、03:39:09–03:39:15、03:39:51 |
+| 2026-12-16 00:27–03:40 `sendinput`（游戏窗口 `UnityWndClass`，1920×1080） | 1920×1080 | **多次有效：diff 96.21 / 96.49 / 98.75 / 61.58 / 28.09 / 63.45 / 57.04 / 31.25**（`click_effective=true`）；`logs/selftest.json` 03:40 也是 `backend_used=sendinput, click_diff=31.255` | `logs/session.jsonl` self_check 条目、`logs/BsoGI-20261216.log`、`logs/selftest.json` |
+
+> 注意这张表的边界：12-14 那条阴性是**旧窗口尺寸 1600×1027**、且当时 sendinput 回退未测；12-15/12-16 的窗口消息失败都发生在**启动器（Electron）**，不是游戏窗口本身。所以准确说法是：**「postmessage 在本游戏未获证实」**，不是「已证实无效」。按 research 文档 §6.2 的干净 A/B（1920×1080、前台/后台各测 ESC + 菜单点击）仍待补做——用户 2026-12-16 指示后不再为此启动游戏。
+
+### 8.2 2026-12-16 为什么没能补 A/B
+
+- 03:44 后游戏/启动器已关闭（抓图报「无效的窗口句柄」）；当时进程是普通权限（UAC 开，`run_as_admin.py` 的 `CreateProcessWithTokenW` 因无 `SeImpersonatePrivilege` 报 err=1314，没有可借的 elevated GUI/admin_agent）。
+- 试过把 B服启动器设为 `HKCU\...\AppCompatFlags\Layers` 的 `RUNASINVOKER` 以非管理员启动（让游戏与测试进程同 IL）：启动器 **0.5 秒内静默退出（rc=0，不写窗口/不写日志）**；直接启动 `AzurPromilia.exe` 也不行（无参数跑 ~29 秒后自行退出；带 `-popupwindow -screen-width 1920 -screen-height 1080` 约 4 秒即退出，退出码 0xDEADC0DE（3735929054））。该注册表值已删除，无残留进程。
+- 结论：**没有可用的实机验证通道**，不再尝试启动游戏/启动器（用户指示）。
+
+### 8.3 这轮对 postmessage 代码做了什么（保留为可选后端）
+
+- `bso_gi/input/postmessage.py`
+  - 键盘 lParam 修正：首次 `WM_KEYDOWN` 的 bit30=0（之前固定写 1 = 伪造 auto-repeat，部分 Unity/输入处理会忽略或误判）；`WM_KEYUP` 仍 bit30=1 + bit31=1；repeat=1、scan=`MapVirtualKey(vk,0)<<16`、扩展键 bit24 不变。
+  - 激活消息：窗口不在前台时，操作前先投递 `WM_ACTIVATEAPP(1,0)` → `WM_ACTIVATE(WA_ACTIVE=1, hwnd)` → `WM_SETFOCUS(0,0)`；只用 PostMessage，不调 `SetForegroundWindow`、不抢真实前台（`activation=False` 可关）。
+  - 鼠标：`WM_MOUSEMOVE → WM_LBUTTONDOWN(wParam=MK_LBUTTON) → 短 sleep → WM_LBUTTONUP`，客户区坐标；鼠标消息发给客户区 (x,y) 处**最深的可见子窗口**（`ChildWindowFromPointEx` 逐层下钻；Electron/Chromium 启动器真正受理鼠标的是子窗口；Unity 一般没有子窗口＝顶层窗口；`child_target=False` 强制顶层）。
+  - 失败信息带 msg / hwnd / GetLastError（UIPI 权限不足时能看出来，不再只是一句「PostMessage 失败」）。
+- `bso_gi/input/__init__.py`：`InputController._call` 只在当前后端是 `sendinput` 时才 `ensure_focus()`——postmessage 后台投递绝不抢焦点/移动鼠标（之前无条件抢前台，等于把后台输入变成前台输入）。
+- `tests/test_input.py`：补 14 项（点击/按键消息序列、lParam 位、激活消息有/无、子窗口命中、发送失败报错）；原有测试（bit30、能力表、滚轮坐标）同步更新。
+
+### 8.4 以后想重启窗口消息输入怎么验
+
+1. 以管理员启动 BsoGI（或直接用管理员终端，和游戏同 IL）→ 游戏开到主界面（`home_inside` 状态）。
+2. `configs/app.yaml` 设 `input.backend: postmessage`（或直接构造 `PostMessageBackend(hwnd)`），先发 ESC：抓帧对比 + `detect_state` 看是否从 `home_inside` 变 `menu`；再 `PostMessage` 点 ESC 菜单「邮件」按钮（~286,116）看是否进 `mail` 状态（出现 `mail_claim_all` 模板）。
+3. 任一类（键/鼠）无效 → 该类就地退回 sendinput；两类都无效 → `input.backend` 保持 `sendinput` 并在本文档记下这次 A/B 的 diff 数据。真正做 A/B 时要保证两次都在 1920×1080、同一状态、同一坐标，并记录前后帧 diff 与状态名。

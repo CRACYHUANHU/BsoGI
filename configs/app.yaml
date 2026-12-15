@@ -3,6 +3,10 @@ capture:
   trigger_interval_ms: 50
   debug_save: false
   debug_dir: logs/frames
+# 输入后端：默认 sendinput（前台真实键鼠，实机验证有效）。
+# 窗口消息（postmessage）在本游戏未证实生效，默认不开；需要时可手动改成 postmessage
+# （后台投递、不动真实鼠标 / 不抢焦点，游戏认不认未确认）。
+# 结论与证据：docs/research/BACKGROUND_INPUT.md 末尾。
 input:
   backend: sendinput
   key_mode: vk
