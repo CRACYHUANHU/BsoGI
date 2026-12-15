@@ -528,6 +528,9 @@ check("嵌套参数（ocr.min_stamina / ocr.enabled）写回",
       and _dc["ocr"].get("enabled") is True, str(_dc.get("ocr")))
 
 # ── 独立任务页：每任务「配置」弹窗 ────────────────────────────────────
+_order_board_cls = gui_tk.task_registry().get("order_board")
+if _order_board_cls is not None:
+    _order_board_cls.hide_in_task_list = False  # 测试里临时恢复显示，验证配置弹窗
 app2._reload_tasks()
 root2.update_idletasks()
 if "order_board" in app2.tree.get_children():
@@ -552,13 +555,19 @@ if "order_board" in app2.tree.get_children():
         _dlg.destroy()
 else:
     check("独立任务列表有 order_board", False, str(app2.tree.get_children()))
+if _order_board_cls is not None:
+    _order_board_cls.hide_in_task_list = True   # 恢复隐藏
+    app2._reload_tasks()
+    root2.update_idletasks()
 
 # ── 独立任务页：卡片列表（替代 Treeview 表格）──────────────────────────
 print("\n独立任务卡片")
 _cards = getattr(app2, "_task_cards", {})
 _registry = gui_tk.task_registry()
+_visible_registry = [n for n, c in _registry.items()
+                     if not getattr(c, "hide_in_task_list", False)]
 check("独立任务页是卡片列表（每任务一张卡）",
-      bool(_cards) and list(_cards.keys()) == list(_registry.keys()), str(list(_cards.keys())))
+      bool(_cards) and list(_cards.keys()) == _visible_registry, str(list(_cards.keys())))
 _card_keys = ("badge", "title", "desc", "var", "check", "run_btn", "arrow", "body", "config_btn")
 check("卡片有徽章 / 标题 / 说明 / 启用开关 / ▶ 启动 / 箭头 / 配置按钮",
       bool(_cards) and all(all(k in c for k in _card_keys) for c in _cards.values()),
