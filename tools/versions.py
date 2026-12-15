@@ -128,7 +128,7 @@ def inspect(root: str) -> dict:
     plugins = os.path.join(game_dir, "AzurPromilia_Data", "Plugins")
     info["has_bili_sdk"] = os.path.isdir(os.path.join(plugins, "mj_sdk", "BLPlatform64"))
     info["has_ace"] = os.path.isdir(os.path.join(game_dir, "AntiCheatExpert"))
-    info["complete"] = info["exe"] and info["size_gb"] > globals().get("COMPLETE_GB", 20)
+    info["complete"] = info["exe"] and info["size_gb"] > globals().get("COMPLETE_GB", 20)  # 体积阈值(GB)
     return info
 
 

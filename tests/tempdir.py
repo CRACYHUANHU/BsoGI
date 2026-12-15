@@ -1,9 +1,4 @@
-"""测试用临时目录的统一管理（解决 mkdtemp 残留问题）。
-
-背景（真踩过）：
-    `tempfile.mkdtemp()` 建的目录**不会自动清理**。`test_versions.py` 为了
-    测"安装完整度"用 truncate 造了 25GB 稀疏文件，全检跑了几轮之后
-    C 盘只剩 1.5GB 可用，之后所有测试都报 No space left on device。
+"""测试用临时目录统一管理：登记后退出时自动清理。
 
 用法::
 
