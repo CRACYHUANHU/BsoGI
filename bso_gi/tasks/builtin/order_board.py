@@ -130,18 +130,36 @@ class OrderBoardTask(Task):
                 pass
         return -1
 
+    def _click_hub_orders_ocr(self, ctx: TaskContext) -> bool:
+        """从家园中枢点「订单看板」：模板没命中时，用 OCR 在右下按钮区找标签兜底。"""
+        try:
+            from .activity_daily import box_center, pick_text_box
+            items = list(ctx.read_text((1420, 940, 320, 110), min_conf=0.35) or [])
+            box = pick_text_box(items, ("订单看板", "订单", "看板"))
+            if box is None:
+                return False
+            cx, cy = box_center(box)
+        except Exception:  # noqa: BLE001
+            return False
+        ctx.log.action("订单看板：模板没命中，OCR 兜底点「订单看板」(%d,%d)", cx, cy)
+        ctx.click(cx, cy)
+        return True
+
     # ── 主流程 ────────────────────────────────────────────────────────
     def run(self, ctx: TaskContext) -> TaskResult:
         details: dict[str, str] = {}
 
-        if not self._goto_hub(ctx):
-            return TaskResult.defer(120, "不在家园中枢（先进入家园）")
-
+        # 可能已经从货品出售页左下角 (93,1038) 直接进入订单看板：已看板就不再按 ESC 乱退
         if not ctx.has("order_board_title", threshold=0.82):
-            if not click_if_found(ctx, "home_hub_orders", threshold=0.82):
-                return TaskResult.defer(120, "找不到订单看板按钮")
-            ctx.sleep(1.5)
-            ctx.invalidate()
+            if not self._goto_hub(ctx):
+                return TaskResult.defer(120, "不在家园中枢（先进入家园）")
+
+            if not ctx.has("order_board_title", threshold=0.82):
+                if not click_if_found(ctx, "home_hub_orders", threshold=0.82):
+                    if not self._click_hub_orders_ocr(ctx):
+                        return TaskResult.defer(120, "找不到订单看板按钮")
+                ctx.sleep(1.5)
+                ctx.invalidate()
         if not ctx.has("order_board_title", threshold=0.82):
             return TaskResult.defer(120, "没进入订单看板页面")
 
