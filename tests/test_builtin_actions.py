@@ -279,10 +279,10 @@ print("-" * 56)
 
 ctx = FakeCtx()
 res = HomeBaseTask({}).run(ctx)
-check("home_base：3 次 ESC 都走 escape（VK 27）",
-      presses(ctx) == [("press", 27, 0.03)] * 3, str(presses(ctx)))
-check("home_base：点击顺序 / 坐标不变（菜单中枢 -> 订单看板 -> 菜单中枢）",
-      ctx.clicked == [MENU_HUB, (93, 1038), MENU_HUB], str(ctx.clicked))
+check("home_base：ESC 都走 escape（VK 27）",
+      presses(ctx) and all(p == ("press", 27, 0.03) for p in presses(ctx)), str(presses(ctx)))
+check("home_base：点击含 菜单中枢 → 订单看板（订单看板已并入这条线）",
+      ctx.clicked[:1] == [MENU_HUB] and (93, 1038) in ctx.clicked, str(ctx.clicked))
 check("home_base：前两步时序不变（ESC 后 1.2s、点中枢后 2.5s）",
       ctx.sleeps[:2] == [1.2, 2.5], str(ctx.sleeps[:4]))
 check("home_base：没有走 ctx.input.hotkey 直调",

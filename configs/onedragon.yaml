@@ -11,7 +11,6 @@ configs:
     - claim_rewards
     - daily_commission
     - home_base
-    - order_board
     - commission_activity
     - combat
     - menu_roundtrip
@@ -21,7 +20,7 @@ configs:
       claim_rewards: true
       daily_commission: false
       home_base: true
-      order_board: true
+      order_board: false
       commission_activity: true
       activity_daily: false
       combat: false

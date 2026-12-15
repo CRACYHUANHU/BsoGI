@@ -66,7 +66,13 @@ class HomeBaseTask(Task):
         ctx.click(93, 1038)      # 货品出售页左下角「订单看板」
         ctx.sleep(3.0)
         ctx.invalidate()
-        d["订单看板"] = "✓"
+        # 订单看板也是一条线：进来后直接跑订单看板任务（提交/按需生产/领取/刷新）
+        try:
+            from .order_board import OrderBoardTask
+            _ob = OrderBoardTask(self.config).run(ctx)
+            d["订单看板"] = getattr(_ob, "message", "✓")
+        except Exception as exc:  # noqa: BLE001
+            d["订单看板"] = f"出错: {exc}"
 
         # ③ 回中枢：ESC → 点菜单底部「家园中枢」（不在家园时也能点它）→ 耕作小屋
         get_actions().press(ctx, "escape")
