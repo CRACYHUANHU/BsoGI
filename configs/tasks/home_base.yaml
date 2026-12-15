@@ -3,3 +3,5 @@ interval: 14400
 load_timeout: 60
 feed_enabled: false
 feed_golden: false
+
+run_timeout: 1800

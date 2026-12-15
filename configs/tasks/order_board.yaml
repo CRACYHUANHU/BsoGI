@@ -6,3 +6,5 @@ do_jump: true
 produce: true
 refresh_enabled: true
 refresh_max_per_run: 1
+
+run_timeout: 1800

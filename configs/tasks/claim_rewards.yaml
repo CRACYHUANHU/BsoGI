@@ -11,3 +11,5 @@ max_rounds: 12            # 活跃页「领取」最多循环次数
 # 相关模板（templates/）：
 #   menu_btn_mail, mail_claim_all, popup_close,
 #   menu_btn_activity, activity_page, activity_claim, hud_minimap
+
+run_timeout: 1800
