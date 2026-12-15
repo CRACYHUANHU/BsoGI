@@ -582,12 +582,24 @@ class CommissionActivityTask(Task):
         if not self._ocr_available(ctx):
             ctx.log.warn("没有 OCR，无法定位条目「%s」；按用户要求不盲点固定坐标", self.target)
             return False
-        self._wait_until(
-            ctx,
-            lambda: self._has_text_box(ctx, ROW_REGION, (self.target,)) is not None,
-            min(15.0, max(0.1, self.open_timeout)))
-        # 有 OCR 时必须真的看到目标条目才点；同级的「管管奇波，救救草药」不选
-        box = self._has_text_box(ctx, ROW_REGION, (self.target,))
+        box = None
+        for _retry in range(3):
+            self._wait_until(
+                ctx,
+                lambda: self._has_text_box(ctx, ROW_REGION, (self.target,)) is not None,
+                min(5.0, max(0.1, self.open_timeout)))
+            box = self._has_text_box(ctx, ROW_REGION, (self.target,))
+            if box is not None:
+                break
+            # 点了没看到列表刷新 → 重新识别难度按钮再点一次（不放弃）
+            m2 = self._find_template(ctx, DIFFICULTY_TEMPLATE, DIFFICULTY_REGION)
+            if m2 is None:
+                ctx.log.warn("[没找到] 难度 %s 按钮，无法重试", self.difficulty)
+                break
+            ctx.log.warn("[重试] 点难度 %s 后没看到「%s」，再点一次（第 %d 次）",
+                         self.difficulty, self.target, _retry + 1)
+            ctx.click_match(m2)
+            ctx.sleep(self.click_delay)
         if box is None:
             ctx.log.warn("[没找到] 危机讨伐条目「%s」，不盲点", self.target)
             return False
