@@ -31,7 +31,7 @@ class App:
     def __init__(
         self,
         capture_backend: str = "auto",
-        input_backend: str = "auto",
+        input_backend: str | None = None,
         only_tasks: Optional[list[str]] = None,
         dry_run: bool = False,
         on_event: Optional[Callable[[SchedulerEvent], None]] = None,
