@@ -1,6 +1,5 @@
 capture:
   backend: auto
-  # 触发器轮询间隔（毫秒，启动页「截图器设置」可改）
   trigger_interval_ms: 50
   debug_save: false
   debug_dir: logs/frames
@@ -23,7 +22,6 @@ window:
   - e:\azurpromilia\
   - f:\azurpromilia bilibili\
   auto_focus: true
-  # 启动页「选择窗口」写入的窗口句柄（0 = 自动找游戏窗口）
   hwnd: 0
 behavior:
   jitter: 3
@@ -50,12 +48,10 @@ log:
   keep_days: 7
 enable_tasks: []
 disabled_tasks: []
-# 启动页的启动参数
 launch:
-  path: ''
+  path: F:\AzurPromilia bilibili
   args: -popupwindow -screen-width 1920 -screen-height 1080
   auto_enter: true
   start_with_bot: false
-# 通知（当前版本没有系统通知，开启后只写运行日志）
 notify:
   enabled: false

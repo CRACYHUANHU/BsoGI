@@ -3616,7 +3616,19 @@ class AppFrame(ttk.Frame):
         if self.worker and self.worker.is_alive(): return
         self._start_manage(); self.btn_start.set_enabled(False); self.btn_stop.set_enabled(True)
     def _stop(self):
-        self._stop_manage(); self.btn_start.set_enabled(True); self.btn_stop.set_enabled(False)
+        # 停止放到后台线程里做，避免 core.stop() 的等待把界面卡住（表现为“点了没反应”）
+        try:
+            self._log('停止中…')
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            threading.Thread(target=self._stop_manage, daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.btn_start.set_enabled(True); self.btn_stop.set_enabled(False)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _open(path):

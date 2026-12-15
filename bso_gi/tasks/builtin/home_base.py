@@ -67,9 +67,7 @@ class HomeBaseTask(Task):
         ctx.invalidate()
         d["订单看板"] = "✓"
 
-        # ③ 回中枢：ESC ×2 → 菜单 → 点菜单底部「家园中枢」→ 2.5s → 耕作小屋
-        ctx.key(VK_ESC)
-        ctx.sleep(1.2)
+        # ③ 回中枢：ESC → 点菜单底部「家园中枢」（不在家园时也能点它）→ 耕作小屋
         ctx.key(VK_ESC)
         ctx.sleep(1.2)
         ctx.invalidate()
@@ -99,13 +97,8 @@ class HomeBaseTask(Task):
         else:
             d["一键添加"] = "×"
 
-        # ⑥ 关闭种子仓库 → 离开家园回大世界
+        # ⑥ 关闭种子仓库，结束（不做离开家园，不再多按 ESC）
         ctx.key(VK_ESC)
         ctx.sleep(1.0)
-        ctx.key(VK_ESC)
-        ctx.sleep(1.0)
-        ctx.key(VK_H)
-        ctx.sleep(2.5)
-        ctx.invalidate()
 
         return TaskResult.done("家园基础流程完成", **d)
