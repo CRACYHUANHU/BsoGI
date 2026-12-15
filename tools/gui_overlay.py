@@ -55,7 +55,7 @@ class Overlay:
         w.configure(bg="#000000")         # 稍后整体透明
         w.attributes("-topmost", True)
         try:
-            w.attributes("-alpha", 0.0)   # 先透明再设置内容
+            w.attributes("-alpha", 0.85)  # 半透明（原来设 0.0 后面没人改回来 → 永远看不见）
         except tk.TclError:
             pass
         self._win = w
