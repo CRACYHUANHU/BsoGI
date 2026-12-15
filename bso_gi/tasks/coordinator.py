@@ -162,6 +162,8 @@ class TaskCoordinator:
         self._last_error = ""
         self._last_finished_at = 0.0
         self._app: Any = None
+        #: 可选的识别结果可视化回调（GUI 接 Overlay）；None = 不发布
+        self.on_recognition: Optional[Callable[[dict], None]] = None
         self._session_cache: Any = None
         self._thread: Optional[threading.Thread] = None
         self._shutdown = False
@@ -958,6 +960,11 @@ class TaskCoordinator:
                 if job.kind == "resident":
                     task.next_run = time.time() + self.resident_retry_delay
                 continue
+            try:
+                if getattr(self, "on_recognition", None) is not None:
+                    ctx.on_recognition = self.on_recognition
+            except Exception:  # noqa: BLE001
+                pass
             not_ready = False
             if needs_app:
                 ready, ready_state = self._wait_game_ready(ctx, job_cancel, task.name)

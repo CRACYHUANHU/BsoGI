@@ -2783,6 +2783,25 @@ class AppFrame(ttk.Frame):
         except Exception as e:  # noqa: BLE001
             self._log(f'保存通知开关失败: {e}')
 
+    def _on_recognition(self, rec):
+        """flow 引擎识别结果 → 主线程 Overlay 识别框（红=recognize，绿=expect）。"""
+        try:
+            self.after(0, lambda r=dict(rec): self._show_recognition_boxes(r))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _show_recognition_boxes(self, rec):
+        ov = getattr(self, '_overlay', None)
+        if ov is None:
+            return
+        try:
+            keep = getattr(self, '_recent_recognition', [])
+            keep.append(rec)
+            self._recent_recognition = keep[-8:]
+            ov.set_recognition_boxes(self._recent_recognition)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _notify(self, message):
         """通知入口：当前版本只写运行日志（开关在设置页）。返回是否输出了通知。"""
         try:
@@ -2960,6 +2979,12 @@ class AppFrame(ttk.Frame):
             ]
             self._overlay = Overlay(self.master, w.hwnd, lines)
             self._log(f'叠加层已挂到游戏窗口 0x{w.hwnd:X}')
+            # flow 识别结果 → 遮罩识别框（红=recognize，绿=expect）
+            try:
+                if getattr(self, 'coordinator', None) is not None:
+                    self.coordinator.on_recognition = self._on_recognition
+            except Exception:  # noqa: BLE001
+                pass
             # 点击动效层（透明穿透）：任务每次点击 → 在点击位置闪一圈
             try:
                 from gui_clickfx import ClickFX
