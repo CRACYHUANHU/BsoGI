@@ -291,6 +291,11 @@ class TaskContext:
             y += random.randint(-r, r)
         self.input.click(x, y, button)
         try:
+            from .. import feedback as _fb
+            _fb.click_feedback(x, y)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             self.log.info("点击 (%d,%d) %s", x, y, "左键" if button == "left" else button)
         except Exception:  # noqa: BLE001
             pass
@@ -305,6 +310,11 @@ class TaskContext:
         except Exception:  # noqa: BLE001
             nm = ""
         self.input.click(cx, cy, button)
+        try:
+            from .. import feedback as _fb
+            _fb.click_feedback(cx, cy)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.log.info("点击模板 %s (%d,%d) %s", nm or "?", cx, cy,
                           "左键" if button == "left" else button)

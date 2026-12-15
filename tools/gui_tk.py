@@ -2924,6 +2924,14 @@ class AppFrame(ttk.Frame):
             ]
             self._overlay = Overlay(self.master, w.hwnd, lines)
             self._log(f'叠加层已挂到游戏窗口 0x{w.hwnd:X}')
+            # 点击动效层（透明穿透）：任务每次点击 → 在点击位置闪一圈
+            try:
+                from gui_clickfx import ClickFX
+                from bso_gi import feedback as _fb
+                self._clickfx = ClickFX(self.master, w.hwnd)
+                _fb.set_click_feedback(self._clickfx.flash)
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as e:  # noqa: BLE001
             self._log(f'叠加层挂载失败: {e}')
 
