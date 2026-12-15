@@ -1027,6 +1027,19 @@ class AppFrame(ttk.Frame):
         with ScreenCapture(hwnd) as cap:
             f = cap.grab()
             img = f.image
+        # 先 OCR 找「启动游戏」文字（新版 1.0.0 启动器是圆角大按钮，蓝色块匹配不到）
+        cx = cy = None
+        try:
+            from bso_gi.vision.ocr import Ocr
+            from bso_gi.capture.frame import Frame as _Frame
+            for _r in Ocr().read(_Frame(image=img)):
+                if "启动游戏" in getattr(_r, "text", ""):
+                    _b = _r.box
+                    cx, cy = _b[0] + _b[2] // 2, _b[1] + _b[3] // 2
+                    out["steps"].append(f"OCR 找到「启动游戏」按钮 ({cx},{cy})")
+                    break
+        except Exception:  # noqa: BLE001
+            pass
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, (95, 120, 150), (115, 255, 255))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
@@ -1037,7 +1050,9 @@ class AppFrame(ttk.Frame):
             x, y, w_, h_ = cv2.boundingRect(c)
             if w_ > W * 0.08 and w_ > h_ * 1.5 and y > H * 0.6 and w_ * h_ > best_area:
                 best, best_area = (x, y, w_, h_), w_ * h_
-        if best:
+        if cx is not None:
+            pass  # 已由 OCR 定位
+        elif best:
             x, y, w_, h_ = best
             cx, cy = x + w_ // 2, y + h_ // 2
             out["steps"].append(f"按钮 ({cx},{cy})")
