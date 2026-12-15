@@ -26,8 +26,21 @@ class OpenGameTask(Task):
 
     def __init__(self, config=None):
         super().__init__(config)
-        self.launcher = self.config.get("launcher", self.DEFAULT_LAUNCHER)
-        self.game_exe = self.config.get("game_exe", self.DEFAULT_GAME_EXE)
+        # 双服适配：配置里写 server（official / bilibili）时按 configs/servers.yaml 解析；
+        # 否则用 configs/servers.yaml 的 default；再否则用下面写死的兜底路径
+        launcher = self.config.get("launcher")
+        game_exe = self.config.get("game_exe")
+        server_key = self.config.get("server")
+        try:
+            from ...servers import get_server, default_server, server_launcher
+            srv = get_server(server_key) if server_key else default_server()
+            if srv:
+                launcher = launcher or server_launcher(srv)
+                game_exe = game_exe or srv.get("game_exe") or None
+        except Exception:  # noqa: BLE001
+            pass
+        self.launcher = launcher or self.DEFAULT_LAUNCHER
+        self.game_exe = game_exe or self.DEFAULT_GAME_EXE
         self.launch_timeout = float(self.config.get("launch_timeout", 180))
 
     def run(self, ctx: TaskContext) -> TaskResult:

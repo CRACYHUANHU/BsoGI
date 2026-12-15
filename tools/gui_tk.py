@@ -32,6 +32,7 @@ class AppFrame(ttk.Frame):
         self._stats = {'runs': 0, 'ok': 0, 'last': '尚未运行'}
         self._build_nav(); self._build_content(); self._build_pages()
         self._show_page('home')
+        self.after(250, self._scan_servers)   # 自动扫描磁盘上的官服 / B服
         self.after(150, self._drain_log)
         self.after(300, self._refresh_status)
         self.after(800, self._refresh_history)
@@ -116,20 +117,31 @@ class AppFrame(ttk.Frame):
         from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
 
         api.set_process_dpi_aware()
-        launcher = args.get("launcher", os.path.join(
-            os.path.dirname(os.path.dirname(ROOT)),
-            "AzurPromilia", "1.0.2.2", "launcher.exe"))
-        # 优先用配置里的路径
-        try:
-            import yaml
+        # 启动器路径解析：GUI 传入的 path（根目录或 launcher.exe）/ server（官服 / B服）
+        from bso_gi.servers import (default_launcher, get_server,
+                                    resolve_launcher, server_for_path,
+                                    server_launcher)
+        raw = args.get("path") or args.get("launcher")
+        launcher = None
+        if raw:
+            launcher = resolve_launcher(raw)
+        if not launcher:
+            srv = get_server(args.get("server")) or server_for_path(raw) or None
+            launcher = server_launcher(srv) if srv else None
+        if not launcher:
+            launcher = default_launcher()
+        if not launcher:
+            # 最后兜底：老配置 configs/tasks/open_game.yaml
+            try:
+                import yaml
 
-            p = os.path.join(ROOT, "configs", "tasks", "open_game.yaml")
-            if os.path.exists(p):
-                with open(p, encoding="utf-8") as f:
-                    c = yaml.safe_load(f) or {}
-                launcher = c.get("launcher", launcher)
-        except Exception:  # noqa: BLE001
-            pass
+                p = os.path.join(ROOT, "configs", "tasks", "open_game.yaml")
+                if os.path.exists(p):
+                    with open(p, encoding="utf-8") as f:
+                        c = yaml.safe_load(f) or {}
+                    launcher = resolve_launcher(c.get("root")) or c.get("launcher")
+            except Exception:  # noqa: BLE001
+                pass
 
         out: dict = {"steps": []}
 
@@ -389,16 +401,70 @@ class AppFrame(ttk.Frame):
         left.pack(side='left', fill='both', expand=True, padx=18, pady=14)
         self._light_label(left, '▷  启动游戏', 13, '#111318', bold=True).pack(anchor='w')
         self._light_label(left, '粘贴你的游戏路径，启动器会打开游戏', 9, '#7a8190').pack(anchor='w', pady=(1, 8))
+
+        # 服务器选择（官服 / B服），启动时自动扫描磁盘填充
+        srow = tk.Frame(left, bg='#ffffff')
+        srow.pack(fill='x', pady=(0, 6))
+        self._light_label(srow, '服务器', 9, '#7a8190').pack(side='left')
+        self.var_server = tk.StringVar(value='')
+        self.cb_server = ttk.Combobox(srow, textvariable=self.var_server, width=10,
+                                      state='readonly', values=[])
+        self.cb_server.pack(side='left', padx=6)
+        self.cb_server.bind('<<ComboboxSelected>>', self._on_server_change)
+        self._light_label(srow, '（自动读取磁盘上的安装路径）', 8, '#a0a6b2').pack(side='left')
+
         row = tk.Frame(left, bg='#ffffff')
         row.pack(fill='x')
         e = ttk.Entry(row, width=44)
-        e.insert(0, 'E:\\AzurPromilia')
         e.pack(side='left')
         self.ent_game = e
         self._btn(row, text='选择', command=self._choose_game, bg='#f2f4f8', fg='#3b4252',
                   hover='#e6e9f0', active='#e6e9f0', radius=12, padx=14, pady=8).pack(side='left', padx=7)
         self._btn(row, text='启动', command=self._launch_game, bg=BLUE, fg='white',
                   hover='#669dff', active=BLUE, radius=12, padx=22, pady=8).pack(side='right')
+
+    def _scan_servers(self):
+        """后台扫描磁盘上的官服 / B服 安装，填充服务器下拉框与路径。"""
+        def work():
+            try:
+                from bso_gi.servers import discover_servers
+                servers = discover_servers()
+            except Exception:  # noqa: BLE001
+                servers = []
+            self.master.after(0, lambda: self._apply_servers(servers))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_servers(self, servers):
+        self._servers = {s["name"]: s for s in servers}
+        names = [s["name"] for s in servers]
+        try:
+            self.cb_server.configure(values=names)
+        except Exception:  # noqa: BLE001
+            pass
+        if names and not self.var_server.get():
+            # 默认选 servers.yaml 的 default（B服），否则第一个
+            try:
+                from bso_gi.servers import default_server
+                d = default_server()
+                name = d["name"] if d and d["name"] in names else names[0]
+            except Exception:  # noqa: BLE001
+                name = names[0]
+            self.var_server.set(name)
+            self._fill_server_path(name)
+
+    def _fill_server_path(self, name):
+        srv = getattr(self, '_servers', {}).get(name)
+        if not srv:
+            return
+        try:
+            self.ent_game.delete(0, 'end')
+            self.ent_game.insert(0, srv.get('root') or srv.get('launcher') or '')
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_server_change(self, _event=None):
+        self._fill_server_path(self.var_server.get())
 
     def _quick_cards(self, p):
         row = tk.Frame(p, bg='#ffffff')
@@ -483,8 +549,23 @@ class AppFrame(ttk.Frame):
 
     def _choose_game(self):
         from tkinter import filedialog
-        d = filedialog.askdirectory(title='选择游戏目录', parent=self.master, initialdir='E:\\')
-        if d: self.ent_game.delete(0, 'end'); self.ent_game.insert(0, d)
+        try:
+            init = os.path.dirname(self.ent_game.get().strip()) or 'E:\\'
+        except Exception:  # noqa: BLE001
+            init = 'E:\\'
+        d = filedialog.askdirectory(title='选择游戏目录', parent=self.master,
+                                    initialdir=init if os.path.isdir(init) else 'E:\\')
+        if d:
+            self.ent_game.delete(0, 'end')
+            self.ent_game.insert(0, d)
+            # 选完路径后自动反选服务器下拉框
+            try:
+                from bso_gi.servers import server_for_path
+                srv = server_for_path(d)
+                if srv:
+                    self.var_server.set(srv.get('name', ''))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _launch_game(self):
         """点一下「启动」直接进游戏：后台线程跑，别卡 GUI。"""
@@ -497,7 +578,8 @@ class AppFrame(ttk.Frame):
 
         def work():
             try:
-                res = self._cmd_launch_game({'path': path})
+                res = self._cmd_launch_game({'path': path,
+                                              'server': self.var_server.get()})
                 ok = res.get('ok')
                 steps = res.get('steps') or []
                 for s in steps:

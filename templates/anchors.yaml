@@ -1,55 +1,83 @@
 hud_minimap:
-  have: false
-  desc: 左上角小地图外框
+  have: true
+  desc: 左上角小地图（B服 1920x1080）
   scales:
   - 0.9
   - 1.0
   - 1.1
-  threshold: 0.85
+  threshold: 0.8
 hud_skillbar:
-  have: false
-  desc: 底部技能栏（右侧外围一圈技能图标）
+  have: true
+  desc: 底部技能栏（B服）
   scales:
   - 0.9
   - 1.0
   - 1.1
-  threshold: 0.82
+  threshold: 0.8
 hud_quest_tracker:
-  have: false
-  desc: 左侧任务追踪栏
-  threshold: 0.85
+  have: true
+  desc: 左侧任务追踪栏（B服）
+  threshold: 0.8
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 menu_panel_bg:
   have: false
   desc: 菜单面板的标题栏或边框
   threshold: 0.82
 menu_btn_mail:
-  have: false
-  desc: 菜单里的「邮件」入口
+  have: true
+  desc: 菜单顶部信封（邮件）
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 menu_btn_signin:
   have: false
   desc: 菜单里的「签到」入口
   threshold: 0.85
 menu_btn_activity:
-  have: false
-  desc: 菜单里的「活动 / 活跃」入口
+  have: true
+  desc: 菜单顶部「活动」F1
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 menu_btn_shop:
-  have: false
-  desc: 菜单里的「商城」入口
+  have: true
+  desc: 菜单右侧「商城」
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 menu_btn_commission:
-  have: false
-  desc: 菜单里的「委托」入口
+  have: true
+  desc: 菜单右侧「委托」
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 menu_btn_home:
-  have: false
-  desc: 菜单里的「家园」入口
+  have: true
+  desc: 菜单底部「家园」
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 mail_claim_all:
-  have: false
-  desc: 邮件「一键领取」
+  have: true
+  desc: 邮件「全部领取」
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 mail_confirm:
   have: false
   desc: 邮件领取后的「确认」弹窗按钮
@@ -67,9 +95,13 @@ shop_free_gift:
   desc: 商城「免费礼包 / 每日免费」
   threshold: 0.85
 popup_close:
-  have: false
+  have: true
   desc: 弹窗右上角 X
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 popup_confirm:
   have: false
   desc: 弹窗「确认 / 确定」
@@ -149,4 +181,52 @@ home_feed:
 home_craft_collect:
   have: false
   desc: 工作台 / 炉灶「收取产出」
+  threshold: 0.85
+menu_btn_activity_reward:
+  have: true
+  desc: 菜单顶部「活跃」F5
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+  threshold: 0.85
+menu_btn_mission:
+  have: true
+  desc: 菜单顶部「任务」J
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+  threshold: 0.85
+menu_btn_team:
+  have: true
+  desc: 菜单顶部「编队」L
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+  threshold: 0.85
+menu_btn_role:
+  have: true
+  desc: 菜单顶部「角色」C
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+  threshold: 0.85
+menu_btn_backpack:
+  have: true
+  desc: 菜单底部「背包」
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+  threshold: 0.85
+mail_delete_all:
+  have: true
+  desc: 邮件「全部删除」
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
   threshold: 0.85

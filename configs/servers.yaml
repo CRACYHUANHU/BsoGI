@@ -1,0 +1,14 @@
+# 蓝色星原：旅谣 服务器（官服 / B服）路径配置
+# GUI 启动页的「服务器」下拉框、启动器路径解析、任务 open_game 都读这里
+default: bilibili
+servers:
+  official:
+    name: 官服
+    root: E:\AzurPromilia
+    launcher: E:\AzurPromilia\1.0.2.2\launcher.exe
+    game_exe: E:\AzurPromilia\AzurPromilia_Game\AzurPromilia.exe
+  bilibili:
+    name: B服
+    root: F:\AzurPromilia bilibili
+    launcher: F:\AzurPromilia bilibili\1.0.2.3\launcher.exe
+    game_exe: F:\AzurPromilia bilibili\AzurPromilia_Game\AzurPromilia.exe

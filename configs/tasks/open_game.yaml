@@ -1,5 +1,6 @@
-launcher: E:\AzurPromilia\1.0.2.2\launcher.exe
-game_exe: E:\AzurPromilia\AzurPromilia_Game\AzurPromilia.exe
+launcher: F:\AzurPromilia bilibili\1.0.2.3\launcher.exe
+game_exe: F:\AzurPromilia bilibili\AzurPromilia_Game\AzurPromilia.exe
 launch_timeout: 300
 enabled: true
 interval: 3600
+server: bilibili

@@ -1,32 +1,13 @@
-# 领取类任务：邮件 / 签到 / 活跃 / 免费礼包
+# 领取类任务（B服实测流程）：邮件 + 每日活跃
 enabled: true
 interval: 14400           # 4 小时
-max_rounds: 12
+max_rounds: 12            # 活跃页「领取」最多循环次数
 
-# 每一项：
-#   label    显示名
-#   entry    进入该界面的按钮模板名（templates/ 下的 png 文件名，不含扩展名）
-#   buttons  进去之后要点哪些"领取"按钮模板
-#   exit_esc 领完按几次 ESC 退出
+# 流程在 bso_gi/tasks/builtin/claim_rewards.py 里写死（B服 1920x1080 实测）：
+#   ESC 开菜单 → 信封（menu_btn_mail）→ 全部领取（mail_claim_all）→ 关「获得」弹窗
+#   ESC 开菜单 → 活跃（menu_btn_activity）→ 逐个点「领取」（activity_claim）
+#   ESC 回主界面（hud_minimap）
 #
-# 模板还没采集时，这一项会被跳过并记日志，不会卡死。
-steps:
-  - label: 邮件
-    entry: menu_btn_mail
-    buttons: [mail_claim_all, mail_confirm]
-    exit_esc: 1
-
-  - label: 每日签到
-    entry: menu_btn_signin
-    buttons: [signin_claim]
-    exit_esc: 1
-
-  - label: 活跃奖励
-    entry: menu_btn_activity
-    buttons: [activity_claim]
-    exit_esc: 1
-
-  - label: 免费礼包
-    entry: menu_btn_shop
-    buttons: [shop_free_gift]
-    exit_esc: 2
+# 相关模板（templates/）：
+#   menu_btn_mail, mail_claim_all, popup_close,
+#   menu_btn_activity, activity_page, activity_claim, hud_minimap

@@ -19,6 +19,7 @@ window:
   - UnityWndClass
   path_hints:
   - e:\azurpromilia\
+  - f:\azurpromilia bilibili\
   auto_focus: true
 behavior:
   jitter: 3
