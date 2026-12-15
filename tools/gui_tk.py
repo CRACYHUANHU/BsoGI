@@ -497,8 +497,44 @@ class AppFrame(ttk.Frame):
             ('开始监听', self._start), ('停止托管', self._stop), ('刷新状态', self._refresh_status)])
 
     def _build_pipeline(self, p):
-        self._simple_page(p, '一条龙', '按顺序运行打开游戏、检测和日常任务', [
-            ('运行预检', self._run_doctor), ('启动游戏', self._launch_game), ('开始托管', self._start)])
+        """一条龙：左「任务列表」右「配置」（照 BetterGI 的布局：任务链 + 配置）。"""
+        head = self._section(p, '一条龙', '按顺序运行打开游戏、检测和日常任务', top=18)
+        row = tk.Frame(head, bg=CARD); row.pack(fill='x', padx=18, pady=12)
+        for text, fn in [('运行预检', self._run_doctor), ('启动游戏', self._launch_game), ('开始托管', self._start)]:
+            self._btn(row, text=text, command=fn, padx=10, pady=6).pack(side='left', padx=(0, 6))
+
+        body = tk.Frame(p, bg=BG); body.pack(fill='both', expand=True, padx=24, pady=(0, 10))
+        left = tk.Frame(body, bg=CARD); left.pack(side='left', fill='both', expand=True, padx=(0, 8))
+        right = tk.Frame(body, bg=CARD); right.pack(side='left', fill='both', expand=True, padx=(8, 0))
+
+        tk.Label(left, text='任务列表', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(anchor='w', padx=12, pady=(10, 4))
+        self.txt_pipeline = tk.Text(left, height=14, bg=CARD, fg=TEXT, relief='flat',
+                                    font=('Consolas', 10), wrap='word', padx=10, pady=6)
+        self.txt_pipeline.pack(fill='both', expand=True, padx=8, pady=(0, 10))
+        try:
+            from bso_gi.tasks.registry import all_tasks
+            tasks = all_tasks()
+            order = [n for n in ('open_game', 'claim_rewards', 'home_base', 'order_board', 'daily_commission', 'combat')
+                     if n in tasks]
+            lines = []
+            for i, name in enumerate(order, 1):
+                cls = tasks[name]
+                lines.append(f'{i}. {cls.label}    {"启用" if cls.default_enabled else "停用"}')
+            self.txt_pipeline.insert('end', '\n'.join(lines))
+        except Exception as e:  # noqa: BLE001
+            self.txt_pipeline.insert('end', f'加载失败: {e}')
+
+        tk.Label(right, text='配置', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(anchor='w', padx=12, pady=(10, 4))
+        tk.Label(right, text='默认配置（按上面任务列表顺序执行）', bg=CARD, fg=DIM,
+                 font=(FONT, 10)).pack(anchor='w', padx=12)
+        self.txt_pipeline_cfg = tk.Text(right, height=14, bg=CARD, fg=TEXT, relief='flat',
+                                        font=('Consolas', 10), wrap='word', padx=10, pady=6)
+        self.txt_pipeline_cfg.pack(fill='both', expand=True, padx=8, pady=(4, 10))
+        self.txt_pipeline_cfg.insert('end',
+            '一条龙 = 按顺序执行已启用的任务：\n'
+            '  1. 启动游戏\n  2. 领取邮件活跃\n  3. 家园收取\n  4. 订单看板\n\n'
+            '要改顺序/开关：到「独立任务」页启用/禁用对应任务。\n'
+            '  （点「开始托管」开始跑，点顶部「■ 停止」停）')
 
     def _build_settings(self, p):
         head = self._section(p, '界面', '白色主题')
