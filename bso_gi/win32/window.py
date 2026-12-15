@@ -186,10 +186,26 @@ def list_candidate_windows(profile: GameProfile = AZUR_PROMILIA) -> list[WindowI
 
 
 def find_game_window(profile: GameProfile = AZUR_PROMILIA, min_score: float = 39.0) -> Optional[WindowInfo]:
-    """返回最可信的游戏窗口；没有就返回 None。"""
-    for w in list_candidate_windows(profile):
+    """返回最可信的游戏窗口；没有就返回 None。
+
+    找不到时把候选细节（hwnd/pid/exe/类名/标题/分数/理由）写进日志，
+    方便判断「候选 N 个」到底是哪几个窗口。
+    """
+    cands = list_candidate_windows(profile)
+    for w in cands:
         if w.score >= min_score:
             return w
+    try:
+        import logging
+        logging.getLogger(__name__).info(
+            "find_game_window: 没有达到阈值 %.0f 的候选，共 %d 个：%s",
+            min_score, len(cands),
+            "; ".join(
+                f"hwnd=0x{w.hwnd:X} pid={w.pid} exe={w.exe_name} class={w.class_name} "
+                f"title={w.title!r} score={w.score:.0f} ({w.reason})"
+                for w in cands) or "无")
+    except Exception:  # noqa: BLE001
+        pass
     return None
 
 
