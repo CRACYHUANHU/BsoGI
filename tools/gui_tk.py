@@ -834,6 +834,7 @@ class AppFrame(ttk.Frame):
             args.get("path") or args.get("launcher"),
             args.get("server"),
             auto_enter=bool(args.get("auto_enter", True)),
+            direct=bool(args.get("direct", True)),
             **kwargs,
         )
 

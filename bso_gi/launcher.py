@@ -359,6 +359,7 @@ def launch_game(
     state_detector: Optional[Callable[[Any], str]] = None,
     servers: Any = None,
     open_game_cfg: Optional[str] = None,
+    direct: bool = False,
 ) -> dict:
     """自动启动就绪流水线：启动器 → 点「启动游戏」→ 等游戏窗口 → 点「开始旅程」。
 
@@ -407,6 +408,40 @@ def launch_game(
 
     if not launcher or not os.path.exists(str(launcher)):
         return {"ok": False, "error": f"启动器不存在: {launcher}", "steps": steps}
+
+    # 直接启动游戏本体（跳过启动器）：launcher 在 <root>/<ver>/launcher.exe，
+    # 本体在 <root>/AzurPromilia_Game/AzurPromilia.exe
+    if direct:
+        try:
+            _root = os.path.dirname(os.path.dirname(str(launcher)))
+            _game_exe = os.path.join(_root, "AzurPromilia_Game", "AzurPromilia.exe")
+        except Exception:  # noqa: BLE001
+            _game_exe = ""
+        if _game_exe and os.path.isfile(_game_exe):
+            deadline = mono() + max(0.0, float(timeout))
+            errors = locals().get("errors_map")
+            add(f"直接启动游戏本体 {_game_exe}（跳过启动器）")
+            popen_fn([_game_exe], cwd=os.path.dirname(_game_exe),
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            game_w = None
+            while mono() < deadline:
+                sleeper(0.5)
+                game_w = find_win()
+                if game_w is not None:
+                    break
+            if game_w is None:
+                return {"ok": False, "error": "等不到游戏窗口", "steps": steps}
+            add(f"游戏窗口就绪 0x{int(game_w.hwnd):X} {game_w.client_size}")
+            if not auto_enter:
+                add("已关闭「自动进入游戏」，跳过点「开始旅程」")
+                return {"ok": True, "steps": steps}
+            ok_click = _click_start_journey(
+                int(game_w.hwnd), capture_factory=cap_factory, ocr_reader=read_ocr,
+                input_factory=input_factory_fn, state_detector=detect, api=api_obj,
+                sleeper=sleeper, mono=mono, deadline=deadline, logger=logger,
+            )
+            add("已点「开始旅程」" if ok_click else "点「开始旅程」超时")
+            return {"ok": True, "steps": steps}
 
     deadline = mono() + max(0.0, float(timeout))
     add(f"启动 {launcher}")
