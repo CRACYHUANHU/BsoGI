@@ -398,8 +398,10 @@ def launch_game(
         sleeper(0.5)
         hwnd = 0
 
-    # 找启动器主窗口：Electron 主窗口可能隐藏（只露 160x28 小窗）→ 枚举所有窗口
+    # 找启动器主窗口：先等它自己把窗口显示出来（旧版是 Popen 后等 12 秒再找，能正常起）；
+    # 只有等不到「可见」主窗口（超时）才把隐藏的主窗口 ShowWindow 出来。
     scan_deadline = min(deadline, mono() + LAUNCHER_WINDOW_WAIT)
+    hidden_candidate = 0
     while True:
         for h in api_obj.enum_windows(visible_only=False):
             t = api_obj.get_window_text(h)
@@ -407,13 +409,22 @@ def launch_game(
             if any(k in _ts2 for k in LAUNCHER_TITLE_KEYWORDS) and "BsoGI" not in _ts2 and "助手" not in _ts2:
                 r = api_obj.get_client_rect(h)
                 if getattr(r, "width", 0) > 500:
-                    hwnd = int(h)
-                    break
+                    try:
+                        vis = bool(api_obj.user32.IsWindowVisible(h))
+                    except Exception:  # noqa: BLE001
+                        vis = False
+                    if vis:
+                        hwnd = int(h)
+                        break
+                    if not hidden_candidate:
+                        hidden_candidate = int(h)
         if hwnd:
             break
         if mono() >= scan_deadline:
             break
-        sleeper(1.0)
+        sleeper(0.5)
+    if not hwnd and hidden_candidate:
+        hwnd = hidden_candidate
     if not hwnd:
         return {"ok": False, "error": "等不到启动器窗口", "steps": steps}
     try:
