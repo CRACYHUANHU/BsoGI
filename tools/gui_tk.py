@@ -1035,16 +1035,35 @@ class AppFrame(ttk.Frame):
         hero.pack(fill='x', padx=22, pady=(4, 14))
         banner = tk.Canvas(hero, bg=light, highlightthickness=0, height=212)
         banner.pack(fill='x')
-        # 横幅使用源图（照片上移：负 y 偏移，让脸和耳朵落在横幅上半部）
+        # 横幅：完整源图（16:9）等比缩放到画布宽度，高度跟着宽度走 —— 不裁剪
+        self._banner_path = os.path.join(ROOT, 'assets', 'home_banner.png')
+        self._banner_pic = None
+        self._banner_item = None
         try:
-            pic = tk.PhotoImage(file=os.path.join(ROOT, 'assets', 'home_banner.png'))
-            self._banner_pic = pic
-            banner.create_image(-220, -55, image=pic, anchor='nw')
-        except Exception:
+            self._banner_item = banner.create_image(0, 0, anchor='nw')
+        except Exception:  # noqa: BLE001
             self._label(banner, 'BsoGI  ·  更好的蓝色星原体验', 24, dark, bold=True).place(x=36, y=40)
         banner.create_text(42, 52, text='BsoGI', fill=dark, font=(FONT, 27, 'bold'), anchor='w')
         banner.create_text(42, 96, text='蓝色星原：旅谣  ·  自动化助手', fill='#5a6070', font=(FONT, 13), anchor='w')
         banner.create_text(42, 126, text='免费、开源、专注游戏自动化', fill='#7a8190', font=(FONT, 10), anchor='w')
+
+        def _fit_banner(_evt=None):
+            try:
+                from PIL import Image, ImageTk
+                w = banner.winfo_width()
+                if w <= 1:
+                    return
+                img = Image.open(self._banner_path)
+                h = max(1, int(round(w * img.height / max(1, img.width))))
+                img = img.resize((w, h), Image.LANCZOS)
+                self._banner_pic = ImageTk.PhotoImage(img)
+                banner.configure(height=h)
+                if self._banner_item is not None:
+                    banner.itemconfigure(self._banner_item, image=self._banner_pic)
+                banner.tag_raise('text')
+            except Exception:  # noqa: BLE001
+                pass
+        banner.bind('<Configure>', _fit_banner)
         self._label(p, '启动', 14, dark, bold=True).pack(anchor='w', padx=24, pady=(0, 8))
         self._start_card(p)
         self._capture_card(p)

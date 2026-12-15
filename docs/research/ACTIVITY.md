@@ -346,7 +346,7 @@
   - 新模板在源帧得分：`settlement_decline` f_126 1.0/f_129 0.998/f_132 0.899（「领取结算」0.935 被 0.94 阈值排除）；`battle_stats_btn` f_144 0.906/f_147 0.941/f_150 1.0；`pvp_center_card` f_9 1.0；`pvp_pause` f_81 1.0；`pvp_abandon_btn` f_84 1.0；`pvp_start_match` f_21 1.0/f_24 0.885；`pvp_practice` f_15 1.0/f_18 0.986。
 - `tools/check_config.py`：无问题（只提示旧模板 battle_retry/battle_settle/menu_panel_bg 未采集）。
 - `python tests/test_activity_daily.py` → all ok（含新增已领取/合并用例）。
-- `tools/all_checks.py --no-ui --fast` → **40/40 通过（108.0s）**，其中 `test_activity_daily.py` 已由 lead 登记并纳入（1.6s）。
+- `tools/all_checks.py --no-ui --fast` → **40/40 通过（114.5s）**，其中 `test_activity_daily.py` 已由 lead 登记并纳入（1.7s）。
 
 ### 7.3 录屏计时异常（不要依赖计时判断状态）
 
