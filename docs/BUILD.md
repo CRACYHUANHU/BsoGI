@@ -1,4 +1,4 @@
-# BsoGI.exe 打包与分发（PyInstaller one-dir）
+﻿# BsoGI.exe 打包与分发（PyInstaller one-dir）
 
 > 目标：把 BsoGI 打成可发给别人用的 Windows 程序 —— 任务管理器里显示 **BsoGI** + 图标，
 > 目标机**不需要装 Python**；配置/日志在 exe 同级可写；只读资源随包放在 `_internal/`。
@@ -27,7 +27,7 @@ E:\sd-stack\venv310\Scripts\python.exe tools\build_exe.py
 Compress-Archive -Path dist\BsoGI -DestinationPath dist\BsoGI-v1.0.0-win64.zip
 ```
 
-`tools/build_exe.py` 参数：`--install-pyinstaller`（缺 PyInstaller 时自动 pip 安装）、
+`devtools/build_exe.py` 参数：`--install-pyinstaller`（缺 PyInstaller 时自动 pip 安装）、
 `--allow-missing-ocr`（找不到模型也继续，不推荐）、`--skip-clean`（不清理 PyInstaller 缓存）。
 
 ---
@@ -45,7 +45,7 @@ Compress-Archive -Path dist\BsoGI -DestinationPath dist\BsoGI-v1.0.0-win64.zip
 | 模型体积 | 约 20.9 MB（det 4.7MB + rec 15.8MB + cls 0.6MB + 字典 0.09MB） |
 
 > 模型不在 git 仓库里（大文件）；在别的机器上构建时，把 PP-OCRv5 模型放到
-> `models/ppocrv5/` 或设 `AP_LITE_OCR_MODEL` 指向模型目录，再跑 `tools/build_exe.py` 即可。
+> `models/ppocrv5/` 或设 `AP_LITE_OCR_MODEL` 指向模型目录，再跑 `devtools/build_exe.py` 即可。
 > 不打包 OCR 模型也能启动 GUI（`--allow-missing-ocr`），但任务里的 OCR 识别会不可用。
 
 ---
@@ -71,7 +71,7 @@ Compress-Archive -Path dist\BsoGI -DestinationPath dist\BsoGI-v1.0.0-win64.zip
   - `cv2`、`PIL`、`yaml`、`psutil`、`dxcam`、`mss`、`comtypes`：`collect_all` 收全。
 - `excludes`：PySide6/PyQt、scipy、matplotlib、pandas、pytest、torch/torchvision、transformers、
   tokenizers、skimage、timm、llvmlite、numba、altair、pydantic 等未用的大件。
-- 构建脚本 `tools/build_exe.py` 先复制模型，再执行：
+- 构建脚本 `devtools/build_exe.py` 先复制模型，再执行：
   `python -m PyInstaller --noconfirm --clean --distpath dist --workpath build BsoGI.spec`。
 
 ### 2.2 产物结构
@@ -138,7 +138,7 @@ dist/BsoGI/
     `ExtractAssociatedIcon` 抽出的 32x32 图标为 `assets/bso.ico` 新图标（任务管理器/资源管理器同源）。
 - 测试：`tests/test_gui.py` 全部通过；`tools/all_checks.py --no-ui --fast` → **40/40 项通过（109.6s）**。
 - 产物不进 git：`dist/`、`build/` 已在 `.gitignore`；`BsoGI.spec`、`tools/win_version_info.txt`、
-  `tools/build_exe.py` 等构建文件进 git（`.gitignore` 加 `!BsoGI.spec` 例外）。
+  `devtools/build_exe.py` 等构建文件进 git（`.gitignore` 加 `!BsoGI.spec` 例外）。
 
 > 说明：本机验证时宿主前台被别的窗口占着，没能用物理鼠标切到「独立任务」页截图；
 > 「任务列表加载」以冻结日志（注册 10 / 显示 8 张）+ GUI 启动无异常为准。
@@ -259,7 +259,7 @@ Filename: "{app}\BsoGI.exe"; Description: "启动 BsoGI"; Flags: nowait postinst
 
 | 文件 | 说明 |
 |---|---|
-| `tools/build_exe.py` | 一键构建脚本（校验 PyInstaller、准备模型、调 PyInstaller、打印体积） |
+| `devtools/build_exe.py` | 一键构建脚本（校验 PyInstaller、准备模型、调 PyInstaller、打印体积） |
 | `BsoGI.spec` | PyInstaller one-dir 配置（windowed / BsoGI / icon / version / datas / collect / excludes） |
 | `tools/win_version_info.txt` | Windows 版本资源（任务管理器/文件属性显示 BsoGI + 描述 + 图标许可说明） |
 | `bso_gi/paths.py` | 新增：源码/冻结路径解析、首启资源复制、模型查找 |
@@ -272,7 +272,7 @@ Filename: "{app}\BsoGI.exe"; Description: "启动 BsoGI"; Flags: nowait postinst
 
 | 现象 | 处理 |
 |---|---|
-| `未安装 PyInstaller` | `python -m pip install pyinstaller` 或 `tools/build_exe.py --install-pyinstaller` |
+| `未安装 PyInstaller` | `python -m pip install pyinstaller` 或 `devtools/build_exe.py --install-pyinstaller` |
 | `找不到 PP-OCRv5 模型` | 把模型放 `models/ppocrv5/`（含 det/det.onnx、rec/rec.onnx、ppocrv5_dict.txt），或设 `AP_LITE_OCR_MODEL` |
 | 构建特别大（>1GB） | 检查是否有人把 `onnxruntime` 加进 `collect_all`（会拉 torch）；确认 spec 里用的是 `collect_dynamic_libs("onnxruntime")` |
 | exe 启动无窗口 | 看 exe 同级 `logs/BsoGI-*.log`；可能是 exe 目录只读/被杀软拦；`--windowed` 无控制台报错 |

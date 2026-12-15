@@ -43,14 +43,23 @@ def collect_frames(quick: bool = False, max_frames: int | None = None) -> list[s
     # 2) 其余失败快照
     cand += snapshots[3:]
     # 3) 其余实测截图
-    for pat in ("lead_*.png", "r2_*.png", "r8_*.png", "b_*.png", "g4_*.png", "g5_*.png"):
-        files = sorted(glob.glob(os.path.join(ROOT, "logs", pat)),
-                       key=os.path.getmtime, reverse=True)
-        cand += files[:(3 if quick else 20)]
+    if quick:
+        for pat in ("lead_*.png", "r2_*.png", "r8_*.png", "b_*.png", "g4_*.png", "g5_*.png"):
+            files = sorted(glob.glob(os.path.join(ROOT, "logs", pat)),
+                           key=os.path.getmtime, reverse=True)
+            cand += files[:3]
+    else:
+        for pat in ("lead_*.png", "r2_*.png", "r8_*.png", "b_*.png", "g4_*.png", "g5_*.png",
+                    "game-*.png"):
+            cand += sorted(glob.glob(os.path.join(ROOT, "logs", pat)))
     # 4) 录屏抽帧
-    for ver, step in (("v5", 40), ("v4", 30), ("v3", 30)):
-        files = sorted(glob.glob(os.path.join(ROOT, "logs", "rec", ver, "*.png")))
-        cand += files[::step]
+    if quick:
+        for ver, step in (("v5", 40), ("v4", 30), ("v3", 30)):
+            files = sorted(glob.glob(os.path.join(ROOT, "logs", "rec", ver, "*.png")))
+            cand += files[::step]
+    else:
+        for ver in ("v2", "v3", "v4", "v5"):
+            cand += sorted(glob.glob(os.path.join(ROOT, "logs", "rec", ver, "*.png")))
     seen, out = set(), []
     for p in cand:
         if p in seen or not os.path.isfile(p):
@@ -58,8 +67,10 @@ def collect_frames(quick: bool = False, max_frames: int | None = None) -> list[s
         seen.add(p)
         out.append(p)
     if max_frames is None:
-        max_frames = 18 if quick else 60
-    return out[:max(1, int(max_frames))]
+        max_frames = 18 if quick else 0   # 0 = 全量
+    if max_frames and int(max_frames) > 0:
+        out = out[:int(max_frames)]
+    return out
 
 
 _gray_cache: dict[str, Any] = {}
@@ -146,6 +157,17 @@ def collect_template_names(spec: Any, out: list[str] | None = None) -> list[str]
     return out
 
 
+def collect_color_specs(spec: Any, out: list[dict] | None = None) -> list[dict]:
+    if out is None:
+        out = []
+    if isinstance(spec, dict):
+        if str(spec.get("type") or "") == "color":
+            out.append(spec)
+        for v in spec.get("of") or []:
+            collect_color_specs(v, out)
+    return out
+
+
 def collect_ocr_specs(spec: Any, out: list[dict] | None = None) -> list[dict]:
     if out is None:
         out = []
@@ -158,13 +180,15 @@ def collect_ocr_specs(spec: Any, out: list[dict] | None = None) -> list[dict]:
 
 
 def ocr_spec_hit(spec: dict, frame_path: str) -> dict | None:
-    """用简化规则匹配 OCR 规格（keywords/regex/exclude/region/min_conf）。返回命中信息。"""
+    """用简化规则匹配 OCR 规格（keywords/regex/exclude/region/min_conf）。返回命中信息。
+
+    全帧 OCR 一次（min_conf=0.2）缓存后按规格过滤（region 用 box 中心判断），
+    避免每个 spec/region 重复跑 OCR。
+    """
     region = spec.get("region")
     region = tuple(region) if region else None
     min_conf = float(spec.get("min_conf", 0.4))
-    items = ocr_items(frame_path, region, min_conf)
-    if not items:
-        items = ocr_items(frame_path, None, min_conf)
+    items = ocr_items(frame_path, None, 0.2)
     exclude = tuple(spec.get("exclude") or ())
     kws = [str(x) for x in (spec.get("keywords") or [])]
     rx = spec.get("regex")

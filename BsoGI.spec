@@ -1,9 +1,9 @@
-# -*- mode: python ; coding: utf-8 -*-
+﻿# -*- mode: python ; coding: utf-8 -*-
 """PyInstaller one-dir 打包配置（BsoGI.exe）。
 
 用法（推荐走一键脚本，它会先准备模型/校验环境）::
 
-    E:\\sd-stack\\venv310\\Scripts\\python.exe tools\\build_exe.py
+    E:\\sd-stack\\venv310\\Scripts\\python.exe devtools\\build_exe.py
 
 也可直接::
 
@@ -39,7 +39,7 @@ if os.path.isdir(_model_src):
     datas.append((_model_src, "models/ppocrv5"))
 else:
     print("!! 警告：没有找到 ppocrv5 模型（build/_bundle/models/ppocrv5 或 models/ppocrv5）；"
-          "打包后 OCR 将不可用。请先运行 tools/build_exe.py 或把模型放到 models/ppocrv5。")
+          "打包后 OCR 将不可用。请先运行 devtools/build_exe.py 或把模型放到 models/ppocrv5。")
 
 binaries = []
 hiddenimports = collect_submodules("bso_gi") + [

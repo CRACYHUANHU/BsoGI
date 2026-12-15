@@ -9,7 +9,7 @@ GUI 每 300ms 会调一次 `_reload_tasks()` -> `all_tasks()` -> `_load_plugins(
     → 插件读到命令，执行（以管理员身份）
     → 结果写 logs/gui_result.json
 
-执行的动作委托给 tools/admin_agent.py 的 run_action，保持和之前一致的语义。
+执行的动作委托给 devtools/admin_agent.py 的 run_action，保持和之前一致的语义。
 """
 from __future__ import annotations
 
@@ -96,9 +96,12 @@ def _run_action(action: str, args: dict) -> dict:
         # 跑任意 python 脚本（管理员身份）
         import subprocess
         script = args["script"]
-        argv = [os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(
-                os.path.dirname(os.path.abspath(__file__))))), "tools", script)]
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))))
+        _cand = os.path.join(_root, "tools", script)
+        if not os.path.exists(_cand):
+            _cand = os.path.join(_root, "devtools", script)
+        argv = [_cand]
         p = subprocess.run([os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(
                 os.path.dirname(os.path.abspath(__file__))))), "python.exe")

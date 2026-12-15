@@ -76,7 +76,7 @@ REAL_ANCHORS = os.path.join(TEMPLATES, "anchors.yaml")
 
 
 def _load_collect_module():
-    path = os.path.join(ROOT, "tools", "collect_templates.py")
+    path = os.path.join(ROOT, "devtools", "collect_templates.py")
     spec = importlib.util.spec_from_file_location("bso_collect_templates", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

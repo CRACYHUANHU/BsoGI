@@ -93,10 +93,18 @@ start.bat
 ## 开发者
 
 ```powershell
-python tools/all_checks.py     # 跑全部自检（29 项）
-python -m bso_gi doctor        # 体检：窗口 / 抓图 / 输入
-python -m bso_gi gui           # 启动 GUI
+python tools/all_checks.py --no-ui --fast   # 离线自检全量回归
+python -m bso_gi doctor                      # 体检：窗口 / 抓图 / 输入
+python -m bso_gi gui                         # 启动 GUI
 ```
+
+### 目录结构
+
+- `bso_gi/`：程序运行时代码（识别、流程引擎、任务、协调器）
+- `templates/`、`configs/`、`assets/`：模板/锚点、任务与流程配置、图标资源
+- `tools/`：GUI 运行期模块（`gui_tk.py`、`gui_overlay.py` 等）与自检/构建入口（`all_checks.py`）
+- `devtools/`：开发/诊断脚本（`build_exe.py`、`replay_flow.py`、`check_templates.py`、`diagnose_logs.py`、录制/标定工具），不随 exe 分发
+- `tests/`：离线测试；`docs/`：使用文档与行为对照（`docs/research/BETTERGI_BEHAVIOR.md`）
 
 架构与设计取舍见 [docs/NOTES.md](docs/NOTES.md)。欢迎 PR。
 

@@ -1,4 +1,4 @@
-# BetterGI 行为对照（只作思路参考，不移植源码）
+﻿# BetterGI 行为对照（只作思路参考，不移植源码）
 
 参考仓库：`babalae/better-genshin-impact`（参考分支 `refactor/20260930`）。
 本文只记录**行为/设计思路**和我们的对应实现，不复制 BetterGI 的代码、命名或文件结构。
@@ -14,7 +14,7 @@
 | 多个条件通过 And/Or 组合，按“能命中即返回结果”的思路执行；命中结果包含位置、分数/文本，供后续点击与绘制。 | `engine.py::_recognize` 支持 `any` / `all`；`any` 采用稳定排序把 `ocr_text` 放在模板之前（**文字按钮优先 OCR，模板只兜底**），`all` 汇总结果。 |
 | 文字按钮优先用文字识别，模板适合图形/图标（X、宝箱、篮子、勾选框）；只靠单一模板换 UI 就失效。 | 本轮把 `any` 里的 OCR 子项排前；commission `_click_text_or_template` 改为 OCR 文字框中心优先→模板兜底；菜单委托加 OCR 变体；claim 的活跃/全部领取改 OCR 主识别。 |
 | 模板匹配结果不止一个时可返回多个结果（FindAll 语义），点击前要有明确结果对象。 | 我们的 `ctx.find/find_all/find_one` 与 flow 识别结果 `Hit(center, box, score, text)` 对应；无命中不盲点，写 `[没找到]`。 |
-| 模板阈值为经验值，过低误匹配、过高换版本失效；需要用真实帧反复体检。 | `tools/check_templates.py` / `tools/replay_flow.py` 扫描真实帧阈值；`templates/anchors.yaml` 存阈值/尺度；失败自动存 fresh frame。 |
+| 模板阈值为经验值，过低误匹配、过高换版本失效；需要用真实帧反复体检。 | `devtools/check_templates.py` / `devtools/replay_flow.py` 扫描真实帧阈值；`templates/anchors.yaml` 存阈值/尺度；失败自动存 fresh frame。 |
 
 ## 2. 识别失败 / 重试 / 等待 / 点击确认
 
@@ -40,7 +40,7 @@
 |---|---|
 | 配置组 → 任务列表按顺序执行；每项任务有自己的完成/失败结果；可配置失败继续或停止、完成后动作（如退出/通知）。 | `CoordinatesScheduler`/`OnedragonConfig` 顺序执行任务；任务返回 `TaskResult(done/defer/retry)`；一条龙按配置继续/停止、发通知/记录 session；`tests/test_onedragon.py`、`test_coordinator.py` 覆盖。 |
 | 任务之间要有确定的起始状态；上一任务停在菜单/弹窗时，下一任务不能假设已在大世界。 | `coordinator._wait_game_ready` 等就绪；任务入口自行确认/进入目标页；commission `_open_hub` 现在先确认 ESC 菜单是否已开（菜单已开直接找委托，不再重复 ESC 关掉），`open_hub` 失败时记录轮数/点击次数；claim 只领邮件后以菜单/大世界状态收尾。 |
-| 失败要可诊断：哪个任务/步骤、原因、快照。 | `session.jsonl` + `logs/frames`；`tools/diagnose_logs.py` 汇总最近失败步骤与快照；`replay_flow.py` 回放真实帧。 |
+| 失败要可诊断：哪个任务/步骤、原因、快照。 | `session.jsonl` + `logs/frames`；`devtools/diagnose_logs.py` 汇总最近失败步骤与快照；`replay_flow.py` 回放真实帧。 |
 
 ## 5. 启动游戏 / 进入游戏就绪
 
@@ -60,7 +60,31 @@
 
 ## 7. 自检/回归工具
 
-- `tools/replay_flow.py`：真实帧逐步扫描 flow recognize/action/expect，输出命中帧、最高分/阈值、坐标、未见步骤、expect 不可达步骤。
-- `tools/check_templates.py`：全部模板 × 真实帧最佳分 vs anchors 阈值，报低分与建议。
-- `tools/diagnose_logs.py`：扫最新 BsoGI 日志 + session.jsonl，汇总 defer/没找到/未确认/重试并关联快照。
+- `devtools/replay_flow.py`：真实帧逐步扫描 flow recognize/action/expect，输出命中帧、最高分/阈值、坐标、未见步骤、expect 不可达步骤。
+- `devtools/check_templates.py`：全部模板 × 真实帧最佳分 vs anchors 阈值，报低分与建议。
+- `devtools/diagnose_logs.py`：扫最新 BsoGI 日志 + session.jsonl，汇总 defer/没找到/未确认/重试并关联快照。
 - 三者已接入 `tools/all_checks.py --no-ui --fast`。
+
+## 8. 全流程真实帧离线回归结果（2026-12-16）
+
+用现有全部真实帧（`logs/frames/` 全部快照 + `logs/rec/v2..v5` + `logs/lead_*/r2_*/r8_*/b_*/g4_*/g5_*/game-*`，共 **372 帧**）跑：
+`devtools/replay_flow.py --ocr-frames 60 --json logs/_replay_full.json`、`devtools/check_templates.py --quick --json logs/_tpl_full.json`、`devtools/diagnose_logs.py`。
+
+### 8.1 结论（全流程离线回放）
+- **372 帧覆盖下：没有任何 flow 步骤“未见命中”；没有任何 expect 等不到目标；flow 引用模板低分项为 0**（模板/OCR/颜色：可识别步骤全部命中）。
+- 逐 flow：`activity_daily` 全步骤命中；`claim_rewards`（只领邮件）open_menu/open_mail/claim_mail 命中；`home_base` 全步骤命中（sell_orders 模板=1.000@r8_sellpage、OCR「订单看板」=0.997@(41,1020)）；`commission_activity` open_hub/crisis_phase/pvp_center/pvp_phase 命中；`order_board` 全命中。
+- 颜色探针：`milestone_color_points` 在 228 帧有亮块候选（v2/f_0 的 40/60 亮盒已对齐 ±45px）；颜色判据已用 v2/f_0 校准。
+- 02:21~02:23 失败根因已修：通用 fallback 的 popup_close 误点关闭页（已默认停用）；claim 只领邮件；难度 II 旧模板（已加 OCR 变体 + 选中颜色复核）；委托菜单旧模板（已重裁 1.0 + v2 + OCR 变体）；页面等待升 15-30s；订单看板 OCR 变体/区域/阈值已放宽。
+
+### 8.2 实机下次重点补截画面（新 UI 版本敏感/模板待校准）
+| 页面 / 步骤 | 说明 |
+|---|---|
+| 货品出售页（打开后、点订单看板前） | sell_page_title/sell_page_orders 来自旧截图；已靠 OCR「订单看板」兜底，建议新 UI 整屏重裁 |
+| 委托首页（commission_page） | 模板最佳 0.706 < 0.86（lead_home_1）；flow 以 OCR「委托」为主，建议补新 UI 整屏 |
+| 星协集会卡片页 / 危机讨伐列表 / 难度 II 选中态 | commission_difficulty_2 模板 0.585 < 0.82；已加难度 OCR 变体 + 颜色复核，仍需实机帧校准 |
+| 奇波对决中心 / 多人对决 / 匹配 / PvP 暂停/放弃/退出 | pvp_center_card 0.604 < 0.88、pvp_pause 0.428；回放靠 OCR 变体覆盖，建议补整屏 |
+| 家园收获弹窗 / 耕作小屋一键收取 | harvest_popup_close 0.711 < 0.85、home_collect_all 0.720 < 0.85；一键收取已 OCR 优先，弹窗建议重裁 |
+| activity 周常选中页 / 已领取行 | 周常页由旧录屏覆盖；已领取颜色双保险需实机绿勾/灰底帧校准阈值 |
+| 战斗结算/统计/自动战斗开关 | battle_stats_btn / settlement_decline / battle_auto_off 在 quick 扫描分数偏低；自动战斗已有绿弧颜色判定，建议补新 UI 结算页 |
+
+> 说明：全量 replay 模板/颜色扫描全部 372 帧，OCR 抽 60 帧（`--ocr-frames 60`；全帧 OCR 过慢）；失败时 flow 引擎自动保存 fresh frame 到 `logs/frames/scheduler-flow-fail-<flow>-<step>-*.png`。`check_templates --quick` 的低分模板多为未进 flow 的旧模板（hud_skillbar 等），flow 引用模板在全量回放里已全部达到阈值。

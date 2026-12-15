@@ -15,7 +15,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from tools.frame_scan import (TEMPLATES_DIR, collect_frames, load_anchors,  # noqa: E402
+from devtools.frame_scan import (TEMPLATES_DIR, collect_frames, load_anchors,  # noqa: E402
                                match_template)
 
 

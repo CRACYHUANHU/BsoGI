@@ -1,4 +1,4 @@
-# 《蓝色星原：旅谣》家园系统调研（HOME）
+﻿# 《蓝色星原：旅谣》家园系统调研（HOME）
 
 > 调研：researcher（task-4）｜日期：2026-12-15｜目标：为 BsoGI 的「每日家园」视觉自动化提供流程、界面、识别点与落地方案。
 >
@@ -320,7 +320,7 @@
 | `farm_close` | 耕作小屋 | (1837,11,69,68) | 退出（AzurAssistant `close` (1828,12,84,70) 也可） |
 | `home_claim_cross` | 收获物品 | 约 (1843,252) | ok-ap 的弹窗 X 模板 |
 
-> 采集：`tools/collect_templates.py`；截图源用 `logs/lead_home_center_1.png`、`lead_home_center_2.png`、`lead_farm_1.png`、`lead_farm_after_collect.png`。注意 **不要** 从 `lead_farm_after_collect.png` 取「种子管理」相关（属禁止区），也不要误把 `lead_feed_*` 的按钮接进白名单任务。
+> 采集：`devtools/collect_templates.py`；截图源用 `logs/lead_home_center_1.png`、`lead_home_center_2.png`、`lead_farm_1.png`、`lead_farm_after_collect.png`。注意 **不要** 从 `lead_farm_after_collect.png` 取「种子管理」相关（属禁止区），也不要误把 `lead_feed_*` 的按钮接进白名单任务。
 
 ---
 

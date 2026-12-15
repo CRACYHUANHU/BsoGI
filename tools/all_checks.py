@@ -81,9 +81,9 @@ def main(argv=None) -> int:
     checks.append(("能力矩阵", lambda: run("tools/capabilities.py", ["--json"])))
     checks.append(("交付核对", lambda: run("tools/acceptance.py", ["--json"])))
     # 自检/回归：模板体检 + 日志自诊断 + 真实帧回放（真实帧回放用 --quick 限量跑）
-    checks.append(("模板体检", lambda: run("tools/check_templates.py", ["--quick"])))
-    checks.append(("日志自诊断", lambda: run("tools/diagnose_logs.py")))
-    checks.append(("真实帧回放", lambda: run("tools/replay_flow.py", ["--quick"])))
+    checks.append(("模板体检", lambda: run("devtools/check_templates.py", ["--quick"])))
+    checks.append(("日志自诊断", lambda: run("devtools/diagnose_logs.py")))
+    checks.append(("真实帧回放", lambda: run("devtools/replay_flow.py", ["--quick"])))
 
     for t in ("tests/test_ocr.py", "tests/test_ocr_region.py", "tests/test_hotkey.py",
               "tests/color_cases.py", "tests/test_buffer.py", "tests/test_uid.py",

@@ -20,9 +20,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from tools.frame_scan import (collect_frames, collect_ocr_specs,  # noqa: E402
-                               collect_template_names, load_anchors,
-                               match_template, ocr_spec_hit)
+from devtools.frame_scan import (collect_color_specs, collect_frames,  # noqa: E402
+                               collect_ocr_specs, collect_template_names,
+                               load_anchors, match_template, ocr_spec_hit)
 
 FLOWS_DIR = os.path.join(ROOT, "configs", "flows")
 
@@ -54,7 +54,10 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     frames = collect_frames(quick=args.quick, max_frames=args.max_frames)
     anchors = load_anchors()
-    ocr_frames = frames[:max(1, args.ocr_frames or (2 if args.quick else 6))]
+    # 模板/颜色在全部真实帧上扫；OCR 全帧太慢，full 模式默认抽 60 帧（可用 --ocr-frames 调整）
+    ocr_frames = frames[:2] if args.quick else frames[:60]
+    if args.ocr_frames:
+        ocr_frames = frames[:max(1, int(args.ocr_frames))]
     flows = [f for f in sorted(glob.glob(os.path.join(FLOWS_DIR, "*.yaml")))
              if not os.path.basename(f).startswith("_")]
     if args.flows:
@@ -86,6 +89,8 @@ def main(argv=None) -> int:
             exp_tpls = collect_template_names(step.expect) if step.expect else []
             rec_ocr = collect_ocr_specs(step.recognize)
             exp_ocr = collect_ocr_specs(step.expect) if step.expect else []
+            rec_color = collect_color_specs(step.recognize)
+            exp_color = collect_color_specs(step.expect) if step.expect else []
             rec_scan = [scan_tpl(n, frames) for n in dict.fromkeys(rec_tpls)]
             exp_scan = [scan_tpl(n, frames) for n in dict.fromkeys(exp_tpls)]
             rec_hits = {r["name"]: r["hits"] for r in rec_scan if r["hits"]}
@@ -99,6 +104,26 @@ def main(argv=None) -> int:
                         seen_any = True
                         ocr_hits.append(hit)
                         break
+            color_hits = []
+            for spec in rec_color:
+                for ofp in frames:
+                    try:
+                        import cv2 as _cv2
+                        from bso_gi.capture.frame import Frame as _Frame
+                        from bso_gi.vision.color import find_color as _find_color
+                        _im = _cv2.imread(ofp)
+                        if _im is None:
+                            continue
+                        _ms = _find_color(_Frame(image=_im), spec, max_results=5)
+                        if _ms:
+                            seen_any = True
+                            color_hits.append({"frame": os.path.relpath(ofp, ROOT),
+                                               "spec": spec.get("name") or "color",
+                                               "count": len(_ms),
+                                               "best": round(float(_ms[0].score), 3)})
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
             click_xy = None
             if str((step.action or {}).get("type") or "") == "click":
                 for r in rec_scan:
@@ -119,11 +144,26 @@ def main(argv=None) -> int:
                         break
                 if exp_seen:
                     break
+            for spec in exp_color:
+                for ofp in ocr_frames:
+                    try:
+                        import cv2 as _cv2
+                        from bso_gi.capture.frame import Frame as _Frame
+                        from bso_gi.vision.color import find_color as _find_color
+                        _im = _cv2.imread(ofp)
+                        if _im is not None and _find_color(_Frame(image=_im), spec, max_results=3):
+                            exp_seen = True
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+                if exp_seen:
+                    break
             srow = {
                 "id": step.id, "recognize_templates": rec_scan,
                 "expect_templates": exp_scan, "ocr_hits": ocr_hits,
+                "color_hits": color_hits,
                 "click": click_xy, "recognize_seen": seen_any,
-                "expect_seen": exp_seen if (exp_scan or exp_ocr) else None,
+                "expect_seen": exp_seen if (exp_scan or exp_ocr or exp_color) else None,
                 "stats_key": step.stats_key,
             }
             f_report["steps"].append(srow)
@@ -154,7 +194,7 @@ def main(argv=None) -> int:
                     all_low.append({"flow": flow.name, "step": step.id, **r})
                     print(f"      [LOW] {r['name']} best={r['best']:.3f} < {r['threshold']:.2f}"
                           f" @ {r['best_frame']} {r['best_pos']}")
-            if exp_scan or exp_ocr:
+            if exp_scan or exp_ocr or exp_color:
                 if not exp_seen:
                     all_expect_unseen.append(f"{flow.name}:{step.id}")
                     print("      [EXPECT 未见] 扫描帧里没有任何 expect 目标")
@@ -163,6 +203,28 @@ def main(argv=None) -> int:
                         f"{r['name']}×{len(r['hits'])}" for r in exp_scan if r["hits"]))
         report["flows"][flow.name] = f_report
     print("\n" + "=" * 70)
+    # 颜色应用探针（真实帧）：宝箱亮块
+    try:
+        import cv2 as _cv2
+        from bso_gi.tasks.builtin.activity_daily import milestone_color_points
+        _probe = []
+        for _fp in frames:
+            _im = _cv2.imread(_fp)
+            if _im is None:
+                continue
+            _pts = milestone_color_points(_im)
+            if _pts:
+                _probe.append({"frame": os.path.relpath(_fp, ROOT),
+                               "count": len(_pts),
+                               "centers": [[p[1], p[2]] for p in _pts[:5]]})
+        report["color_probes"] = {"milestone_lit_frames": len(_probe), "milestone_lit": _probe[:20]}
+        print(f"颜色探针：宝箱亮块在 {len(_probe)} 帧有候选；例："
+              + (", ".join(f"{os.path.basename(p['frame'])}×{p['count']}" for p in _probe[:5])
+                 if _probe else "无"))
+    except Exception as _e:  # noqa: BLE001
+        print(f"颜色探针异常: {_e}")
+    report["gaps"] = {"unseen_recognize": all_unseen, "expect_unseen": all_expect_unseen,
+                      "low_templates": all_low}
     print(f"阈值扫描低分模板 {len(all_low)} 项；任何帧都未见 recognize 的步骤 {len(all_unseen)} 个；"
           f"expect 永远看不到目标的步骤 {len(all_expect_unseen)} 个")
     if all_low:
