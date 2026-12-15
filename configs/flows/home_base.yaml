@@ -6,7 +6,7 @@ defer_seconds: 600
 defaults:
   timeout: 8.0
   poll_interval: 0.5
-  retry: 1
+  retry: 2
 steps:
 - id: enter_hub
   recognize:
@@ -20,18 +20,14 @@ steps:
     - type: ocr_text
       keywords:
       - 家园中枢
+      - 家园中
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 500
-      - 140
     - type: template
       name: home_hub_title
       threshold: 0.82
       optional: true
   timeout: 30.0
-  retry: 0
+  retry: 2
   stats_key: 家园中枢
 - id: basket1
   recognize:
@@ -47,6 +43,7 @@ steps:
       keywords:
       - 收获物品
       - 家园中枢
+      - 家园中
       min_conf: 0.3
     - type: template
       name: harvest_popup_close
@@ -58,6 +55,7 @@ steps:
       optional: true
   timeout: 15.0
   stats_key: 篮1
+  retry: 2
 - id: basket1_popup
   recognize:
     type: any
@@ -80,18 +78,15 @@ steps:
     - type: ocr_text
       keywords:
       - 家园中枢
+      - 家园中
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 500
-      - 140
     - type: template
       name: home_hub_title
       threshold: 0.82
       optional: true
   optional: true
   timeout: 2.0
+  retry: 2
 - id: basket1_back
   recognize:
     type: any
@@ -99,12 +94,8 @@ steps:
     - type: ocr_text
       keywords:
       - 家园中枢
+      - 家园中
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 500
-      - 140
     - type: template
       name: home_hub_title
       threshold: 0.82
@@ -112,6 +103,7 @@ steps:
   action:
     type: none
   timeout: 15.0
+  retry: 2
 - id: basket2
   recognize:
     type: template
@@ -126,6 +118,7 @@ steps:
       keywords:
       - 收获物品
       - 家园中枢
+      - 家园中
       min_conf: 0.3
     - type: template
       name: harvest_popup_close
@@ -137,6 +130,7 @@ steps:
       optional: true
   timeout: 15.0
   stats_key: 篮2
+  retry: 2
 - id: basket2_popup
   recognize:
     type: any
@@ -159,18 +153,15 @@ steps:
     - type: ocr_text
       keywords:
       - 家园中枢
+      - 家园中
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 500
-      - 140
     - type: template
       name: home_hub_title
       threshold: 0.82
       optional: true
   optional: true
   timeout: 2.0
+  retry: 2
 - id: basket2_back
   recognize:
     type: any
@@ -178,12 +169,8 @@ steps:
     - type: ocr_text
       keywords:
       - 家园中枢
+      - 家园中
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 500
-      - 140
     - type: template
       name: home_hub_title
       threshold: 0.82
@@ -191,6 +178,7 @@ steps:
   action:
     type: none
   timeout: 15.0
+  retry: 2
 - id: sell
   recognize:
     type: any
@@ -198,12 +186,9 @@ steps:
     - type: ocr_text
       keywords:
       - 货品出售
+      - 货品出
+      - 出售
       min_conf: 0.3
-      region:
-      - 0
-      - 650
-      - 650
-      - 430
     - type: template
       name: home_hub_sell
       threshold: 0.82
@@ -217,28 +202,23 @@ steps:
       keywords:
       - 我的背包
       - 订单看板
+      - 订单看扳
+      - 订单看版
+      - 订单看
+      - 看板
       - 按涨幅
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 1920
-      - 1080
     - type: ocr_text
       keywords:
       - 我的背包
-      region:
-      - 600
-      - 150
-      - 700
-      - 120
-      min_conf: 0.5
+      min_conf: 0.3
     - type: template
       name: sell_page_title
       threshold: 0.85
       optional: true
   timeout: 30.0
   stats_key: 货品出售
+  retry: 2
 - id: sell_orders
   recognize:
     type: any
@@ -248,12 +228,9 @@ steps:
       - 订单看板
       - 订单看扳
       - 订单看版
+      - 订单看
+      - 看板
       min_conf: 0.25
-      region:
-      - 0
-      - 880
-      - 900
-      - 200
     - type: ocr_text
       keywords:
       - 订单看板
@@ -261,11 +238,6 @@ steps:
       - 订单看版
       - 订单看
       - 看板
-      region:
-      - 0
-      - 900
-      - 700
-      - 180
       min_conf: 0.25
     - type: template
       name: sell_page_orders
@@ -279,21 +251,19 @@ steps:
     - type: ocr_text
       keywords:
       - 订单看板
-      - 行商手记
-      - 丁单看板
       - 订单看扳
       - 订单看版
+      - 订单看
+      - 看板
+      - 行商手记
+      - 丁单看板
       min_conf: 0.25
-      region:
-      - 0
-      - 700
-      - 900
-      - 380
     - type: template
       name: order_board_title
       threshold: 0.82
       optional: true
   timeout: 30.0
+  retry: 2
 - id: order_board
   recognize:
     type: any
@@ -301,16 +271,13 @@ steps:
     - type: ocr_text
       keywords:
       - 订单看板
-      - 行商手记
-      - 丁单看板
       - 订单看扳
       - 订单看版
+      - 订单看
+      - 看板
+      - 行商手记
+      - 丁单看板
       min_conf: 0.25
-      region:
-      - 0
-      - 700
-      - 900
-      - 380
     - type: template
       name: order_board_title
       threshold: 0.82
@@ -324,18 +291,14 @@ steps:
     - type: ocr_text
       keywords:
       - 家园中枢
+      - 家园中
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 500
-      - 140
     - type: template
       name: home_hub_title
       threshold: 0.82
       optional: true
   timeout: 30.0
-  retry: 0
+  retry: 2
   stats_key: 订单看板
 - id: farm
   recognize:
@@ -344,12 +307,8 @@ steps:
     - type: ocr_text
       keywords:
       - 耕作小屋
+      - 耕作小
       min_conf: 0.3
-      region:
-      - 600
-      - 850
-      - 1100
-      - 230
     - type: template
       name: home_hub_farm
       threshold: 0.82
@@ -362,14 +321,11 @@ steps:
     - type: ocr_text
       keywords:
       - 一键收取
+      - 一键收
       - 收取
       - 种子管理
+      - 种子管
       min_conf: 0.3
-      region:
-      - 0
-      - 700
-      - 1920
-      - 380
     - type: template
       name: home_collect_all
       threshold: 0.8
@@ -380,6 +336,7 @@ steps:
       optional: true
   timeout: 30.0
   stats_key: 耕作小屋
+  retry: 2
 - id: collect
   recognize:
     type: any
@@ -387,23 +344,15 @@ steps:
     - type: ocr_text
       keywords:
       - 一键收取
+      - 一键收
       - 收取
       min_conf: 0.3
-      region:
-      - 1200
-      - 760
-      - 500
-      - 260
     - type: ocr_text
       keywords:
       - 一键收取
+      - 一键收
       - 收取
-      region:
-      - 1250
-      - 800
-      - 400
-      - 220
-      min_conf: 0.35
+      min_conf: 0.3
     - type: template
       name: home_collect_all
       threshold: 0.8
@@ -418,12 +367,8 @@ steps:
       - 收获物品
       - 获得
       - 种子管理
+      - 种子管
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 1920
-      - 1080
     - type: template
       name: harvest_popup_close
       threshold: 0.85
@@ -434,6 +379,7 @@ steps:
       optional: true
   timeout: 15.0
   stats_key: 一键收取
+  retry: 2
 - id: collect_popup
   recognize:
     type: any
@@ -456,18 +402,15 @@ steps:
     - type: ocr_text
       keywords:
       - 种子管理
+      - 种子管
       min_conf: 0.3
-      region:
-      - 1200
-      - 760
-      - 600
-      - 300
     - type: template
       name: home_seed_manage
       threshold: 0.82
       optional: true
   optional: true
   timeout: 2.0
+  retry: 2
 - id: seed_manage
   recognize:
     type: any
@@ -475,12 +418,8 @@ steps:
     - type: ocr_text
       keywords:
       - 种子管理
+      - 种子管
       min_conf: 0.3
-      region:
-      - 1200
-      - 760
-      - 600
-      - 300
     - type: template
       name: home_seed_manage
       threshold: 0.82
@@ -493,22 +432,16 @@ steps:
     - type: ocr_text
       keywords:
       - 一键添加
+      - 一键添
       - 添加
+      - 添力口
       min_conf: 0.3
-      region:
-      - 1300
-      - 760
-      - 550
-      - 300
     - type: ocr_text
       keywords:
       - 一键添加
+      - 一键添
       - 添加
-      region:
-      - 1500
-      - 820
-      - 400
-      - 230
+      - 添力口
       min_conf: 0.2
     - type: template
       name: home_seed_add
@@ -516,6 +449,7 @@ steps:
       optional: true
   timeout: 30.0
   stats_key: 种子管理
+  retry: 2
 - id: seed_add
   recognize:
     type: any
@@ -523,24 +457,17 @@ steps:
     - type: ocr_text
       keywords:
       - 一键添加
+      - 一键添
       - 添加
+      - 添力口
       min_conf: 0.3
-      region:
-      - 1300
-      - 760
-      - 550
-      - 300
     - type: ocr_text
       keywords:
       - 一键添加
+      - 一键添
       - 添加
       - 添力口
       - 汤加
-      region:
-      - 1500
-      - 820
-      - 400
-      - 230
       min_conf: 0.2
     - type: template
       name: home_seed_add
@@ -553,6 +480,7 @@ steps:
     delay: 1.5
   timeout: 15.0
   stats_key: 一键添加
+  retry: 2
 - id: seed_close
   recognize:
     type: always
@@ -565,15 +493,11 @@ steps:
     - type: ocr_text
       keywords:
       - 种子管理
+      - 种子管
       min_conf: 0.3
-      region:
-      - 1200
-      - 760
-      - 600
-      - 300
     - type: template
       name: home_seed_manage
       threshold: 0.82
       optional: true
   timeout: 20.0
-  retry: 1
+  retry: 2

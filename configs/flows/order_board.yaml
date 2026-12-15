@@ -6,7 +6,7 @@ defer_seconds: 120
 defaults:
   timeout: 4.0
   poll_interval: 0.4
-  retry: 0
+  retry: 2
 steps:
 - id: ensure_board
   recognize:
@@ -20,17 +20,17 @@ steps:
     - type: ocr_text
       keywords:
       - 订单看板
+      - 订单看扳
+      - 订单看版
+      - 订单看
+      - 看板
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 600
-      - 160
     - type: template
       name: order_board_title
       threshold: 0.82
       optional: true
   timeout: 30.0
+  retry: 2
 - id: process_orders
   recognize:
     type: any
@@ -38,12 +38,11 @@ steps:
     - type: ocr_text
       keywords:
       - 订单看板
+      - 订单看扳
+      - 订单看版
+      - 订单看
+      - 看板
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 600
-      - 160
     - type: template
       name: order_board_title
       threshold: 0.82
@@ -57,14 +56,14 @@ steps:
     - type: ocr_text
       keywords:
       - 订单看板
+      - 订单看扳
+      - 订单看版
+      - 订单看
+      - 看板
       min_conf: 0.3
-      region:
-      - 0
-      - 0
-      - 600
-      - 160
     - type: template
       name: order_board_title
       threshold: 0.82
       optional: true
   timeout: 30.0
+  retry: 2

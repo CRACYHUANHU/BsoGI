@@ -6,7 +6,7 @@ defer_seconds: 1800
 defaults:
   timeout: 4.0
   poll_interval: 0.4
-  retry: 0
+  retry: 2
 steps:
 - id: open_activity
   recognize:
@@ -20,23 +20,17 @@ steps:
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
     - type: template
       name: activity_page
       threshold: 0.88
@@ -47,6 +41,7 @@ steps:
       - 76
       optional: true
   timeout: 30.0
+  retry: 2
 - id: daily_claims
   recognize:
     type: any
@@ -54,23 +49,17 @@ steps:
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
     - type: template
       name: activity_page
       threshold: 0.88
@@ -89,23 +78,17 @@ steps:
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
     - type: template
       name: activity_page
       threshold: 0.88
@@ -116,6 +99,7 @@ steps:
       - 76
       optional: true
   stats_key: daily
+  retry: 2
 - id: daily_boxes
   recognize:
     type: any
@@ -123,23 +107,17 @@ steps:
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
     - type: template
       name: activity_page
       threshold: 0.88
@@ -158,23 +136,17 @@ steps:
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 日常活跃
+      - 日常活
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
     - type: template
       name: activity_page
       threshold: 0.88
@@ -185,6 +157,7 @@ steps:
       - 76
       optional: true
   stats_key: daily_boxes
+  retry: 2
 - id: weekly_tab
   recognize:
     type: any
@@ -192,21 +165,13 @@ steps:
     - type: ocr_text
       keywords:
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
     - type: template
       name: activity_weekly_tab
       threshold: 0.85
@@ -225,21 +190,14 @@ steps:
     - type: ocr_text
       keywords:
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
+  retry: 2
 - id: weekly_claims
   recognize:
     type: any
@@ -247,21 +205,13 @@ steps:
     - type: ocr_text
       keywords:
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
     - type: template
       name: activity_weekly_tab
       threshold: 0.85
@@ -280,22 +230,15 @@ steps:
     - type: ocr_text
       keywords:
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
   stats_key: weekly
+  retry: 2
 - id: weekly_boxes
   recognize:
     type: any
@@ -303,21 +246,13 @@ steps:
     - type: ocr_text
       keywords:
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
   action:
     type: call
     name: claim_weekly_boxes
@@ -327,22 +262,15 @@ steps:
     - type: ocr_text
       keywords:
       - 周常活跃
-      min_conf: 0.35
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
+      - 周常活
+      min_conf: 0.3
     - type: ocr_text
       keywords:
       - 周常活跃
-      region:
-      - 690
-      - 8
-      - 570
-      - 76
-      min_conf: 0.4
+      - 周常活
+      min_conf: 0.3
   stats_key: weekly_boxes
+  retry: 2
 - id: close_page
   recognize:
     type: always
@@ -350,3 +278,4 @@ steps:
     type: call
     name: close_page
   stats_key: closed
+  retry: 2
