@@ -8,6 +8,18 @@
   - ``retry``  出错，短时间重试
   - ``skip``   今天不跑了
 - 抛异常等同于 ``retry``，由调度器兜住，不会影响其它任务。
+- ``reason`` / ``partial`` / ``carry`` / ``run_id`` 是运行合同字段（旧任务不填照样跑）：
+  ``reason`` 是机器可读原因码（``timeout`` / ``cancelled`` / ``exception:XXX``），
+  ``partial`` 表示只完成了一部分（不影响排期），``carry`` 是随结果带出的数据
+  （给调用方 / 一条龙下一步用，不参与排期），``run_id`` 由调度器 / 协调器填。
+
+**取消 / 暂停 / 超时**：
+- 每次执行由调度器 / 协调器给 ``TaskContext`` 绑定一对事件：``cancel_event``
+  （取消；``ctx.should_stop()`` 就是读它——同一个来源）与 ``pause_event``（暂停）。
+- ``ctx.sleep()`` / ``ctx.wait()`` 会被取消打断；暂停期间不往前走、也不消耗超时。
+- 单次执行超过 ``run_timeout``（默认 300 秒，见 :data:`DEFAULT_RUN_TIMEOUT`，
+  0 = 不限）时由执行器取消任务并按 ``retry``（``reason="timeout"``）处理。
+- 任务仍按旧方式调用：``ctx.should_stop()``、``ctx.sleep()`` 不变。
 
 ``TaskContext`` 是任务能用到的一切：抓图、输入、识别、配置、日志、人性化延时。
 视觉相关的东西（cv2、模板匹配）都在方法里延迟导入，
@@ -19,9 +31,19 @@ import abc
 import os
 import random
 import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
+
+
+#: 单次任务执行的默认最大超时（秒）；``0`` 表示不限
+DEFAULT_RUN_TIMEOUT = 300.0
+
+
+def new_run_id() -> str:
+    """生成一次执行的 RunId：时间戳 + 短 uuid（如 ``20261215-161530-a1b2c3d4``）。"""
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
 
 
 class Verb(str, Enum):
@@ -33,26 +55,66 @@ class Verb(str, Enum):
 
 @dataclass
 class TaskResult:
+    """一次任务执行的结果。
+
+    - ``verb`` / ``defer_seconds``：**排期语义**（决定下一次什么时候跑），沿用旧语义；
+    - ``stats``：任务自己的统计数字（旧任务照旧用 ``**stats`` 传给工厂方法）；
+    - ``reason``：机器可读原因码（``timeout`` / ``cancelled`` / ``exception:RuntimeError`` / 空）；
+    - ``partial``：这次是否只完成了一部分（语义提示，不影响排期）；
+    - ``carry``：随结果带出的数据（给调用方 / 一条龙下一步用，不参与排期、不进 ``stats``）；
+    - ``run_id``：本次执行的 RunId（执行器填）。
+    """
+
     verb: Verb = Verb.DONE
     message: str = ""
     defer_seconds: float = 3600.0
     stats: dict[str, Any] = field(default_factory=dict)
+    reason: str = ""
+    partial: bool = False
+    carry: dict[str, Any] = field(default_factory=dict)
+    run_id: str = ""
 
     @classmethod
-    def done(cls, message: str = "", **stats) -> "TaskResult":
-        return cls(Verb.DONE, message, stats=stats)
+    def done(cls, message: str = "", *, reason: str = "", partial: bool = False,
+             carry: Optional[dict] = None, run_id: str = "", **stats) -> "TaskResult":
+        return cls(Verb.DONE, message, stats=stats, reason=reason, partial=partial,
+                   carry=dict(carry or {}), run_id=run_id)
 
     @classmethod
-    def defer(cls, seconds: float, message: str = "", **stats) -> "TaskResult":
-        return cls(Verb.DEFER, message, defer_seconds=seconds, stats=stats)
+    def defer(cls, seconds: float, message: str = "", *, reason: str = "",
+              partial: bool = False, carry: Optional[dict] = None,
+              run_id: str = "", **stats) -> "TaskResult":
+        return cls(Verb.DEFER, message, defer_seconds=seconds, stats=stats,
+                   reason=reason, partial=partial, carry=dict(carry or {}),
+                   run_id=run_id)
 
     @classmethod
-    def retry(cls, seconds: float = 600.0, message: str = "") -> "TaskResult":
-        return cls(Verb.RETRY, message, defer_seconds=seconds)
+    def retry(cls, seconds: float = 600.0, message: str = "", *, reason: str = "",
+              partial: bool = False, carry: Optional[dict] = None,
+              run_id: str = "", **stats) -> "TaskResult":
+        return cls(Verb.RETRY, message, defer_seconds=seconds, stats=stats,
+                   reason=reason, partial=partial, carry=dict(carry or {}),
+                   run_id=run_id)
 
     @classmethod
-    def skip(cls, message: str = "") -> "TaskResult":
-        return cls(Verb.SKIP, message, defer_seconds=86400.0)
+    def skip(cls, message: str = "", *, reason: str = "", partial: bool = False,
+             carry: Optional[dict] = None, run_id: str = "", **stats) -> "TaskResult":
+        return cls(Verb.SKIP, message, defer_seconds=86400.0, stats=stats,
+                   reason=reason, partial=partial, carry=dict(carry or {}),
+                   run_id=run_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        """可 JSON 序列化的字典（协调器 / 日志 / session 用）。"""
+        return {
+            "verb": self.verb.value,
+            "message": self.message,
+            "defer_seconds": self.defer_seconds,
+            "stats": dict(self.stats or {}),
+            "reason": self.reason,
+            "partial": bool(self.partial),
+            "carry": dict(self.carry or {}),
+            "run_id": self.run_id,
+        }
 
 
 class TaskContext:
@@ -61,6 +123,12 @@ class TaskContext:
     **同一帧内复用结果**：一次 `grab()` 拿到的帧会被缓存，紧接着的
     `find` / `read_number` / `has_text` 都在这张帧上做，不会各自重新抓图。
     这对"先看 A 再点 B"的流程很重要——不然两次抓之间画面可能已经变了。
+
+    **运行控制**（由调度器 / 协调器每次执行前 :meth:`attach_run` 绑定）：
+    - ``cancel_event``：取消事件（``should_stop()`` 直接读它，同一来源）；
+    - ``pause_event``：暂停事件（暂停时 ``sleep()`` / ``wait()`` 不前进、不消耗超时）；
+    - ``run_timeout``：本次最大超时（秒）；
+    - ``run_id``：本次执行的 RunId。
     """
 
     def __init__(
@@ -73,6 +141,10 @@ class TaskContext:
         stop_check: Optional[Callable[[], bool]] = None,
         ocr=None,
         frame_source=None,
+        cancel_event=None,
+        pause_event=None,
+        run_timeout: Optional[float] = None,
+        run_id: str = "",
     ):
         self.capture = capture
         self.input = input_
@@ -90,6 +162,25 @@ class TaskContext:
         self._step: dict = {}
         self._step_t = 0.0
         self.step_frame_ttl = 0.4  # 一次"步骤"内复用帧的有效期
+        # 运行合同：取消 / 暂停 / 超时 / RunId
+        self.cancel_event = cancel_event
+        self.pause_event = pause_event
+        self.cancel_reason = ""
+        self.run_timeout = float(DEFAULT_RUN_TIMEOUT if run_timeout is None else run_timeout)
+        self.run_id = str(run_id or "")
+
+    # ── 运行控制（调度器 / 协调器用）──────────────────────────────────────
+    def attach_run(self, cancel_event=None, pause_event=None, run_timeout=None,
+                   run_id: Optional[str] = None, cancel_reason: str = "") -> "TaskContext":
+        """绑定本次执行的取消 / 暂停事件、超时与 RunId（每次执行前由执行器调用）。"""
+        self.cancel_event = cancel_event
+        self.pause_event = pause_event
+        if run_timeout is not None:
+            self.run_timeout = float(run_timeout)
+        if run_id is not None:
+            self.run_id = str(run_id)
+        self.cancel_reason = str(cancel_reason or "")
+        return self
 
     # ── OCR ─────────────────────────────────────────────────────────────
     @property
@@ -140,18 +231,51 @@ class TaskContext:
             return None
         return self.region_ocr.read(self.grab(), name)
 
-    # ── 停不停 ──────────────────────────────────────────────────────────
+    # ── 停不停 / 暂停 ───────────────────────────────────────────────────
     def should_stop(self) -> bool:
-        return self._stop_check()
+        """是否该停：有 ``cancel_event`` 时**只读它**（与执行器同一来源）；否则退回旧的 stop_check。"""
+        if self.cancel_event is not None:
+            return bool(self.cancel_event.is_set())
+        return bool(self._stop_check())
 
-    # ── 人性化延时 ──────────────────────────────────────────────────────
-    def sleep(self, seconds: float) -> None:
-        """可被中断的 sleep。"""
-        end = time.time() + seconds
-        while time.time() < end:
+    def is_paused(self) -> bool:
+        ev = self.pause_event
+        return bool(ev is not None and ev.is_set())
+
+    paused = property(is_paused)
+
+    def _wait_if_paused(self) -> None:
+        """暂停时阻塞在这里（直到恢复或取消）；不消耗超时（执行器按 pause_event 扣时）。"""
+        while self.is_paused():
             if self.should_stop():
                 return
-            time.sleep(min(0.1, max(0.0, end - time.time())))
+            time.sleep(0.05)
+
+    # ── 人性化延时 ──────────────────────────────────────────────────────
+    def _sleep_active(self, seconds: float) -> float:
+        """睡满 ``seconds`` 的**活跃时间**（暂停不计时）；被取消打断时提前返回。
+
+        返回实际消耗的活跃秒数（不含暂停时间）。
+        """
+        remaining = max(0.0, float(seconds))
+        spent = 0.0
+        while remaining > 0:
+            if self.should_stop():
+                return spent
+            if self.is_paused():
+                self._wait_if_paused()
+                continue
+            t0 = time.monotonic()
+            step = min(0.05, remaining)
+            time.sleep(step)
+            dt = time.monotonic() - t0
+            spent += dt
+            remaining -= dt
+        return spent
+
+    def sleep(self, seconds: float) -> None:
+        """可被中断的 sleep：取消立即返回；暂停期间等待恢复，恢复后继续睡剩下的时间。"""
+        self._sleep_active(seconds)
 
     def think(self) -> None:
         """每次操作前的"思考"停顿。"""
@@ -255,8 +379,8 @@ class TaskContext:
         except FileNotFoundError:
             self.log.debug("模板 %s 未采集，wait 直接返回", name)
             return None
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        remaining = max(0.0, float(timeout))
+        while remaining > 0:
             if self.should_stop():
                 return None
             f = self.grab_or_none()
@@ -264,7 +388,11 @@ class TaskContext:
                 m = find_one(f, spec)
                 if m is not None:
                     return m
-            time.sleep(interval)
+            if self.is_paused():
+                self._wait_if_paused()
+                continue
+            used = self._sleep_active(min(interval, remaining))
+            remaining -= used
         return None
 
     def has(self, name: str, **kwargs) -> bool:
@@ -288,6 +416,8 @@ class Task(abc.ABC):
     default_interval: float = 6 * 3600
     default_enabled: bool = True
     requires: tuple[str, ...] = ()
+    #: 单次执行最大超时（秒）；None = 用默认 300s；0 = 不限。配置里也可写 ``run_timeout`` 覆盖。
+    run_timeout: Optional[float] = None
 
     def __init__(self, config: dict[str, Any] | None = None):
         self.config: dict[str, Any] = config or {}

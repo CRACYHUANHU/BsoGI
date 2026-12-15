@@ -859,8 +859,20 @@ class AppFrame(ttk.Frame):
         # 没配置文件就建空的（onedragon.yaml / triggers.yaml）
         ensure_onedragon_file(self.config_dir)
         ensure_triggers_file(self.config_dir)
+        # 全进程唯一的任务运行入口：GUI 的 开始托管 / 立即运行 / 一条龙 / 触发器 都提交给它
+        try:
+            from bso_gi.tasks.coordinator import get_coordinator
+            self.coordinator = get_coordinator()
+            self.coordinator.add_listener(self._on_coord_event)
+        except Exception as e:  # noqa: BLE001
+            self.coordinator = None
+            self._coord_import_error = str(e)
         self._wheel_canvases: set = set()
         self.bind_all('<MouseWheel>', self._dispatch_wheel, add='+')
+        try:
+            self.master.protocol('WM_DELETE_WINDOW', self._on_close)
+        except Exception:  # noqa: BLE001
+            pass
         self._build_nav(); self._build_content(); self._build_pages()
         self._show_page('home')
         self.after(250, self._scan_servers)   # 自动扫描磁盘上的官服 / B服
@@ -896,17 +908,20 @@ class AppFrame(ttk.Frame):
         try:
             if action == "run_task":
                 name = args.get("name", "")
-                if self.core and getattr(self.core, "scheduler", None):
-                    self.core.scheduler.run_task_now(name)
-                    result = {"id": cid, "ok": True, "action": "run_task", "name": name}
+                coord = getattr(self, "coordinator", None)
+                rid = coord.run(name, source="cmd") if coord is not None else None
+                if rid:
+                    self._log(f"cmd: 立即运行 {name}（RunId={rid}）")
+                    result = {"id": cid, "ok": True, "action": "run_task", "name": name,
+                              "run_id": rid}
                 else:
-                    # 还没开始托管：先起 core，再跑
-                    self._log("cmd: 先启动托管再跑任务")
-                    self._start_manage(run_task=name)
-                    result = {"id": cid, "ok": True, "action": "run_task", "queued": name}
+                    err = coord.last_error if coord is not None else "任务协调器不可用"
+                    self._log(f"cmd: 无法运行 {name}: {err}")
+                    result = {"id": cid, "ok": False, "action": "run_task", "name": name,
+                              "error": err}
             elif action == "start":
-                self._start_manage()
-                result = {"id": cid, "ok": True, "action": "start"}
+                ok = self._start_manage()
+                result = {"id": cid, "ok": bool(ok) if ok is not None else True, "action": "start"}
             elif action == "stop":
                 self._stop_manage()
                 result = {"id": cid, "ok": True, "action": "stop"}
@@ -1118,44 +1133,75 @@ class AppFrame(ttk.Frame):
             cv2.imwrite(out_path, f.image)
         return os.path.exists(out_path)
 
+    def _on_coord_event(self, ev):
+        """协调器事件 → GUI 日志（可能在协调器线程里调用；_log 是队列，线程安全）。"""
+        try:
+            kind = getattr(ev, 'kind', '')
+            source = getattr(ev, 'source', '')
+            task = getattr(ev, 'task', '')
+            message = getattr(ev, 'message', '')
+            if kind in ('start', 'finish', 'error') and source == 'pipeline':
+                self._log(f'一条龙[{task or "系统"}] {message}')
+            elif kind == 'error':
+                self._log(f'任务错误[{task or "系统"}]: {message}')
+            elif kind == 'window':
+                self._log(f'窗口：{message}')
+            elif kind == 'pipeline_finish':
+                self._log(f'一条龙结束：{message}')
+                try:
+                    self.master.after(0, self._pipeline_done)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_close(self):
+        """关窗口：取消正在跑的任务（协调器会等它收尾），再销毁窗口。"""
+        try:
+            coord = getattr(self, 'coordinator', None)
+            if coord is not None:
+                coord.stop(timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.master.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def destroy(self):
+        try:
+            coord = getattr(self, 'coordinator', None)
+            if coord is not None:
+                coord.remove_listener(self._on_coord_event)
+        except Exception:  # noqa: BLE001
+            pass
+        super().destroy()
+
     def _start_manage(self, run_task: str = ""):
-        # 只有 core 且 scheduler 可用时才复用；否则（例如 GUI 启动时游戏还没开、start 失败）
-        # 重建 core，等 start 成功后再触发 run_task_now。
-        if self.core is not None and getattr(self.core, "scheduler", None) is not None:
-            if run_task:
-                self.core.scheduler.run_task_now(run_task)
-            return
-        self.core = None
-        from bso_gi.app import App
+        """开始托管：走全进程唯一的 TaskCoordinator（常驻模式）。
 
-        core = App()
-        self.core = core
-
-        def work():
-            try:
-                core.start(run_once=False)
-                self._log("托管已启动")
-                if run_task:
-                    core.scheduler.run_task_now(run_task)
-            except Exception as e:  # noqa: BLE001
-                self._log(f"托管失败: {e}")
-
-        self.worker = threading.Thread(target=work, daemon=True)
-        self.worker.start()
+        ``run_task`` 给定时顺带立即跑一次（提交给协调器）。返回是否成功。
+        """
+        coord = getattr(self, 'coordinator', None)
+        if coord is None:
+            self._log('任务协调器不可用')
+            return False
+        if run_task:
+            return self._run_task_now(run_task)
+        ok = coord.start_resident()
+        if ok:
+            self._log('托管已启动')
+        else:
+            self._log(f"托管失败: {coord.last_error or '启动被拒绝'}")
+        return ok
 
     def _stop_manage(self):
-        try:
-            self._pipeline_stop.set()
-            app = getattr(self, 'pipeline_app', None)
-            if app is not None:
-                app.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if self.core:
-                self.core.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        coord = getattr(self, 'coordinator', None)
+        if coord is not None:
+            try:
+                coord.stop()
+            except Exception as e:  # noqa: BLE001
+                self._log(f'停止托管失败: {e}')
         self.core = None
         self._log("托管已停止")
 
@@ -2728,7 +2774,7 @@ class AppFrame(ttk.Frame):
         return [n for n in cfg.get('order', []) if n in known and bool(enabled.get(n, False))]
 
     def _run_pipeline(self):
-        """▶ 运行：按当前配置的顺序，把启用的任务各跑一次（一次性调度）。"""
+        """▶ 运行：按当前配置的顺序，把启用的任务各跑一次（提交给 TaskCoordinator）。"""
         names = self._pipeline_enabled_names()
         if not names:
             self._log('一条龙：当前配置里没有启用的任务')
@@ -2738,7 +2784,12 @@ class AppFrame(ttk.Frame):
         except Exception as e:  # noqa: BLE001
             self._log(f'保存 onedragon.yaml 失败: {e}')
         self._log('一条龙开始：' + ' → '.join(names))
-        if self.core:
+        coord = getattr(self, 'coordinator', None)
+        if coord is None:
+            self._log('一条龙失败: 任务协调器不可用')
+            return False
+        if getattr(coord, 'resident', False):
+            # 一条龙与常驻托管互斥（全进程同一时间只允许一个活动任务）
             self._log('一条龙：先停掉当前托管')
             self._stop_manage()
         if getattr(self, 'btn_start', None) is not None:
@@ -2747,64 +2798,18 @@ class AppFrame(ttk.Frame):
                 self.btn_stop.set_enabled(True)
             except Exception:  # noqa: BLE001
                 pass
-        self._pipeline_stop = threading.Event()
-
-        def work():
-            app = None
-            try:
-                from bso_gi.app import App
-                from bso_gi.config import load_task_config
-                from bso_gi.tasks.registry import all_tasks
-
-                chosen = list(names)
-
-                class _PipelineApp(App):
-                    """只装一条龙里启用的任务；顺序就是 chosen 的顺序。"""
-
-                    def _build_tasks(self):
-                        reg = all_tasks()
-                        tasks = []
-                        for n in chosen:
-                            cls = reg.get(n)
-                            if cls is None:
-                                continue
-                            task = cls(load_task_config(n))
-                            task.enabled = True  # 一条龙里启用 = 这次要跑
-                            tasks.append(task)
-                        return tasks
-
-                def on_event(ev):
-                    if ev.kind in ('start', 'finish', 'error', 'gate'):
-                        self._log(f'一条龙[{ev.task or "系统"}] {ev.message}')
-
-                app = _PipelineApp(only_tasks=list(names), on_event=on_event)
-                self.pipeline_app = app
-                app.start(run_once=True)
-                sched = getattr(app, 'scheduler', None)
-                while (sched is not None and sched.is_running
-                       and not self._pipeline_stop.is_set()):
-                    time.sleep(0.5)
-                try:
-                    app.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._log('一条龙结束')
-            except Exception as e:  # noqa: BLE001
-                self._log(f'一条龙失败: {e}')
-            finally:
-                self.pipeline_app = None
-                try:
-                    self.master.after(0, self._pipeline_done)
-                except Exception:  # noqa: BLE001
-                    pass
-
-        self._pipeline_thread = threading.Thread(target=work, daemon=True,
-                                                 name='BsoGI-onedragon')
-        self._pipeline_thread.start()
+        jid = coord.run_pipeline(names, source='pipeline')
+        if jid is None:
+            self._log(f"一条龙无法启动：{coord.last_error or '被拒绝'}")
+            self._pipeline_done()
+            return False
+        self._pipeline_thread = None
         return True
 
     def _pipeline_done(self):
-        if self.core is None:
+        coord = getattr(self, 'coordinator', None)
+        resident = bool(getattr(coord, 'resident', False)) if coord is not None else False
+        if not resident:
             try:
                 self.btn_start.set_enabled(True)
                 self.btn_stop.set_enabled(False)
@@ -3591,40 +3596,60 @@ class AppFrame(ttk.Frame):
         self._set_task_enabled(name, not cur)
 
     def _run_task_now(self, name=None):
-        """立即跑一次。name 为空时用当前选中的任务（卡片上的「▶ 启动」会直接传 name）。"""
+        """立即跑一次。name 为空时用当前选中的任务（卡片上的「▶ 启动」会直接传 name）。
+
+        统一提交给 TaskCoordinator（全进程唯一运行入口）；正在跑别的任务时会被拒绝并说明原因。
+        """
         if name is None:
             name = self._selected_task_name()
         if not name:
             self._log('先选中一个任务（或直接点卡片上的「▶ 启动」）')
-            return
+            return False
         try:
             cls = task_registry().get(name)
             label = getattr(cls, 'label', None) or name
         except Exception:  # noqa: BLE001
             label = name
         self._log(f'立即运行：{label}')
-        if self.core and getattr(self.core, 'scheduler', None):
-            self.core.scheduler.run_task_now(name)
-        else:
-            # 照 BetterGI：没开游戏就先把游戏拉起来，拉起来后再跑这个任务
-            try:
-                from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
-                if find_game_window(AZUR_PROMILIA) is None:
-                    self._log('没找到游戏窗口 → 先自动拉起游戏')
-                    self._launch_game()
-                    try:
-                        self.master.after(60000, lambda: self._run_task_now(name))
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return
-            except Exception:  # noqa: BLE001
-                pass
-            self._start_manage(run_task=name)
+        try:
+            if getattr(self, '_overlay', None) is not None:
+                self._overlay.set_lines(['BsoGI · 运行中', f'任务：{label}'])
+        except Exception:  # noqa: BLE001
+            pass
+        # 照旧：没开游戏就先把游戏拉起来，拉起来后再跑这个任务
+        try:
+            from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
+            if find_game_window(AZUR_PROMILIA) is None:
+                self._log('没找到游戏窗口 → 先自动拉起游戏')
+                self._launch_game()
+                try:
+                    self.master.after(60000, lambda: self._run_task_now(name))
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        coord = getattr(self, 'coordinator', None)
+        if coord is None:
+            self._log('任务协调器不可用')
+            return False
+        rid = coord.run(name, source='manual')
+        if rid is None:
+            self._log(f"无法运行：{coord.last_error or '被拒绝'}")
+            return False
+        self._log(f'已提交：{label}  RunId={rid}')
+        return True
+
     def _start(self):
-        if self.worker and self.worker.is_alive(): return
-        self._start_manage(); self.btn_start.set_enabled(False); self.btn_stop.set_enabled(True)
+        ok = self._start_manage()
+        try:
+            if ok:
+                self.btn_start.set_enabled(False); self.btn_stop.set_enabled(True)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _stop(self):
-        # 停止放到后台线程里做，避免 core.stop() 的等待把界面卡住（表现为“点了没反应”）
+        # 停止放到后台线程里做，避免 coordinator.stop() 的等待把界面卡住（表现为“点了没反应”）
         try:
             self._log('停止中…')
         except Exception:  # noqa: BLE001

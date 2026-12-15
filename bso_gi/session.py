@@ -36,6 +36,12 @@ class SessionRecord:
     seconds: float = 0.0
     at: float = field(default_factory=time.time)
     stats: dict[str, Any] = field(default_factory=dict)
+    # ── 运行合同字段（新记录带；旧 JSONL 没有这些字段也能 load_today）──────
+    run_id: str = ""
+    started_at: float = 0.0
+    ended_at: float = 0.0
+    reason: str = ""
+    source: str = ""
 
     @property
     def when(self) -> str:
@@ -54,9 +60,13 @@ class SessionStore:
 
     # ── 写 ──────────────────────────────────────────────────────────────
     def record(self, task: str, verb: str, message: str = "", seconds: float = 0.0,
-               stats: Optional[dict] = None) -> SessionRecord:
+               stats: Optional[dict] = None, *, run_id: str = "",
+               started_at: float = 0.0, ended_at: float = 0.0,
+               reason: str = "", source: str = "") -> SessionRecord:
         rec = SessionRecord(task=task, verb=verb, message=message,
-                            seconds=round(seconds, 2), stats=stats or {})
+                            seconds=round(seconds, 2), stats=stats or {},
+                            run_id=run_id, started_at=started_at,
+                            ended_at=ended_at, reason=reason, source=source)
         with self._lock:
             self._records.append(rec)
             if len(self._records) > self.keep:

@@ -1,0 +1,777 @@
+"""TaskCoordinator：全进程唯一的任务运行入口。
+
+把「谁在跑、跑到哪、被谁停止」收口到一个协调器里：
+
+- **同一时间只允许一个活动任务**（``run_pipeline`` 的顺序执行算一个活动 job）；
+  并发提交会被拒绝并给出原因（``last_error``）；
+- 内部持有一个 :class:`~bso_gi.app.App` 实例做运行环境（窗口 / 抓图 / 帧缓冲 / 输入）。
+  App 只建「运行环境」，不建它自己的调度器；窗口消失时释放旧 App，等窗口出现后重建；
+- 每次任务执行都走 :func:`~bso_gi.tasks.scheduler.execute_task`：
+  RunId、取消 / 暂停 / 超时（默认 300s，超时按 retry）、统一结果记录写 session；
+- 对外 API：
+
+    ==================================  ======================================================
+    ``run(task_name, source=)``         单个任务立即跑一次 → 返回 RunId（被拒绝返回 None）
+    ``run_once(tasks=None, source=)``   所有启用任务（或指定任务列表）各跑一次
+    ``run_pipeline(names, source=)``    按给定顺序各跑一次（失败继续、取消即停）
+    ``start_resident(source=)``         常驻模式：按各任务的 interval 轮转（调度器语义）
+    ``stop()`` / ``pause()`` / ``resume()``   停止（取消当前 + 停常驻 + 释放环境）/ 暂停 / 恢复
+    ``snapshot()``                      当前状态 / 任务 / 进度 / 上次结果（version 单调递增）
+    ``add_listener(cb)``                事件回调（SchedulerEvent：start/error/finish/pipeline_finish/window）
+    ``wait_idle(timeout)``              等当前任务 / 队列清空
+    ==================================  ======================================================
+
+状态：``idle`` / ``running`` / ``paused`` / ``stopping``。
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, Sequence
+
+from .base import Task, TaskResult, new_run_id
+from .scheduler import SchedulerEvent, execute_task
+
+log = logging.getLogger(__name__)
+
+
+# ── 默认依赖（测试可注入）────────────────────────────────────────────────────
+def _default_app_factory():
+    from ..app import App
+
+    return App()
+
+
+def _default_task_factory(name: str) -> Task:
+    from ..config import load_task_config
+    from .registry import all_tasks
+
+    reg = all_tasks()
+    if name not in reg:
+        raise KeyError(f"未知任务: {name}")
+    return reg[name](load_task_config(name))
+
+
+def _default_tasks_provider(config: Any) -> list[Task]:
+    from .registry import build_tasks
+
+    return build_tasks(config)
+
+
+def _default_prepare(ctx: Any) -> None:
+    """每个任务开跑前确保回到可操作状态（沿用旧调度器的 back_to_main）。"""
+    try:
+        from .common.ui import back_to_main
+
+        back_to_main(ctx)
+    except Exception:  # noqa: BLE001
+        log.debug("back_to_main 失败（忽略）", exc_info=True)
+
+
+@dataclass
+class _Job:
+    kind: str                      # run / pipeline / once / resident
+    tasks: list[Task]
+    source: str = "manual"
+    job_id: str = field(default_factory=new_run_id)
+
+
+class TaskCoordinator:
+    """见模块 docstring。线程安全；所有对外的 ``run*`` / ``stop`` / ``pause`` / ``resume`` 可跨线程调用。"""
+
+    def __init__(
+        self,
+        *,
+        app_factory: Optional[Callable[[], Any]] = None,
+        task_factory: Optional[Callable[[str], Task]] = None,
+        tasks_provider: Optional[Callable[[Any], list[Task]]] = None,
+        on_event: Optional[Callable[[SchedulerEvent], None]] = None,
+        session: Any = None,
+        prepare: Optional[Callable[[Any], None]] = None,
+        resident_retry_delay: float = 2.0,
+    ):
+        self._app_factory = app_factory or _default_app_factory
+        self._task_factory = task_factory or _default_task_factory
+        self._tasks_provider = tasks_provider or _default_tasks_provider
+        self._prepare = _default_prepare if prepare is None else prepare
+        self._session_override = session
+        self._listeners: list[Callable[[SchedulerEvent], None]] = []
+        if on_event is not None:
+            self._listeners.append(on_event)
+        self.resident_retry_delay = float(resident_retry_delay or 2.0)
+
+        self._cond = threading.Condition(threading.RLock())
+        self._pending: deque[_Job] = deque()
+        self._active: Optional[_Job] = None
+        self._resident = False
+        self._resident_tasks: list[Task] = []
+        self._resident_source = "resident"
+        self._resident_err_at = 0.0
+        self._pause_event = threading.Event()
+        self._active_cancel: Optional[threading.Event] = None
+        self._stop_in_progress = False
+        self._version = 0
+        # 状态快照字段
+        self._current_task = ""
+        self._current_run_id = ""
+        self._current_source = ""
+        self._current_started_at = 0.0
+        self._current_started_mono = 0.0
+        self._progress: dict[str, Any] = {}
+        self._last_progress: dict[str, Any] = {}
+        self._last_result: Optional[TaskResult] = None
+        self._last_task = ""
+        self._last_run_id = ""
+        self._last_reason = ""
+        self._last_source = ""
+        self._last_error = ""
+        self._last_finished_at = 0.0
+        self._app: Any = None
+        self._session_cache: Any = None
+        self._thread: Optional[threading.Thread] = None
+        self._shutdown = False
+
+    # ── 事件 / 查询 ──────────────────────────────────────────────────────
+    def add_listener(self, cb: Callable[[SchedulerEvent], None]) -> None:
+        with self._cond:
+            if cb not in self._listeners:
+                self._listeners.append(cb)
+
+    def remove_listener(self, cb: Callable[[SchedulerEvent], None]) -> None:
+        with self._cond:
+            if cb in self._listeners:
+                self._listeners.remove(cb)
+
+    def _emit(self, ev: SchedulerEvent) -> None:
+        with self._cond:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(ev)
+            except Exception:  # noqa: BLE001
+                log.exception("协调器事件回调异常")
+        if ev.kind in ("error", "window"):
+            log.warning("[coord] %s %s %s", ev.kind, ev.task, ev.message)
+        elif ev.kind != "idle":
+            log.info("[coord] %s %s %s", ev.kind, ev.task, ev.message)
+
+    def _bump_locked(self) -> None:
+        self._version += 1
+
+    def _state_locked(self) -> str:
+        if self._stop_in_progress:
+            return "stopping"
+        if self._pause_event.is_set():
+            return "paused"
+        if self._active is not None or self._pending:
+            return "running"
+        return "idle"
+
+    @property
+    def last_error(self) -> str:
+        with self._cond:
+            return self._last_error
+
+    @property
+    def current_task(self) -> str:
+        with self._cond:
+            return self._current_task if self._active is not None else ""
+
+    @property
+    def current_run_id(self) -> str:
+        with self._cond:
+            return self._current_run_id if self._active is not None else ""
+
+    @property
+    def last_result(self) -> Optional[TaskResult]:
+        with self._cond:
+            return self._last_result
+
+    @property
+    def state(self) -> str:
+        with self._cond:
+            return self._state_locked()
+
+    @property
+    def is_paused(self) -> bool:
+        return self._pause_event.is_set()
+
+    @property
+    def resident(self) -> bool:
+        with self._cond:
+            return self._resident
+
+    @property
+    def app(self) -> Any:
+        with self._cond:
+            return self._app
+
+    def snapshot(self) -> dict[str, Any]:
+        """当前状态 / 当前任务 / 进度 / 上次结果（含单调递增的 version）。"""
+        with self._cond:
+            active = self._active
+            elapsed = 0.0
+            if active is not None and self._current_started_mono:
+                elapsed = max(0.0, time.monotonic() - self._current_started_mono)
+            progress = self._progress if (active is not None and self._progress) else self._last_progress
+            return {
+                "state": self._state_locked(),
+                "version": self._version,
+                "resident": bool(self._resident),
+                "paused": bool(self._pause_event.is_set()),
+                "current_task": self._current_task if active is not None else "",
+                "current_run_id": self._current_run_id if active is not None else "",
+                "current_source": self._current_source if active is not None else "",
+                "elapsed": round(elapsed, 3),
+                "progress": dict(progress or {}),
+                "queued": [j.job_id for j in self._pending],
+                "last_task": self._last_task,
+                "last_run_id": self._last_run_id,
+                "last_result": self._last_result.to_dict() if self._last_result is not None else None,
+                "last_reason": self._last_reason,
+                "last_source": self._last_source,
+                "last_error": self._last_error,
+                "last_finished_at": self._last_finished_at,
+                "resident_tasks": ([getattr(t, "name", "") for t in self._resident_tasks]
+                                   if self._resident else []),
+            }
+
+    def wait_idle(self, timeout: Optional[float] = None) -> bool:
+        """等当前任务与队列清空；超时返回 False。"""
+        deadline = None if timeout is None else time.time() + float(timeout)
+        with self._cond:
+            while self._active is not None or self._pending or self._stop_in_progress:
+                if deadline is not None:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(min(0.05, remaining))
+                else:
+                    self._cond.wait(0.1)
+            return True
+
+    # ── 任务解析 / 入队 ──────────────────────────────────────────────────
+    def _resolve_task(self, item: Any) -> Task:
+        if isinstance(item, Task):
+            return item
+        name = str(item or "").strip()
+        if not name:
+            raise ValueError("任务名为空")
+        task = self._task_factory(name)
+        if not isinstance(task, Task):
+            raise TypeError(f"task_factory 返回的不是 Task: {name}")
+        return task
+
+    def _app_config(self) -> Any:
+        with self._cond:
+            app = self._app
+        cfg = getattr(app, "config", None) if app is not None else None
+        if cfg is not None:
+            return cfg
+        try:
+            from ..config import AppConfig
+
+            return AppConfig.load()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _fail(self, message: str) -> None:
+        with self._cond:
+            self._last_error = str(message)
+            self._bump_locked()
+            self._cond.notify_all()
+
+    def _enqueue(self, job: _Job) -> Optional[str]:
+        with self._cond:
+            if self._shutdown:
+                self._last_error = "协调器已关闭"
+                return None
+            if self._pause_event.is_set():
+                self._last_error = "已暂停（先 resume 再提交任务）"
+                return None
+            if self._stop_in_progress or self._active is not None or self._pending:
+                who = self._current_task or (self._pending[0].tasks[0].name
+                                             if self._pending and self._pending[0].tasks else "")
+                self._last_error = (
+                    f"忙：正在运行 {who or '其它任务'}（全进程同一时间只允许一个任务）")
+                self._bump_locked()
+                return None
+            self._pending.append(job)
+            self._last_error = ""
+            self._bump_locked()
+            self._cond.notify_all()
+            self._ensure_thread_locked()
+            return job.job_id
+
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._worker_loop, daemon=True,
+                                            name="BsoGI-coordinator")
+            self._thread.start()
+
+    # ── 对外 API ────────────────────────────────────────────────────────
+    def run(self, task_name: str, *, source: str = "manual") -> Optional[str]:
+        """单个任务立即跑一次。成功入队返回 RunId；被拒绝返回 None（原因见 last_error）。"""
+        try:
+            task = self._resolve_task(task_name)
+        except Exception as e:  # noqa: BLE001
+            self._fail(f"任务不存在或创建失败: {e}")
+            return None
+        return self._enqueue(_Job(kind="run", tasks=[task], source=source))
+
+    def run_pipeline(self, task_names: Sequence[Any], *, source: str = "pipeline") -> Optional[str]:
+        """按给定顺序各跑一次（失败继续，取消即停）。成功返回 job id，被拒返回 None。"""
+        names = list(task_names or [])
+        if not names:
+            self._fail("任务列表为空")
+            return None
+        try:
+            tasks = [self._resolve_task(x) for x in names]
+        except Exception as e:  # noqa: BLE001
+            self._fail(f"任务列表里有无效任务: {e}")
+            return None
+        return self._enqueue(_Job(kind="pipeline", tasks=tasks, source=source))
+
+    def run_once(self, tasks: Optional[Sequence[Any]] = None, *,
+                 source: str = "once") -> Optional[str]:
+        """所有启用任务（或指定任务列表）各跑一次。"""
+        try:
+            if tasks is None:
+                resolved = list(self._tasks_provider(self._app_config()))
+            else:
+                resolved = [self._resolve_task(x) for x in tasks]
+        except Exception as e:  # noqa: BLE001
+            self._fail(f"加载任务失败: {e}")
+            return None
+        if not resolved:
+            self._fail("没有启用的任务")
+            return None
+        return self._enqueue(_Job(kind="once", tasks=resolved, source=source))
+
+    def start_resident(self, *, source: str = "resident") -> bool:
+        """常驻模式：按各任务的 interval 轮转（旧 Scheduler 的语义）。"""
+        try:
+            tasks = list(self._tasks_provider(self._app_config()))
+        except Exception as e:  # noqa: BLE001
+            self._fail(f"加载任务失败: {e}")
+            return False
+        if not tasks:
+            self._fail("没有启用的任务")
+            return False
+        with self._cond:
+            if self._shutdown:
+                self._last_error = "协调器已关闭"
+                return False
+            if self._active is not None or self._pending or self._stop_in_progress:
+                who = self._current_task or "其它任务"
+                self._last_error = f"忙：正在运行 {who}（等它结束再开常驻）"
+                self._bump_locked()
+                return False
+            if self._resident:
+                return True
+            self._resident = True
+            self._resident_tasks = tasks
+            self._resident_source = source or "resident"
+            self._resident_err_at = 0.0
+            self._last_error = ""
+            self._bump_locked()
+            self._cond.notify_all()
+            self._ensure_thread_locked()
+            return True
+
+    def stop(self, timeout: float = 15.0) -> bool:
+        """停止：取消当前任务 + 清队列 + 停常驻 + 释放运行环境（App）。幂等。"""
+        with self._cond:
+            self._resident = False
+            self._resident_tasks = []
+            self._pending.clear()
+            if self._active is not None:
+                self._stop_in_progress = True
+                ev = self._active_cancel
+                if ev is not None:
+                    try:
+                        ev.reason = "cancelled"
+                    except Exception:  # noqa: BLE001
+                        pass
+                    ev.set()
+            self._pause_event.clear()
+            self._cond.notify_all()
+            deadline = time.time() + max(0.1, float(timeout))
+            while (self._active is not None or self._pending) and time.time() < deadline:
+                self._cond.wait(0.05)
+            idle = self._active is None and not self._pending
+            if idle:
+                self._stop_in_progress = False
+            self._bump_locked()
+        if idle:
+            self._release_app()
+        return idle
+
+    def pause(self) -> bool:
+        """暂停：当前任务在下一个 sleep / wait 处停住；常驻模式不再起新任务；暂停不计超时。"""
+        with self._cond:
+            if not self._pause_event.is_set():
+                self._pause_event.set()
+                self._bump_locked()
+                self._cond.notify_all()
+            return True
+
+    def resume(self) -> bool:
+        with self._cond:
+            if self._pause_event.is_set():
+                self._pause_event.clear()
+                self._bump_locked()
+                self._cond.notify_all()
+            return True
+
+    def toggle_pause(self) -> bool:
+        return self.resume() if self.is_paused else self.pause()
+
+    def cancel_active(self, reason: str = "cancelled") -> bool:
+        """取消当前活动任务（不动常驻模式 / 不释放运行环境）。没有活动任务返回 False。"""
+        with self._cond:
+            if self._active is None:
+                return False
+            ev = self._active_cancel
+            if ev is not None:
+                try:
+                    ev.reason = str(reason or "cancelled")
+                except Exception:  # noqa: BLE001
+                    pass
+                ev.set()
+            return True
+
+    def shutdown(self, timeout: float = 15.0) -> None:
+        """退出进程用：stop + 结束 worker 线程。"""
+        try:
+            self.stop(timeout=timeout)
+        except Exception:  # noqa: BLE001
+            pass
+        with self._cond:
+            self._shutdown = True
+            self._cond.notify_all()
+            th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+        with self._cond:
+            self._thread = None
+
+    # ── App 运行环境（窗口消失 / 出现时重建）───────────────────────────────
+    def _release_app(self) -> None:
+        with self._cond:
+            app = self._app
+            self._app = None
+        if app is None:
+            return
+        try:
+            if hasattr(app, "stop_resources"):
+                app.stop_resources()
+            elif hasattr(app, "stop"):
+                app.stop()
+        except Exception:  # noqa: BLE001
+            log.debug("释放 App 失败", exc_info=True)
+
+    def _hotkey_handlers(self, app: Any) -> dict[str, Callable[[], Any]]:
+        return {
+            "start": self.resume,
+            "stop": self.stop,
+            "pause": self.toggle_pause,
+            "screenshot": (lambda: app.snapshot("hotkey"))
+            if hasattr(app, "snapshot") else (lambda: None),
+        }
+
+    def _ensure_app(self) -> Any:
+        """确保有一个可用的 App 运行环境。窗口消失 → 释放旧 App；窗口出现 → 重建。"""
+        with self._cond:
+            app = self._app
+        if app is not None and getattr(app, "resources_started", False):
+            try:
+                alive = bool(app.window_alive()) if hasattr(app, "window_alive") else True
+            except Exception:  # noqa: BLE001
+                alive = False
+            if alive:
+                return app
+            self._emit(SchedulerEvent("window", "",
+                                      "游戏窗口已消失，释放运行环境（等窗口出现后重建 App）",
+                                      source="coordinator"))
+            self._release_app()
+            app = None
+        if app is None:
+            app = self._app_factory()
+            with self._cond:
+                self._app = app
+        if not getattr(app, "resources_started", False):
+            handlers = self._hotkey_handlers(app)
+            try:
+                if hasattr(app, "start_resources"):
+                    app.start_resources(hotkey_handlers=handlers)
+                elif hasattr(app, "start"):
+                    app.start()
+                else:
+                    raise RuntimeError("App 没有 start_resources() / start()")
+            except Exception:
+                try:
+                    if hasattr(app, "stop_resources"):
+                        app.stop_resources()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+        return app
+
+    # ── 执行 ────────────────────────────────────────────────────────────
+    def _session_for(self, app: Any) -> Any:
+        if self._session_cache is not None:
+            return self._session_cache
+        if self._session_override is not None:
+            self._session_cache = self._session_override
+            return self._session_cache
+        sess = getattr(app, "session", None) if app is not None else None
+        if sess is None:
+            try:
+                from ..session import SessionStore
+
+                sess = SessionStore()
+            except Exception:  # noqa: BLE001
+                sess = None
+        self._session_cache = sess
+        return sess
+
+    def _record_session(self, app: Any, task: Task, result: TaskResult, run_id: str,
+                        started_at: float, ended_at: float, source: str) -> None:
+        session = self._session_for(app)
+        if session is None:
+            return
+        seconds = max(0.0, float(ended_at) - float(started_at))
+        try:
+            session.record(
+                task.name, result.verb.value, result.message, seconds=seconds,
+                stats=dict(result.stats or {}), run_id=result.run_id or run_id,
+                started_at=started_at, ended_at=ended_at,
+                reason=result.reason or "", source=source or "",
+            )
+        except TypeError:
+            # 兼容旧签名的 SessionStore（测试注入的假 store）
+            try:
+                session.record(task.name, result.verb.value, result.message,
+                               seconds=seconds, stats=dict(result.stats or {}))
+            except Exception:  # noqa: BLE001
+                log.debug("会话记录写入失败", exc_info=True)
+        except Exception:  # noqa: BLE001
+            log.debug("会话记录写入失败", exc_info=True)
+
+    def _worker_loop(self) -> None:
+        while True:
+            job: Optional[_Job] = None
+            with self._cond:
+                while True:
+                    if self._shutdown:
+                        return
+                    if self._pending:
+                        job = self._pending.popleft()
+                        break
+                    if self._resident and not self._pause_event.is_set():
+                        task = self._next_due_resident_locked()
+                        if task is not None:
+                            job = _Job(kind="resident", tasks=[task],
+                                       source=self._resident_source)
+                            break
+                        wait = self._resident_wait_locked()
+                        self._cond.wait(min(max(0.05, wait), 1.0))
+                        continue
+                    if not self._resident:
+                        self._cond.wait(0.2)
+                        continue
+                    # 常驻 + 暂停：等 resume / stop
+                    self._cond.wait(0.1)
+                self._active = job
+                if job.kind in ("pipeline", "once"):
+                    self._progress = {
+                        "index": 0, "total": len(job.tasks),
+                        "names": [t.name for t in job.tasks], "done": [],
+                    }
+                self._bump_locked()
+            try:
+                self._run_job(job)
+            except Exception:  # noqa: BLE001  兜底：worker 不能死
+                log.exception("协调器执行异常")
+                with self._cond:
+                    self._last_error = "协调器内部异常（详见日志）"
+                self._emit(SchedulerEvent("error", "", "协调器内部异常（详见日志）",
+                                          source=job.source))
+            finally:
+                with self._cond:
+                    self._active = None
+                    self._active_cancel = None
+                    self._stop_in_progress = False
+                    self._current_task = ""
+                    self._current_run_id = ""
+                    self._current_source = ""
+                    self._current_started_at = 0.0
+                    self._current_started_mono = 0.0
+                    if self._progress:
+                        self._last_progress = dict(self._progress)
+                    self._progress = {}
+                    self._bump_locked()
+                    self._cond.notify_all()
+
+    def _next_due_resident_locked(self) -> Optional[Task]:
+        due = [t for t in self._resident_tasks if bool(getattr(t, "due", False))]
+        if not due:
+            return None
+        due.sort(key=lambda t: getattr(t, "next_run", 0.0))
+        return due[0]
+
+    def _resident_wait_locked(self) -> float:
+        upcoming = [getattr(t, "next_run", 0.0) for t in self._resident_tasks
+                    if getattr(t, "enabled", True)]
+        if not upcoming:
+            return 1.0
+        return max(0.05, min(60.0, min(upcoming) - time.time()))
+
+    def _run_job(self, job: _Job) -> None:
+        source = job.source
+        job_cancel = threading.Event()
+        with self._cond:
+            self._active_cancel = job_cancel
+            if job.kind in ("pipeline", "once"):
+                self._progress = {
+                    "index": 0, "total": len(job.tasks),
+                    "names": [t.name for t in job.tasks], "done": [],
+                }
+        try:
+            app = self._ensure_app()
+        except Exception as e:  # noqa: BLE001
+            msg = str(e) or type(e).__name__
+            with self._cond:
+                self._last_error = f"运行环境启动失败: {msg}"
+                self._bump_locked()
+            if job.kind == "resident" and job.tasks:
+                job.tasks[0].next_run = time.time() + self.resident_retry_delay
+            emit_err = True
+            if job.kind == "resident":
+                now = time.time()
+                with self._cond:
+                    emit_err = (now - self._resident_err_at) >= 10.0
+                    if emit_err:
+                        self._resident_err_at = now
+            if emit_err:
+                self._emit(SchedulerEvent(
+                    "error", job.tasks[0].name if job.tasks else "",
+                    f"运行环境不可用: {msg}", source=source))
+            return
+
+        results: list[tuple[Task, TaskResult]] = []
+        job_started = time.time()
+        total = len(job.tasks)
+        for idx, task in enumerate(job.tasks):
+            if job_cancel.is_set() or self._shutdown:
+                break
+            # 暂停时不在任务之间往前推进（已有任务的 ctx.sleep 自己会停）
+            while self._pause_event.is_set() and not job_cancel.is_set() and not self._shutdown:
+                time.sleep(0.05)
+            if job_cancel.is_set() or self._shutdown:
+                break
+            run_id = job.job_id if (job.kind == "run" and total == 1) else new_run_id()
+            started_at = time.time()
+            with self._cond:
+                self._current_task = task.name
+                self._current_run_id = run_id
+                self._current_source = source
+                self._current_started_at = started_at
+                self._current_started_mono = time.monotonic()
+                self._bump_locked()
+            try:
+                ctx = app.new_context(run_id=run_id)
+            except Exception as e:  # noqa: BLE001
+                with self._cond:
+                    self._last_error = f"创建任务上下文失败: {e}"
+                    self._bump_locked()
+                self._emit(SchedulerEvent("error", task.name,
+                                          f"创建任务上下文失败: {e}", source=source))
+                if job.kind == "resident":
+                    task.next_run = time.time() + self.resident_retry_delay
+                continue
+            result = execute_task(
+                task, ctx, run_id=run_id, source=source,
+                cancel_event=job_cancel, pause_event=self._pause_event,
+                on_event=self._emit,
+                prepare=lambda c=ctx: self._prepare(c),
+            )
+            ended_at = time.time()
+            if job.kind == "resident":
+                try:
+                    task.schedule(result)
+                except Exception:  # noqa: BLE001
+                    log.debug("任务排期失败", exc_info=True)
+            with self._cond:
+                self._last_result = result
+                self._last_task = task.name
+                self._last_run_id = result.run_id or run_id
+                self._last_reason = result.reason or ""
+                self._last_source = source
+                self._last_finished_at = ended_at
+                if job.kind in ("pipeline", "once"):
+                    done = list(self._progress.get("done", []))
+                    done.append({
+                        "task": task.name, "verb": result.verb.value,
+                        "message": result.message, "reason": result.reason or "",
+                        "run_id": result.run_id or run_id,
+                        "carry": dict(result.carry or {}),
+                    })
+                    self._progress = {
+                        "index": idx + 1, "total": total,
+                        "names": [t.name for t in job.tasks], "done": done,
+                    }
+                self._bump_locked()
+            self._record_session(app, task, result, run_id, started_at, ended_at, source)
+            results.append((task, result))
+            if job.kind in ("pipeline", "once") and job_cancel.is_set():
+                break
+
+        if job.kind in ("pipeline", "once"):
+            summary = "；".join(f"{t.name}:{r.verb.value}" for t, r in results) or "（未执行）"
+            self._emit(SchedulerEvent(
+                "pipeline_finish", "", summary,
+                stats={"results": [{"task": t.name, "verb": r.verb.value,
+                                    "reason": r.reason or "", "run_id": r.run_id}
+                                   for t, r in results]},
+                source=source, started_at=job_started, ended_at=time.time()))
+
+
+# ── 进程级单例 ───────────────────────────────────────────────────────────────
+_COORDINATOR: Optional[TaskCoordinator] = None
+_COORDINATOR_LOCK = threading.Lock()
+
+
+def get_coordinator(**kwargs: Any) -> TaskCoordinator:
+    """取进程级唯一协调器（第一次调用时用 kwargs 创建）。"""
+    global _COORDINATOR
+    with _COORDINATOR_LOCK:
+        if _COORDINATOR is None:
+            _COORDINATOR = TaskCoordinator(**kwargs)
+        return _COORDINATOR
+
+
+def set_coordinator(coordinator: Optional[TaskCoordinator]) -> Optional[TaskCoordinator]:
+    """替换全局实例（测试 / 嵌入用）；返回旧实例。传入 None 等于清空。"""
+    global _COORDINATOR
+    with _COORDINATOR_LOCK:
+        old = _COORDINATOR
+        _COORDINATOR = coordinator
+        return old
+
+
+def reset_coordinator(shutdown: bool = True) -> None:
+    """丢掉全局实例（测试用）；默认把旧实例 shutdown 掉。"""
+    old = set_coordinator(None)
+    if old is not None and shutdown:
+        try:
+            old.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
