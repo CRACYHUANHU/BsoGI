@@ -75,6 +75,10 @@ class ClickFX:
         except Exception:  # noqa: BLE001
             pass
         ex = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        try:
+            u.SetWindowDisplayAffinity(hwnd, 0x00000011)
+        except Exception:  # noqa: BLE001
+            pass
         u.SetWindowLongW(hwnd, GWL_EXSTYLE,
                          ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
                          | WS_EX_NOACTIVATE | WS_EX_TOPMOST)

@@ -85,6 +85,11 @@ class Overlay:
                          ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
                          | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
         self._hwnd = hwnd
+        # 抓屏时排除自己（WDA_EXCLUDEFROMCAPTURE）：DXGI 看不到遮罩，不会挡住游戏按钮的识别
+        try:
+            u.SetWindowDisplayAffinity(hwnd, 0x00000011)
+        except Exception:  # noqa: BLE001
+            pass
 
         # 一开始的几行：热键 / 启动信息（默认显示）
         self.set_lines(self._lines)
