@@ -989,7 +989,7 @@ class AppFrame(ttk.Frame):
         _flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.Popen([launcher], cwd=os.path.dirname(launcher),
                          creationflags=_flags)
-        _t.sleep(12)
+        _t.sleep(0.5)
 
         # 找启动器窗口
         # 启动器 Electron 的主窗口可能处于隐藏状态（只露一个 160x28 的小窗），
@@ -1017,7 +1017,7 @@ class AppFrame(ttk.Frame):
         except Exception:  # noqa: BLE001
             pass
         out["steps"].append(f"启动器窗口 0x{hwnd:X}")
-        _t.sleep(4)
+        _t.sleep(0.8)
 
         # 用蓝色块找「启动游戏」按钮
         import cv2
@@ -1070,9 +1070,9 @@ class AppFrame(ttk.Frame):
             ctrl.click(cx, cy)
         out["steps"].append(f"点了 ({cx},{cy})")
 
-        # 等游戏窗口
-        for _ in range(60):
-            _t.sleep(2.0)
+        # 等游戏窗口（0.5s 轮询）
+        for _ in range(240):
+            _t.sleep(0.5)
             w = find_game_window(AZUR_PROMILIA)
             if w:
                 out["steps"].append(f"游戏窗口就绪 0x{w.hwnd:X} {w.client_size}")
@@ -1081,15 +1081,19 @@ class AppFrame(ttk.Frame):
                     out["steps"].append("已关闭「自动进入游戏」，跳过点「开始旅程」")
                     return {"ok": True, **out}
                 try:
-                    r2 = subprocess.run(
-                        [sys.executable, os.path.join(ROOT, "tools", "click_start_journey.py")],
-                        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                        errors="replace", timeout=120,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    if r2.returncode == 0:
-                        out["steps"].append("已点「开始旅程」")
-                    else:
-                        out["steps"].append(f"点「开始旅程」失败 code={r2.returncode}")
+                    # 标题画面出来需要时间：OCR 没找到就重试，直到点到或超时
+                    ok_click = False
+                    for _i in range(60):
+                        r2 = subprocess.run(
+                            [sys.executable, os.path.join(ROOT, "tools", "click_start_journey.py")],
+                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=60,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        if r2.returncode == 0:
+                            ok_click = True
+                            break
+                        _t.sleep(1.5)
+                    out["steps"].append("已点「开始旅程」" if ok_click else "点「开始旅程」超时")
                 except Exception as e:  # noqa: BLE001
                     out["steps"].append(f"点「开始旅程」异常: {e}")
                 return {"ok": True, **out}
@@ -3590,11 +3594,6 @@ class AppFrame(ttk.Frame):
         except Exception:  # noqa: BLE001
             label = name
         self._log(f'立即运行：{label}')
-        try:
-            if getattr(self, '_overlay', None) is not None:
-                self._overlay.set_lines(['BsoGI · 运行中', f'任务：{label}'])
-        except Exception:  # noqa: BLE001
-            pass
         if self.core and getattr(self.core, 'scheduler', None):
             self.core.scheduler.run_task_now(name)
         else:
