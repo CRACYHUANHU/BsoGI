@@ -33,6 +33,7 @@ REFRESH_NUM_REGION = (1650, 995, 270, 50)
 
 
 class OrderBoardTask(Task):
+    hide_in_task_list = True  # 已并入 home_base / commission_activity 一条线，不在独立任务列表里单独显示
     name = "order_board"
     label = "订单看板"
     description = "缺材料订单 → 材料图标 → 家园-XXX 跳转 → 工作室按需求数量开始生产；仍不够→刷新（每日 6 次共）"

@@ -3054,7 +3054,9 @@ class AppFrame(ttk.Frame):
             tk.Label(frame, text='没有加载到任务。', bg=CARD, fg=DIM,
                      font=(FONT, 9)).pack(anchor='w', padx=12, pady=12)
             return
-        for i, (name, cls) in enumerate(registry.items()):
+        for i, (name, cls) in enumerate(
+                (n, c) for n, c in registry.items()
+                if not getattr(c, 'hide_in_task_list', False)):
             self._build_task_card(name, cls, i)
         self._update_task_selection()
 
@@ -3306,6 +3308,8 @@ class AppFrame(ttk.Frame):
             self._log(f'任务加载失败: {e}')
             registry = {}
         for name, cls in registry.items():
+            if getattr(cls, 'hide_in_task_list', False):
+                continue  # 已并入一条线的子任务不在独立任务列表里显示
             enabled = self._task_enabled_from_cfg(name, cls)
             try:
                 self.tree.insert('', 'end', iid=name, values=(

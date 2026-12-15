@@ -240,6 +240,7 @@ def pick_claim_match(matches: Iterable[Any]) -> Optional[Any]:
 
 
 class ActivityDailyTask(Task):
+    hide_in_task_list = True  # 已并入 home_base / commission_activity 一条线，不在独立任务列表里单独显示
     name = "activity_daily"
     label = "每日活跃"
     description = "F5 活跃页：日常活跃 / 周常活跃 逐项领取（不点前往/进行中）"
