@@ -151,7 +151,7 @@ OCR_RULES: tuple[OcrRule, ...] = (
     OcrRule("title", TITLE_KEYWORDS, TITLE_MIN_CONF),
     OcrRule("harvest_popup", ("收获物品",)),
     OcrRule("home_hub", ("建筑管理", "货品出售", "闪亮奇珍", "奇波管理", "奇波牧场")),
-    OcrRule("home_inside", ("离开家园",)),
+    OcrRule("home_inside", ("离开家园", "唤回奇波", "动作表情")),
     OcrRule("home_farm", ("耕作小屋",)),
     OcrRule("home_feed", ("奇波餐桌",)),
 )

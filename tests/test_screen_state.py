@@ -178,7 +178,7 @@ def main() -> int:
         "menu": {"menu_btn_mail", "menu_btn_activity"},
         "mail": {"mail_claim_all", "mail_delete_all"},
         "activity": {"activity_page"},
-        "home_inside": {"离开家园"},
+        "home_inside": {"离开家园", "唤回奇波", "动作表情"},
         "home_hub": {"建筑管理", "货品出售", "闪亮奇珍", "奇波管理", "奇波牧场"},
         "home_farm": {"home_collect_all", "home_seed_manage", "耕作小屋"},
         "home_feed": {"home_feed_add", "home_feed", "奇波餐桌"},
