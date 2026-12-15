@@ -49,6 +49,41 @@ class OrderBoardTask(Task):
         self.refresh_max_per_run = int(self.config.get("refresh_max_per_run", 1))
 
     # ── 小工具 ────────────────────────────────────────────────────────
+    def _submit_orders(self, ctx: TaskContext) -> int:
+        """材料已满（按钮变成「提交订单」）→ 直接点提交。"""
+        n = 0
+        for _ in range(4):
+            try:
+                texts = ctx.read_text((0, 480, 1920, 200), min_conf=0.4)
+            except Exception:  # noqa: BLE001
+                break
+            btns = [t for t in texts if "提交订单" in getattr(t, "text", "")]
+            if not btns:
+                break
+            b = getattr(btns[0], "box", None)
+            if not b:
+                break
+            ctx.click(b[0] + b[2] // 2, b[1] + b[3] // 2)
+            ctx.sleep(2.0)
+            ctx.invalidate()
+            n += 1
+        return n
+
+    def _material_ok(self, ctx: TaskContext, need: int):
+        """生产页右侧「拥有/每份需要」计数（如 1442/5）→ 是否够做 need 份。None=读不到。"""
+        try:
+            texts = ctx.read_text((1180, 340, 340, 160), min_conf=0.4)
+        except Exception:  # noqa: BLE001
+            return None
+        for t in texts:
+            m = re.search(r"(\d+)\s*/\s*(\d+)", getattr(t, "text", ""))
+            if m:
+                have, per = int(m.group(1)), int(m.group(2))
+                if per <= 0:
+                    continue
+                return have >= per * need
+        return None
+
     def _goto_hub(self, ctx: TaskContext) -> bool:
         for _ in range(4):
             if ctx.has("home_hub_title", threshold=0.82):
@@ -77,17 +112,21 @@ class OrderBoardTask(Task):
         have, need = best[1], best[2]
         return max(0, need - have)
 
-    def _refresh_left(self, ctx: TaskContext):
-        """读右下角「总刷新次数：N」的 N（OCR 区域含文字，正则取冒号后的数字）。"""
-        try:
-            res = ctx.read_text(REFRESH_NUM_REGION, min_conf=0.4)
-            for t in res:
-                txt = getattr(t, "text", "")
-                m = re.search(r"[：:]\s*(\d+)", txt) or re.search(r"(\d+)\s*$", txt)
-                if m:
-                    return int(m.group(1))
-        except Exception:  # noqa: BLE001
-            pass
+    def _refresh_left(self, ctx: TaskContext, retries: int = 3):
+        """读右下角「总刷新次数：N」的 N（OCR 不稳时多试几次；读不到返回 -1）。"""
+        for _ in range(max(1, retries)):
+            try:
+                ctx.invalidate()
+                ctx.sleep(0.3)
+                res = ctx.read_text(REFRESH_NUM_REGION, min_conf=0.4)
+                for t in res:
+                    txt = getattr(t, "text", "")
+                    if "刷新" in txt or "次数" in txt or "次" in txt:
+                        m = re.search(r"[：:]\s*(\d+)", txt) or re.search(r"(\d+)", txt)
+                        if m:
+                            return int(m.group(1))
+            except Exception:  # noqa: BLE001
+                pass
         return -1
 
     # ── 主流程 ────────────────────────────────────────────────────────
@@ -105,6 +144,7 @@ class OrderBoardTask(Task):
         if not ctx.has("order_board_title", threshold=0.82):
             return TaskResult.defer(120, "没进入订单看板页面")
 
+        submitted = self._submit_orders(ctx)   # 材料已满的订单：直接提交
         texts = self._read_all(ctx)
         shorts = [t for t in texts if "材料不足" in getattr(t, "text", "")]
         counts = []
@@ -159,20 +199,42 @@ class OrderBoardTask(Task):
             prod_page = ctx.has_text((1480, 850, 420, 120), ("开始生产",), min_conf=0.4)
             tag = getattr(lk, "text", "")
             if prod_page and self.do_produce and need is not None and need > 0:
-                busy = self._queue_busy(ctx)
-                if busy:
-                    details[key] = f"{tag} → 生产队列已有任务在制作（不重复开）"
+                claimed = self._claim_finished(ctx)   # 先把已做完的产出领掉（点队列行右侧小篮子）
+                mat_ok = self._material_ok(ctx, need)
+                if mat_ok is False:
+                    details[key] = f"{tag} → 领 {claimed} 项；基础材料不够（{need} 份），不生产"
+                elif mat_ok is None:
+                    details[key] = f"{tag} → 领 {claimed} 项；读不到基础材料数量，不生产"
                 else:
-                    ok = self._produce(ctx, need)
-                    details[key] = f"{tag} → 生产 {need} 个" + ("✓" if ok else "×")
-                    produced += 1 if ok else 0
+                    busy = self._queue_busy(ctx)
+                    if busy:
+                        details[key] = f"{tag} → 领 {claimed} 项；队列仍在制作（不重复开）"
+                    else:
+                        ok = self._produce(ctx, need)
+                        details[key] = f"{tag} → 领 {claimed} 项，生产 {need} 个" + ("✓" if ok else "×")
+                        produced += 1 if ok else 0
             elif prod_page:
                 details[key] = f"{tag} → 生产页（未生产，need={need}）"
             else:
-                details[key] = f"{tag} → 非生产页（只记录，不点）"
+                # 采集页（林果园等）：点「收取」→ 关闭「收获物品」→ 材料进背包
+                if click_if_found(ctx, "home_collect_resource", threshold=0.85):
+                    ctx.sleep(1.5)
+                    ctx.invalidate()
+                    if ctx.has("harvest_popup_close", threshold=0.85):
+                        click_if_found(ctx, "harvest_popup_close", threshold=0.85)
+                        ctx.sleep(1.2)
+                        ctx.invalidate()
+                        details[key] = f"{tag} → 采集页「收取」✓"
+                    else:
+                        details[key] = f"{tag} → 点了收取（没看到收获弹窗）"
+                else:
+                    details[key] = f"{tag} → 非生产页（只记录，不点）"
             ctx.key(VK_ESC)
             ctx.sleep(1.2)
             ctx.invalidate()
+
+        # ── 领完产出 / 生产后：再试一次提交 ─────────────────────────────
+        submitted += self._submit_orders(ctx)
 
         # ── 仍「材料不足」→ 点该卡右上角刷新图标（每天共 6 次）─────────
         refreshed = 0
@@ -181,8 +243,8 @@ class OrderBoardTask(Task):
                 if ctx.should_stop():
                     break
                 left = self._refresh_left(ctx)
-                if left == 0:
-                    details["刷新"] = "今日刷新次数已用完"
+                if left <= 0:
+                    details["刷新"] = "今日刷新次数已用完（或读不到次数，不冒险刷）"
                     break
                 m = ctx.find("order_refresh_icon", threshold=0.85)
                 if m is None:
@@ -198,13 +260,12 @@ class OrderBoardTask(Task):
                 refreshed += 1
                 details["刷新"] = f"已刷新（剩余 {self._refresh_left(ctx)} 次）"
 
-        msg = f"订单看板：跳转 {len(shorts)} 张，生产 {produced} 张"
+        msg = f"订单看板：提交 {submitted} 单，跳转 {len(shorts)} 张，生产 {produced} 张"
         if refreshed:
             msg += f"，刷新 {refreshed} 次"
         return TaskResult.done(msg, **details)
 
     def _queue_busy(self, ctx: TaskContext) -> bool:
-        """生产页左侧队列有没有「正在制作」的任务（OCR 到 xxx分xx秒 / xx秒）。"""
         try:
             for t in ctx.read_text((60, 460, 420, 520), min_conf=0.4):
                 txt = getattr(t, "text", "")
@@ -215,6 +276,26 @@ class OrderBoardTask(Task):
         except Exception:  # noqa: BLE001
             pass
         return False
+
+    def _claim_finished(self, ctx: TaskContext) -> int:
+        """把左侧队列里「制作完成」的产出领掉（点该行右侧的小篮子图标，x≈443）。"""
+        n = 0
+        for _ in range(6):
+            try:
+                rows = [t for t in ctx.read_text((60, 460, 420, 540), min_conf=0.4)
+                        if "制作完成" in getattr(t, "text", "")]
+            except Exception:  # noqa: BLE001
+                break
+            if not rows:
+                break
+            b = getattr(rows[0], "box", None)
+            if not b:
+                break
+            ctx.click(443, b[1] + b[3] // 2 - 38)
+            ctx.sleep(1.2)
+            ctx.invalidate()
+            n += 1
+        return n
 
     def _produce(self, ctx: TaskContext, need: int) -> bool:
         """工作室：数量设 need（不 MAX）→ 开始生产。"""

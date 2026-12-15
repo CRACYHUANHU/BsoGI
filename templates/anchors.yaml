@@ -358,3 +358,11 @@ order_refresh_icon:
   - 0.9
   - 1.0
   - 1.1
+home_collect_resource:
+  have: true
+  desc: 林果园等采集页「收取」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
