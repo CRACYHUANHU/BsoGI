@@ -919,6 +919,15 @@ class CommissionActivityTask(Task):
         while time.time() < deadline:
             if ctx.should_stop():
                 return False
+            # 战斗统计面板已打开（OCR 总伤害/首领伤害）→ 按 ESC 关掉面板回结算页
+            try:
+                if self._has_text_box(ctx, (0, 0, 1920, 1080), ("总伤害", "首领伤害")) is not None:
+                    ctx.log.action("战斗统计面板已打开 → 按 ESC 关闭")
+                    get_actions().press(ctx, "escape")
+                    ctx.sleep(1.0)
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
             stats = self._stats_button(ctx) if self.stats_enabled else None
             ret = self._return_button(ctx)
             if time.time() - last_progress_log >= 5.0:
