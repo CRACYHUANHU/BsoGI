@@ -86,6 +86,7 @@ STATE_LABELS: dict[str, str] = {
     "home_farm": "家园·耕作小屋",
     "home_feed": "家园·奇波餐桌",
     "harvest_popup": "收获物品弹窗",
+    "reward_popup": "获得奖励弹窗",
     "unknown": "未知界面",
 }
 
@@ -132,6 +133,7 @@ class OcrRule:
 RULES: tuple[StateRule, ...] = (
     StateRule("mail", any_of=("mail_claim_all", "mail_delete_all")),
     StateRule("activity", any_of=("activity_page",)),
+    StateRule("reward_popup", any_of=("reward_gain_title",)),
     StateRule("menu", all_of=("menu_btn_mail", "menu_btn_activity")),
     StateRule("main_hud", any_of=("hud_minimap",)),
     StateRule("home_farm", any_of=("home_collect_all", "home_seed_manage")),
@@ -154,6 +156,7 @@ OCR_RULES: tuple[OcrRule, ...] = (
     OcrRule("home_inside", ("离开家园", "唤回奇波", "动作表情")),
     OcrRule("home_farm", ("耕作小屋",)),
     OcrRule("home_feed", ("奇波餐桌",)),
+    OcrRule("reward_popup", ("恭喜获得", "点击下方空白处关闭", "获得", "族得")),
 )
 
 
