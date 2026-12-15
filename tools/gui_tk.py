@@ -2084,10 +2084,26 @@ class AppFrame(ttk.Frame):
             if getattr(self, '_overlay', None) is not None:
                 return
             from gui_overlay import Overlay
+            try:
+                from bso_gi.tasks.registry import all_tasks
+                import yaml as _yaml
+                _labels = []
+                for _n, _c in all_tasks().items():
+                    _p = os.path.join(ROOT, 'configs', 'tasks', _n + '.yaml')
+                    _en = _c.default_enabled
+                    if os.path.exists(_p):
+                        _d = _yaml.safe_load(open(_p, encoding='utf-8')) or {}
+                        if 'enabled' in _d:
+                            _en = bool(_d['enabled'])
+                    if _en:
+                        _labels.append(_c.label)
+                _cat = '   '.join(_labels)
+            except Exception:  # noqa: BLE001
+                _cat = ''
             lines = [
                 'BsoGI · 就绪',
-                '拾取   剧情   邀约   钓鱼   传送',
-                f'INF  BsoGI 助手 v1.0 · Beta',
+                _cat,
+                'INF  BsoGI 助手 v1.0 · Beta',
                 f'INF  遮罩窗口已启动，游戏大小 {w.client_size[0]}x{w.client_size[1]}，素材缩放 1.00',
                 '热键  开始 Ctrl+Alt+F9  /  停止 Ctrl+Alt+F10',
             ]
