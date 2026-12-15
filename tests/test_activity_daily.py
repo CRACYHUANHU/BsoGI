@@ -356,7 +356,8 @@ class CommissionCtx:
                  use_settle_template=True, use_return_template=True,
                  use_stats_template=True, auto_on=False, auto_required=True,
                  dead=False, target_available=True, pvp_match_ok=True,
-                 giveup_dialog=True):
+                 giveup_dialog=True, giveup_region_blind=False,
+                 giveup_spaced_confirm=False):
         self.log = FakeLog()
         self.input = FakeInput(self)
         self.template_dir = EMPTY_TPL
@@ -374,6 +375,8 @@ class CommissionCtx:
         self.target_available = target_available
         self.pvp_match_ok = pvp_match_ok
         self.giveup_dialog = giveup_dialog
+        self.giveup_region_blind = giveup_region_blind
+        self.giveup_spaced_confirm = giveup_spaced_confirm
         self._stop = False
         self.clicks = []
         self.bad_clicks = []
@@ -438,7 +441,7 @@ class CommissionCtx:
                 and (_near(x, y, 1051, 760, 25) or _near(x, y, 1095, 760, 25)):
             self.state = "giveup_dialog" if self.giveup_dialog else "result"
             self.settlement_clicks += 1; ok = True
-        elif s == "giveup_dialog" and _near(x, y, 1120, 680, 25):
+        elif s == "giveup_dialog" and _near(x, y, 970, 500, 25):
             self.state = "result"; self.giveup_confirms = getattr(self, "giveup_confirms", 0) + 1; ok = True
         elif s == "result" and (_near(x, y, 1772, 157, 25) or _near(x, y, 1768, 157, 25)):
             self.stats_open = not self.stats_open
@@ -538,13 +541,25 @@ class CommissionCtx:
                 and (not self.auto_required or self.auto_on):
             return [FakeText("不领取结算", (1037, 745, 116, 30)),
                     FakeText("领取结算", (1352, 745, 88, 30))]
-        if r == ca.GIVEUP_DIALOG_REGION and s == "giveup_dialog":
-            return [FakeText("提示", (910, 350, 100, 40)),
-                    FakeText("是否放弃领取奖励并结算？", (760, 520, 400, 45)),
-                    FakeText("取消", (790, 660, 60, 35)),
-                    FakeText("确认", (1090, 662, 60, 36))]
-        if r == ca.GIVEUP_CONFIRM_REGION and s == "giveup_dialog":
-            return [FakeText("确认", (1090, 662, 60, 36))]
+        if s == "giveup_dialog" and r in (
+                ca.GIVEUP_DIALOG_REGION, ca.GIVEUP_CONFIRM_REGION,
+                ca.GIVEUP_FULLSCREEN_REGION):
+            confirm_text = "确 认" if self.giveup_spaced_confirm else "确认"
+            dialog = [FakeText("提示", (900, 300, 80, 30)),
+                      FakeText("是否放弃领取奖励并结算？", (700, 380, 440, 44)),
+                      FakeText("取消", (760, 488, 60, 24))]
+            confirm = FakeText(confirm_text, (940, 488, 60, 24))  # 中心 (970,500)，按用户照片估算
+            if r == ca.GIVEUP_FULLSCREEN_REGION:
+                return dialog + [confirm]
+            if r == ca.GIVEUP_CONFIRM_REGION:
+                if self.giveup_region_blind:
+                    return []           # 区域盲：只能靠全屏 OCR 兜底
+                return [confirm]
+            if r == ca.GIVEUP_DIALOG_REGION:
+                if self.giveup_region_blind:
+                    return dialog       # 区域盲：正文能看到，但「确认」按钮看不到
+                return dialog + [confirm]
+            return []
         if r == ca.STATS_TEXT_REGION and s == "result" and not self.stats_open:
             return [FakeText("战斗统计", (1733, 146, 70, 23))]
         if r == ca.RETURN_TEXT_REGION and s == "result" and not self.stats_open \
@@ -958,16 +973,17 @@ check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
 check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；返回点 1 次",
       ctx.auto_toggled == 1 and ctx.settlement_clicks == 1 and ctx.return_clicks == 1,
       f"auto={ctx.auto_toggled} settle={ctx.settlement_clicks} return={ctx.return_clicks}")
-check("不领取结算后 OCR 确认框：点「确认」(1120,680) 不点「取消」(820,677)",
-      getattr(ctx, "giveup_confirms", 0) == 1 and (1120, 680) in ctx.clicks
-      and (820, 677) not in ctx.clicks
-      and _has_log(ctx, "action", "确认放弃领取奖励并结算"),
+check("不领取结算后 OCR 确认框：点「确认」(970,500) 不点「取消」(790,500)",
+      getattr(ctx, "giveup_confirms", 0) == 1 and (970, 500) in ctx.clicks
+      and (790, 500) not in ctx.clicks
+      and _has_log(ctx, "action", "[确认框] 点「确认」")
+      and _has_log(ctx, "info", "[确认框] 检测到确认框"),
       f"confirms={getattr(ctx, 'giveup_confirms', 0)} clicks={ctx.clicks}")
 check("战斗统计点 2 次（面板开 → 关，回结算页）", ctx.stats_clicks == 2, str(ctx.stats_clicks))
 expected_clicks = [
     # 阶段一：危机讨伐（不领取结算 → 确认放弃领取奖励并结算 → 战斗统计×2 → 返回）
     (1662, 866), (1096, 1059), (1269, 803), (90, 268), (326, 208),
-    (1487, 901), (1496, 965), (1868, 52), (1051, 760), (1120, 680),
+    (1487, 901), (1496, 965), (1868, 52), (1051, 760), (970, 500),
     (1772, 157), (1772, 157), (1689, 964),
     # 阶段二：再进一次委托 → 奇波对决
     (1662, 866), (1096, 1059), (1356, 279), (1610, 188), (1737, 837),
@@ -1001,19 +1017,52 @@ check("战斗统计 OCR 点 (1768,157) 共 2 次",
 check("返回 OCR 点 (1684,962) → 状态 crisis_after 后进阶段二",
       ctx.return_clicks == 1 and ctx.state == "world",
       f"state={ctx.state} return={ctx.return_clicks}")
-check("OCR 路径同样过确认框：点「确认」(1120,680) 不点「取消」",
-      getattr(ctx, "giveup_confirms", 0) == 1 and (1120, 680) in ctx.clicks
-      and (820, 677) not in ctx.clicks,
+check("OCR 路径同样过确认框：点「确认」(970,500) 不点「取消」",
+      getattr(ctx, "giveup_confirms", 0) == 1 and (970, 500) in ctx.clicks
+      and (790, 500) not in ctx.clicks,
       f"confirms={getattr(ctx, 'giveup_confirms', 0)} clicks={ctx.clicks}")
+
+print()
+print("commission_activity：确认框 OCR 归一化 / 全屏兜底")
+check("_compact 去空白与标点（「确 认」「是否放弃领取奖励并结算 ？」）",
+      CommissionActivityTask._compact(" 确 认 ") == "确认"
+      and CommissionActivityTask._compact("是否放弃领取奖励并结算？") == "是否放弃领取奖励并结算")
+box = CommissionActivityTask._pick_giveup_confirm_box([
+    FakeText("取消", (760, 488, 60, 24)),
+    FakeText("确 认", (940, 488, 60, 24)),
+    FakeText("确认", (1200, 488, 60, 24)),
+])
+check("_pick_giveup_confirm_box：去空白匹配「确 认」、排除取消、取最右的确认",
+      box is not None and box_center(box) == (1230, 500), repr(box))
+check("_items_have_text：去空白匹配正文",
+      CommissionActivityTask._items_have_text(
+          [FakeText("是否放弃领取奖励并结算 ？", (0, 0, 10, 10))],
+          ca.GIVEUP_DIALOG_TEXTS) is True)
+
+ctx = CommissionCtx(state="hub", auto_on=True, giveup_region_blind=True)
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("区域 OCR 看不到「确认」→ 全屏 OCR 兜底找到并点 (970,500)，流程完成",
+      res.verb == Verb.DONE and getattr(ctx, "giveup_confirms", 0) == 1
+      and (970, 500) in ctx.clicks and ctx.bad_clicks == []
+      and _has_log(ctx, "info", "全屏OCR兜底"),
+      f"verb={res.verb} confirms={getattr(ctx, 'giveup_confirms', 0)} "
+      f"clicks={ctx.clicks} msg={res.message}")
+
+ctx = CommissionCtx(state="hub", auto_on=True, giveup_spaced_confirm=True)
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("OCR 把按钮读成「确 认」→ 归一化后仍能点 (970,500)",
+      res.verb == Verb.DONE and getattr(ctx, "giveup_confirms", 0) == 1
+      and (970, 500) in ctx.clicks and ctx.bad_clicks == [],
+      f"verb={res.verb} confirms={getattr(ctx, 'giveup_confirms', 0)} clicks={ctx.clicks}")
 
 print()
 print("commission_activity：没有二次确认框时（旧流程）不卡住，直接继续战斗统计")
 ctx = CommissionCtx(state="hub", auto_on=True, giveup_dialog=False)
 res = CommissionActivityTask(dict(FAST_CFG, giveup_timeout=0.2, giveup_grace=0.05)).run(ctx)
-check("结果 DONE 且没有点「确认」坐标", res.verb == Verb.DONE and (1120, 680) not in ctx.clicks,
+check("结果 DONE 且没有点「确认」坐标", res.verb == Verb.DONE and (970, 500) not in ctx.clicks,
       f"verb={res.verb} msg={res.message} clicks={ctx.clicks}")
-check("日志说明没出现确认框、继续后续步骤",
-      _has_log(ctx, "info", "没出现"), "missing info log")
+check("日志说明没看到确认框、继续后续步骤（带 [确认框] 前缀）",
+      _has_log(ctx, "info", "没看到确认框"), "missing [确认框] info log")
 
 print()
 print("commission_activity（合并）：对决回大世界后直接接 F5 活跃领取")

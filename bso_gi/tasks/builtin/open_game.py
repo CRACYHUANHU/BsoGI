@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import time
 
 from ..base import Task, TaskContext, TaskResult
@@ -56,22 +55,34 @@ class OpenGameTask(Task):
             ctx.log.info("游戏进程在跑 (pid=%s)，等窗口出现……", pids)
             return self._wait_for_window(ctx, self.launch_timeout)
 
-        # 没进程，尝试拉起
-        exe = self.launcher if os.path.exists(self.launcher) else self.game_exe
-        if not os.path.exists(exe):
-            return TaskResult.defer(
-                1800,
-                f"找不到游戏可执行文件（launcher={self.launcher}, game={self.game_exe}），"
-                "请在 configs/tasks/open_game.yaml 里改成实际路径",
-            )
-
-        ctx.log.action("启动游戏: %s", exe)
+        # 没进程，走完整的启动流水线：启动器 → 点「启动游戏」→ 等游戏窗口 → 点「开始旅程」
+        # （以前这里只 Popen 启动器就死等窗口，一龙一只会停在启动器界面）
         try:
-            subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
+            from ...launcher import launch_game
+        except Exception as e:  # noqa: BLE001
+            return TaskResult.defer(600, f"加载启动流水线失败: {e}")
+
+        ctx.log.action("启动游戏（启动器 + 自动点击）: %s", self.launcher)
+        try:
+            res = launch_game(
+                self.launcher,
+                self.config.get("server"),
+                auto_enter=bool(self.config.get("auto_enter", True)),
+                timeout=float(self.launch_timeout),
+                logger=ctx.log,
+            )
         except OSError as e:
+            if getattr(e, "winerror", None) == 740:
+                return TaskResult.defer(600, "启动器需要管理员权限，请以管理员身份运行 BsoGI 后重试")
+            return TaskResult.defer(600, f"启动失败: {e}")
+        except Exception as e:  # noqa: BLE001
             return TaskResult.defer(600, f"启动失败: {e}")
 
-        return self._wait_for_window(ctx, self.launch_timeout)
+        for step in res.get("steps") or []:
+            ctx.log.info("  · %s", step)
+        if res.get("ok"):
+            return TaskResult.done("已启动")
+        return TaskResult.defer(120, str(res.get("error") or "启动未完成"))
 
     def _wait_for_window(self, ctx: TaskContext, timeout: float) -> TaskResult:
         deadline = time.time() + timeout

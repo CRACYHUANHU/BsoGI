@@ -75,12 +75,18 @@ SETTLE_TEXT_REGION = (960, 690, 270, 140)
 SETTLE_TEXTS = ("不领取结算",)
 SETTLE_FALLBACK = (1051, 760)
 #: 点「不领取结算」后的二次确认框：标题「提示」，正文「是否放弃领取奖励并结算？」，
-#: 按钮「取消」/「确认」（确认在右，绿色勾）。位置按用户手机拍照估算，用 OCR 定位不写死。
-GIVEUP_DIALOG_REGION = (240, 240, 1440, 640)
-GIVEUP_DIALOG_TEXTS = ("是否放弃领取奖励并结算", "是否放弃领取", "放弃领取奖励")
-GIVEUP_CONFIRM_REGION = (900, 480, 860, 400)
-GIVEUP_CONFIRM_TEXTS = ("确认",)
+#: 按钮「取消」/「确认」（确认在右，绿色勾）。位置按用户手机拍照估算（确认按钮约
+#: (930..1010, 490..510)），用 OCR 定位不写死；区域放宽 + 全屏 OCR 兜底。
+GIVEUP_DIALOG_REGION = (160, 140, 1600, 800)
+GIVEUP_DIALOG_TEXTS = (
+    "是否放弃领取奖励并结算", "是否放弃领取奖励", "是否放弃领取", "放弃领取奖励",
+)
+#: 确认按钮区域：左边到 x=820（取消一般更靠左），覆盖照片估算 (930..1010, 490..510)
+GIVEUP_CONFIRM_REGION = (820, 420, 1000, 520)
+GIVEUP_CONFIRM_TEXTS = ("确认", "确定")
 GIVEUP_CONFIRM_EXCLUDE = ("取消",)
+#: 区域 OCR 没命中时的全屏兜底（限频调用）
+GIVEUP_FULLSCREEN_REGION = (0, 0, 1920, 1080)
 #: MVP/结算页右上角「战斗统计」& 右下角「返回」
 STATS_BTN_REGION = (1650, 110, 260, 110)
 STATS_TEXT_REGION = (1650, 110, 260, 110)
@@ -237,9 +243,9 @@ class CommissionActivityTask(Task):
         except Exception:  # noqa: BLE001
             return None
 
-    def _read_text(self, ctx: TaskContext, region) -> list:
+    def _read_text(self, ctx: TaskContext, region, min_conf: float = 0.4) -> list:
         try:
-            return list(ctx.read_text(region, min_conf=0.4) or [])
+            return list(ctx.read_text(region, min_conf=min_conf) or [])
         except Exception:  # noqa: BLE001
             return []
 
@@ -543,15 +549,33 @@ class CommissionActivityTask(Task):
             ctx.sleep(self.poll_interval)
         return False
 
-    def _pick_giveup_confirm_box(self, items):
-        """从确认框 OCR 结果里找「确认」按钮（排除「取消」）；优先确认区，其次全框取最右。"""
-        box = pick_text_box(items, GIVEUP_CONFIRM_TEXTS, exclude=GIVEUP_CONFIRM_EXCLUDE)
-        if box is not None:
-            return box
+    @staticmethod
+    def _compact(text: str) -> str:
+        """OCR 文本归一化：去掉所有空白（「确 认」→「确认」）与常见标点。"""
+        s = "".join(str(text or "").split())
+        for ch in ("？", "?", "！", "!", "。", "，", ",", "：", ":", "（", "）", "(", ")"):
+            s = s.replace(ch, "")
+        return s
+
+    @classmethod
+    def _items_have_text(cls, items, keywords) -> bool:
+        joined = cls._compact(" ".join(str(getattr(x, "text", "") or "") for x in items))
+        return any(cls._compact(k) in joined for k in keywords)
+
+    @classmethod
+    def _pick_giveup_confirm_box(cls, items):
+        """从 OCR 结果里找「确认」按钮（排除「取消」；归一化空白）。
+
+        多个候选（如全屏 OCR 时）取**中心 x 最大**的那个——确认按钮在右。
+        """
         cands = []
         for it in items:
-            text = str(getattr(it, "text", "") or "")
-            if not text or "确认" not in text or "取消" in text:
+            text = cls._compact(getattr(it, "text", "") or "")
+            if not text:
+                continue
+            if any(ex in text for ex in GIVEUP_CONFIRM_EXCLUDE):
+                continue
+            if not any(k in text for k in GIVEUP_CONFIRM_TEXTS):
                 continue
             b = getattr(it, "box", None)
             if b is not None and len(b) >= 4:
@@ -564,49 +588,97 @@ class CommissionActivityTask(Task):
                     pass
         if not cands:
             return None
-        # 确认在右：取中心 x 最大的那个
-        return max(cands, key=lambda b: b[0] + b[2] // 2)
+        return max(cands, key=lambda b: (b[0] + b[2] // 2, b[1] + b[3] // 2))
+
+    @staticmethod
+    def _ocr_snippet(items, n: int = 10) -> str:
+        parts = [str(getattr(x, "text", "") or "") for x in (items or [])[:n]]
+        return " / ".join(p for p in parts if p) or "（空）"
 
     def _confirm_giveup_dialog(self, ctx: TaskContext) -> bool:
         """点「不领取结算」后：OCR 看到「是否放弃领取奖励并结算？」→ 点「确认」（不点取消）。
 
-        对话框居中，确认按钮在右下（用户手机拍照估算，坐标不写死，按 OCR 文字框中心点）。
+        定位顺序：确认区（820,420,1000,520，按用户照片估算覆盖确认按钮）→ 对话框区域 →
+        全屏 OCR 兜底（限频）+ 文本去空白归一化（「确 认」也能读）；确认在右取最右的。
+        日志带 `[确认框]` 前缀（看到/没看到、OCR 片段、按钮坐标），不再静默等待。
         返回 True=已点「确认」且弹窗消失；False=没等到弹窗/没点到（调用方继续后续步骤）。
         """
-        deadline = time.time() + max(0.1, self.giveup_timeout)
+        timeout = max(0.1, self.giveup_timeout)
+        deadline = time.time() + timeout
         clicked = 0
         absent_since = None
+        attempt = 0
+        last_full_ocr = 0.0
+        seen_once = False
+        ctx.log.info("[确认框] 等待「是否放弃领取奖励并结算？」（最多 %.1fs；区域=%s）",
+                     timeout, GIVEUP_DIALOG_REGION)
         while time.time() < deadline:
             if ctx.should_stop():
+                ctx.log.info("[确认框] 被中断（clicked=%d）", clicked)
                 return False
-            items = self._read_text(ctx, GIVEUP_DIALOG_REGION)
-            joined = " ".join(str(getattr(x, "text", "") or "") for x in items)
-            present = any(k in joined for k in GIVEUP_DIALOG_TEXTS)
+            attempt += 1
+            items = self._read_text(ctx, GIVEUP_DIALOG_REGION, min_conf=0.25)
+            present = self._items_have_text(items, GIVEUP_DIALOG_TEXTS)
+            box = self._pick_giveup_confirm_box(
+                self._read_text(ctx, GIVEUP_CONFIRM_REGION, min_conf=0.25))
+            if box is None:
+                box = self._pick_giveup_confirm_box(items)
+            # 区域 OCR 没命中正文或按钮 → 全屏 OCR 兜底（最多每 2.5s 一次，第一次立即）
+            if not present or box is None:
+                now = time.time()
+                if now - last_full_ocr >= 2.5:
+                    last_full_ocr = now
+                    full_items = self._read_text(ctx, GIVEUP_FULLSCREEN_REGION, min_conf=0.25)
+                    full_present = self._items_have_text(full_items, GIVEUP_DIALOG_TEXTS)
+                    full_box = self._pick_giveup_confirm_box(full_items)
+                    if full_present or full_box is not None:
+                        ctx.log.info(
+                            "[确认框] 区域OCR未完整命中，全屏OCR兜底：正文=%s 确认=%s（%d 条文本）",
+                            full_present, full_box is not None, len(full_items))
+                    if not present:
+                        present = full_present
+                    if box is None:
+                        box = full_box
             if not present:
                 if clicked > 0:
-                    return True  # 点了确认后弹窗消失
+                    ctx.log.info("[确认框] 已点「确认」，确认框消失")
+                    return True
                 if absent_since is None:
                     absent_since = time.time()
                 elif time.time() - absent_since >= self.giveup_grace:
-                    ctx.log.info("没出现「是否放弃领取奖励并结算？」确认框，继续后续步骤")
+                    ctx.log.info(
+                        "[确认框] %.1fs 内没看到确认框（区域+全屏OCR都未命中），继续后续步骤；"
+                        "区域OCR读到 %d 条：%s", self.giveup_grace, len(items),
+                        self._ocr_snippet(items))
                     return False
+                if attempt <= 2 or attempt % 4 == 0:
+                    ctx.log.info("[确认框] 第%d次OCR：还没看到确认框；对话框区域读到 %d 条：%s",
+                                 attempt, len(items), self._ocr_snippet(items))
                 ctx.sleep(self.poll_interval)
                 continue
             absent_since = None
-            box = self._pick_giveup_confirm_box(self._read_text(ctx, GIVEUP_CONFIRM_REGION))
+            if not seen_once:
+                seen_once = True
+                ctx.log.info("[确认框] 检测到确认框；OCR：%s", self._ocr_snippet(items))
             if box is None:
-                box = self._pick_giveup_confirm_box(items)
-            if box is None:
+                if attempt <= 2 or attempt % 4 == 0:
+                    ctx.log.warn(
+                        "[确认框] 已看到正文但没读到「确认」按钮（第%d次）；OCR：%s",
+                        attempt, self._ocr_snippet(items))
                 ctx.sleep(self.poll_interval)
                 continue
             cx, cy = box_center(box)
-            ctx.log.action("确认放弃领取奖励并结算：点「确认」(%d,%d)", cx, cy)
+            ctx.log.action("[确认框] 点「确认」(%d,%d)（第%d次）", cx, cy, clicked + 1)
             ctx.click(cx, cy)
             clicked += 1
             ctx.sleep(self.click_delay)
             if clicked >= 3:
-                ctx.log.warn("「确认」已点 %d 次，确认框仍在（OCR/界面异常）", clicked)
-                return False
+                still = self._items_have_text(
+                    self._read_text(ctx, GIVEUP_DIALOG_REGION, min_conf=0.25),
+                    GIVEUP_DIALOG_TEXTS)
+                ctx.log.warn("[确认框] 「确认」已点 %d 次，确认框仍在=%s", clicked, still)
+                return not still
+        ctx.log.warn("[确认框] 等待确认框超时（%.1fs，clicked=%d）", timeout, clicked)
         return clicked > 0
 
     def _wait_stats_and_return(self, ctx: TaskContext) -> bool:
@@ -621,11 +693,18 @@ class CommissionActivityTask(Task):
         deadline = started + max(0.1, self.return_timeout)
         stats_clicked = 0
         stats_center = None
+        last_progress_log = started
+        ctx.log.info("结算页：等待「战斗统计」/「返回」（最多 %.1fs）", self.return_timeout)
         while time.time() < deadline:
             if ctx.should_stop():
                 return False
             stats = self._stats_button(ctx) if self.stats_enabled else None
             ret = self._return_button(ctx)
+            if time.time() - last_progress_log >= 5.0:
+                last_progress_log = time.time()
+                ctx.log.info(
+                    "结算页等待中：战斗统计=%s 返回=%s（已点统计 %d 次；已等 %.0fs）",
+                    stats is not None, ret is not None, stats_clicked, time.time() - started)
             if stats is not None:
                 if stats_center is None:
                     stats_center = (tuple(stats[1].center) if stats[0] == "template"
