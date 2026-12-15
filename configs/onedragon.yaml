@@ -13,7 +13,6 @@ configs:
     - home_base
     - order_board
     - commission_activity
-    - activity_daily
     - combat
     - menu_roundtrip
     enabled:
@@ -24,6 +23,6 @@ configs:
       home_base: true
       order_board: true
       commission_activity: true
-      activity_daily: true
+      activity_daily: false
       combat: false
       menu_roundtrip: false

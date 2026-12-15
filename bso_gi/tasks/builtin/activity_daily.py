@@ -54,6 +54,11 @@ MILESTONE_LIT_MIN_RATIO = 0.02
 ACTIVITY_VALUE_REGION = (300, 920, 560, 120)
 #: 同一「领取」按钮位置判定容差（重试/去重）
 CLAIM_SAME_TOL = 30
+#: 已领取状态：按钮列 OCR 区域（灰底 + 绿色✓ +「已领取」字样）
+CLAIM_TEXT_REGION = CLAIM_REGION
+CLAIMED_TEXTS = ("已领取",)
+#: 已领取文字与候选「领取」按钮同一行的 y 容差
+CLAIMED_ROW_TOL = 45
 #: 新模板默认缩放序列（录屏 1918x1056 ↔ 游戏 1920x1080）
 DEFAULT_SCALES = (0.95, 0.98, 1.0, 1.02, 1.05)
 DEFAULT_THRESHOLD = 0.86
@@ -128,6 +133,29 @@ def same_point(cx: int, cy: int, points: Iterable[tuple[int, int]],
         if abs(int(cx) - int(px)) <= tol and abs(int(cy) - int(py)) <= tol:
             return True
     return False
+
+
+def claimed_row_ys(items: Iterable[Any]) -> list[int]:
+    """从右侧按钮列的 OCR 结果里找「已领取」文字，返回它们的中心 y 列表。"""
+    ys: list[int] = []
+    for item in items or []:
+        text = str(getattr(item, "text", "") or "")
+        if not any(k in text for k in CLAIMED_TEXTS):
+            continue
+        box = getattr(item, "box", None)
+        if box is not None and len(box) >= 4:
+            ys.append(int(box[1]) + int(box[3]) // 2)
+        else:
+            try:
+                ys.append(int(getattr(item, "y", 0)) + int(getattr(item, "h", 0)) // 2)
+            except (TypeError, ValueError):
+                pass
+    return ys
+
+
+def near_claimed_y(cy: int, ys: Iterable[int], tol: int = CLAIMED_ROW_TOL) -> bool:
+    """候选按钮中心 y 是否与某个「已领取」行在同一行（容差 tol）。"""
+    return any(abs(int(cy) - int(y)) <= int(tol) for y in ys or [])
 
 
 def milestone_click_points(items: Iterable[Any], *,
@@ -362,10 +390,16 @@ class ActivityDailyTask(Task):
             return None
         return getattr(frame, "image", None)
 
+    def _claimed_ys(self, ctx: TaskContext) -> list[int]:
+        """右侧按钮列里 OCR 到的「已领取」行 y 坐标（灰底 + 绿色✓ + 已领取）。"""
+        return claimed_row_ys(self._read_text(ctx, CLAIM_TEXT_REGION))
+
     def _confirm_claim_gone(self, ctx: TaskContext, label: str, x: int, y: int) -> bool:
-        """点完「领取」后重新截图确认按钮消失/变灰；没变化就重试，仍不行跳过并记日志。"""
+        """点完「领取」后重新截图确认：出现「已领取」或按钮消失/变灰；没变化重试/跳过记日志。"""
         for attempt in range(self.claim_retries + 1):
             ctx.sleep(self.confirm_wait)
+            if near_claimed_y(y, self._claimed_ys(ctx)):
+                return True
             matches = self._find_all(ctx, "activity_claim", region=CLAIM_REGION)
             still = any(
                 abs(int(getattr(m, "center", (0, 0))[0]) - int(x)) <= CLAIM_SAME_TOL
@@ -395,15 +429,27 @@ class ActivityDailyTask(Task):
         tried: list[tuple[int, int]] = []
         if self.scroll_enabled:
             self._scroll_list(ctx, up=True, pages=self.max_scroll_pages + 1)
+        already_ys = self._claimed_ys(ctx)
+        if already_ys:
+            ctx.log.info("活跃[%s] 识别到 %d 个「已领取」行（灰底+✓），跳过不点",
+                         label, len(already_ys))
         pages = 0
         while (claimed + skipped) < self.max_claims_per_tab and not ctx.should_stop():
             while (claimed + skipped) < self.max_claims_per_tab:
                 if ctx.should_stop():
                     break
+                claimed_ys = self._claimed_ys(ctx)
                 matches = self._find_all(ctx, "activity_claim", region=CLAIM_REGION)
-                matches = [m for m in matches
-                           if not same_point(int(getattr(m, "center", (0, 0))[0]),
-                                             int(getattr(m, "center", (0, 0))[1]), tried)]
+                # 已领取（灰底 + 绿色✓ +「已领取」）的行一律跳过，绝不重复点
+                fresh = []
+                for m in matches:
+                    mx, my = int(getattr(m, "center", (0, 0))[0]), int(getattr(m, "center", (0, 0))[1])
+                    if near_claimed_y(my, claimed_ys):
+                        continue
+                    if same_point(mx, my, tried):
+                        continue
+                    fresh.append(m)
+                matches = fresh
                 m = pick_claim_match(matches)
                 if m is None:
                     break

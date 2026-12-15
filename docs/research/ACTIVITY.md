@@ -5,6 +5,15 @@
 > → 星协集会 → 奇波对决中心 → 多人对决 → 练习赛 → 匹配 PvP → 放弃对决 → 退出 → F5 活跃页」完整链路
 > 提供逐帧依据、界面元素、模板 / OCR 识别点与自动化实现说明。
 >
+> **2026-12-15 最新合并（用户要求）**：委托 + 奇波对决 + F5 活跃领取已合并为**一条线一个任务**：
+> `commission_activity`（label「活跃一条线（委托+对决+活跃）」）内部按顺序跑
+> 阶段一危机讨伐 → 阶段二奇波对决 → **阶段三直接调用 `ActivityDailyTask` 领 F5 日常/周常**。
+> `activity_daily` 仍保留为独立任务/可单独跑，同时作为 `commission_activity` 的阶段被调用。
+> 一条龙只需要挂 `commission_activity` 这一个任务。
+> **活跃页新增规则**：已领取的条目是「灰底 + 绿色 ✓ + 右侧『已领取』」——先 OCR 识别「已领取」并跳过，不重复点；
+> **先逐项领上方列表的「领取」（→关「获得」→重新截图确认变「已领取」/按钮消失）→ 之后才点底部 20/40/60/80/100 盒子**
+> （用户：先领了上面的才能领下面的盒子）；日常 / 周常两个 tab 都按「行 → 盒子」顺序。
+>
 > **录屏来源**：
 > - 录屏一（v3，229s）：`…\Recordings\20261215-1413-04.0694056.mp4`，抽帧 `logs/rec/v3/f_0.png … f_228.png`，
 >   每 3s 一帧，共 77 帧，客户区 **1918×1056**。
@@ -35,12 +44,14 @@
 | A6 | 领活跃奖励后关页 | 右上角 X（模板 `activity_close`）/ ESC 兜底 | 收尾 |
 | A7 | 危机讨伐（复现录屏一） | ESC 菜单 →「委托」→「星协集会」→「危机讨伐」→ 难度 II → **OCR 找到「被阻截的路线」所在行** →「单人挑战」→「开始委托」→ 自动战斗开关（没开才点）→「不领取结算」→「战斗统计」连点几下 →「返回」 | 用户要求「复现我的操作」；同级另一条「管管奇波，救救草药」不选；不按固定坐标盲点条目 |
 | A8 | 奇波对决（复现录屏二） | 返回后回大世界 → 再进一次委托 → 星协集会 → 奇波对决中心 → 多人对决 → 练习赛 → 开始匹配 → PvP（按录屏：暂停 → 放弃对决 → 确认）→ DUEL DEFEAT → 退出挑战 → 回大世界 | 输赢都算参与；拿到「参与1次任意模式的奇波对决」 |
+| A9 | 合并一条线 → F5 活跃领取 | 奇波对决回大世界后**直接**调 `ActivityDailyTask`：F5 → 日常/周常：先逐项领列表「领取」→ 每项确认变「已领取」/按钮消失 → 再点亮的 20/40/60/80/100 盒子（点一次、确认亮→灰）→ 关页 | 不再拆成两个任务；一条龙只挂 `commission_activity`；`activity_daily` 作为阶段被调用 |
 
 ### 0.2 ⛔ 不做 / 不点（禁止自动点击）
 
 | 界面 / 功能 | 为什么禁止 | 涉及动作 |
 |---|---|---|
 | 活跃页的「前往 >」「进行中」按钮 | 会跳转到别的玩法 / 只表示未完成；用户明确「前往类不点」 | 不点；代码只匹配 `activity_claim` 模板 |
+| 已领取的条目（灰底 + 绿色✓ +「已领取」） | 用户明确：已领取的别重复点 | 先 OCR 右侧「已领取」→ 按行 y 过滤，候选「领取」按钮与之同行的跳过；确认时出现「已领取」即算成功 |
 | 活跃页灰色宝箱（已领/未达成） | 已领过的不要重复点；未达成点不动 | 先截图看盒子是否亮起（高饱和）；灰的跳过 |
 | 「消耗 3 倍领取」下拉 / 「领取结算」 | 用户明确结算固定选「不领取结算」，不要「领取结算」/「消耗 3 倍领取」 | 模板阈值 0.94 排除「领取结算」；OCR 只认「不领取结算」 |
 | 自动战斗开关（已经开着时） | 用户明确：识别开关状态，没开才点开，已开不要动 | 亮绿进度弧 /「自动战斗中」判定 ON → 不点 |
@@ -69,8 +80,11 @@
 5. **用户口述补充的规则（已落地）**：
    - 上方每个「领取」**点一次就领完该项**，不用连点；下方 20/40/60/80/100 盒子也是**点一次就领完对应档**，不用连点；
    - 两个 tab（日常/周常）同样处理；点完关「获得」弹窗；
+   - 已领过的条目是「**灰底 + 绿色 ✓ + 右侧『已领取』**」→ 先 OCR 识别「已领取」/按钮状态并跳过，不重复点（例如「每日登录」「完成1次危机讨伐」）；
    - 已领过的盒子会变灰/亮起状态变化 → 先用截图看亮/灰，灰的跳过；
-   - **每点完一个「领取」/一个盒子后重新截图确认**：按钮消失/变灰、盒子由亮变灰；没领到就重试或跳过并记日志；点完盒子记录活跃度数值显示。
+   - **顺序**：先逐项领上方列表的「领取」（→关弹窗→确认变「已领取」/按钮消失/变灰），**之后**才点下方盒子（用户：先领了上面的才能领下面的盒子）；日常/周常两 tab 都按「行 → 盒子」；
+   - **每点完一个「领取」/一个盒子后重新截图确认**：按钮消失/变灰或出现「已领取」、盒子由亮变灰；没领到就重试或跳过并记日志；点完盒子记录活跃度数值显示；
+   - **合并**：危机讨伐 → 结算 → 战斗统计 → 返回 → 再进委托 → 奇波对决 → 回大世界 → 直接接 F5 活跃领取；一个合并任务 `commission_activity` 完成，`activity_daily` 作为其中阶段被调用。
 6. **录屏里没拍到的地方**（详见第 10 节）：活跃页没有拍过真正点「领取」/点盒子/「获得」弹窗/周常 tab 列表（f_195–228 三个「领取」仍在，最后是停止录像）；战斗统计面板本身、暂停→放弃对决的中间菜单没拍到；这些按用户口述 + 现有经验实现并标注待实机复核。
 
 ---
@@ -146,6 +160,7 @@
 | 周常活跃 tab | 文本中心 (1092,45) | OCR「周常活跃」；坐标兜底 (1092,45) |
 | 右上角关闭 X | (1871,50) | 模板 `activity_close`（中心 (1869,49)）；ESC 兜底 |
 | 可领「领取」按钮 | 按钮中心 x≈1687，行 y≈247 / 386 / 525 / …（行距 ≈139） | 模板 `activity_claim`（100×85；f_195 匹配框 (1635,200/336/472,100,85)） |
+| 已领取条目 | 同一行右侧按钮列：灰底 + 绿色 ✓ +「已领取」 | OCR 区域 `CLAIM_TEXT_REGION=CLAIM_REGION=(1540,120,360,820)` 找「已领取」→ 取中心 y；候选「领取」按钮与该 y 相差 ≤45px 的一律跳过；确认领取时出现「已领取」即成功 |
 | 「前往 >」/「进行中」 | 同按钮列 (1688,662)/(1680,799) | **不点**；模板 `activity_claim` 不匹配 |
 | 底部宝箱 20/40/60/80/100 | 图标中心（固定兜底）：20 (800,1015)、40 (1016,1015)、60 (1234,1015)、80 (1439,1015)、100 (1637,1015)；数字在盒子下方（f_195 OCR：100 (1636,1027)、80 (1426,1027)、60 (1216,1027) 帧） | OCR 底部区域 (650,975,1220,105) 读数字 → 数字中心上移 36px 即盒子中心；读不到用固定坐标；亮/灰用 `milestone_box_lit`（盒子中心周围 48×48 高饱和像素占比；亮蓝紫 20 号 302–480 px / 13–21%，灰盒 0） |
 | 活跃度显示 | 左下「日活跃度 20/100」 | OCR 区域 (300,920,560,120)，仅日志 |
@@ -242,9 +257,10 @@
 1. `_open_activity`：若已在活跃页（模板 `activity_page` 或 OCR 顶部「日常活跃/周常活跃」）直接继续；否则 `actions.press(ctx,"activity")`（F5=116），等 `open_timeout`；失败则按 `escape` 关掉可能挡着的面板再按一次 F5。
 2. `_claim_tab(ctx,"daily")`：
    - 先向上滚 `max_scroll_pages+1` 页到顶（`input.scroll(+3, 1300, 620)`）；
-   - 内层：在右侧按钮列 `CLAIM_REGION=(1540,120,360,820)` 找所有 `activity_claim` 匹配 → `pick_claim_match`（分数最高、同分取最上，已试过的位置按 30px 容差跳过）→ `click_match` → 等 `click_delay` → 关「获得」弹窗（OCR「获得 / 点击下方空白处关闭 / 恭喜获得」→ 点 (960,900)）→ **`_confirm_claim_gone`：重新截图再找 `activity_claim`，该位置按钮消失/变灰才算领到**；仍在 → 重试点击（默认 `claim_retries=2`），重试后仍在 → 跳过并 `warn` 记日志，不计数；
+   - 每次循环先 OCR 右侧按钮列 `CLAIM_TEXT_REGION=(1540,120,360,820)` 找「已领取」（`claimed_row_ys`）→ 记录/跳过这些行（`near_claimed_y` 容差 45px）；**已领取的行一律不点**；
+   - 在右侧按钮列找所有 `activity_claim` 匹配 → 过滤掉已领取行（按 y）和已试过的位置（30px 容差）→ `pick_claim_match`（分数最高、同分取最上）→ `click_match` → 等 `click_delay` → 关「获得」弹窗（OCR「获得 / 点击下方空白处关闭 / 恭喜获得」→ 点 (960,900)）→ **`_confirm_claim_gone`：重新截图；出现「已领取」→ 成功；否则再找 `activity_claim`，该位置按钮消失/变灰也算成功**；仍匹配 → 重试点击（默认 `claim_retries=2`），重试后仍在 → 跳过并 `warn` 记日志，不计数；
    - 当前屏没有可点的「领取」时向下滚一页继续，最多 `max_scroll_pages=4` 页；`max_claims=12` 上限；`scroll=False` 关滚动。
-3. `_claim_milestones(ctx,"daily")`：底部 20/40/60/80/100：
+3. `_claim_milestones(ctx,"daily")`：**在列表「领取」全部处理完之后才执行**（先上后下）；底部 20/40/60/80/100：
    - `milestone_click_points`：OCR 底部区域 (650,975,1220,105) 读数字「20/40/60/80/100」→ 数字中心上移 36px 得到盒子中心；读不到的档位用 `MILESTONE_BOX_CENTERS` 固定坐标；
    - 对每个盒子先 `milestone_box_lit(image, x, y)`（盒子中心 48×48 ROI 高饱和像素占比 ≥2%）：**灰的（已领/未达成）直接跳过**；
    - 亮 → 点**一次**（不连点）→ 关「获得」弹窗 → 重新截图确认盒子由亮变灰；仍亮 → 重试（默认 2 次），仍不行跳过并记日志；确认成功则 OCR 左下「日活跃度 x/100」记日志。
@@ -254,7 +270,7 @@
 
 配置键（`configs/tasks/activity_daily.yaml` 可省略）：`threshold=0.86`、`thresholds={}`、`scales=(0.95,0.98,1.0,1.02,1.05)`、`max_claims=12`、`max_scroll_pages=4`、`scroll=true`、`click_delay=0.8`、`popup_wait=0.6`、`open_timeout=5.0`、`poll_interval=0.4`、`claim_retries=2`、`confirm_wait=0.5`。
 
-### 6.2 `commission_activity.py`（`name="commission_activity"`, `label="委托活跃（危机讨伐+奇波对决）"`）
+### 6.2 `commission_activity.py`（`name="commission_activity"`, `label="活跃一条线（委托+对决+活跃）"`）
 
 **阶段一 · 危机讨伐**：
 
@@ -283,12 +299,16 @@
     - 等进入战斗（暂停模板 `pvp_pause` / OCR「旋转镜头」「推拉镜头」/「BATTLE」；或直接出现退出页）→ `pvp_enter_timeout=60s`；
     - `_pvp_abandon`：点暂停 → 轮询 OCR 确认框「是否放弃对决」→ 点确认区「放弃对决」；若先出现暂停菜单项「放弃对决」则先点它；没看到就间隔重试点暂停（最多 3 次）→ `pvp_abandon_timeout=15s`；也可由 `abandon_pvp=False` 关闭（等自然打完）；
     - 等退出页（OCR「退出挑战/返回匹配界」，`pvp_end_timeout=30s`）→ 点「退出挑战」（兜底 (799,821)）→ 等回大世界（`world_timeout=30s`）。
-11. 返回 `done("活跃流程完成：危机讨伐「<target>」(不领取结算) + 奇波对决练习赛 PvP", crisis=True, pvp=True)`；阶段一失败 `defer(1800,…)`；阶段二失败 `defer(1800,"奇波对决未完成（…某一步超时）", crisis=True, pvp=False)`；被停 `defer(60,"被中断",…)`。
+11. **阶段三 · F5 活跃领取（合并）**：奇波对决回大世界后，若 `with_activity=true`（默认），按配置构造 `ActivityDailyTask(act_cfg)` 并调用 `run(ctx)`：`act_cfg` 先取 commission 配置里的同名键（`threshold/thresholds/scales/max_claims/max_scroll_pages/scroll/popup_wait/poll_interval/claim_retries/confirm_wait/click_delay/open_timeout`），再被 `activity: {...}` 子字典覆盖。
+    - 活跃阶段 DONE → `done("活跃一条线完成：危机讨伐「<target>」(不领取结算) + 奇波对决练习赛 PvP → 活跃领取完成：日常 N 项 + 宝箱 M 个 / 周常 K 项 + 宝箱 L 个", crisis=True, pvp=True, activity_ok=True, daily=…, weekly=…, daily_boxes=…, weekly_boxes=…)`；
+    - 活跃阶段未 DONE（如 F5 打不开 / 中途被停）→ `defer(act_res.defer_seconds, "委托/对决已完成，但最后 F5 活跃领取未完成：<act_res.message>", reason=…, crisis=True, pvp=True, activity_ok=False, …)`，保留前两段已完成的结果；
+    - `with_activity=False` 可关闭阶段三（只跑委托 + 对决，返回旧文案 `活跃流程完成：…`，`crisis=True, pvp=True`）。
+12. 阶段一失败 `defer(1800,…)`；阶段二失败 `defer(1800,"奇波对决未完成（…某一步超时）", crisis=True, pvp=False)`；被停 `defer(60,"被中断",…)`。
 
-配置键（可省略）：`target="被阻截的路线"`、`difficulty="II"`、`difficulty_xy=(90,268)`、`thresholds={}`、`menu_threshold=0.85`、`scales=(0.95,0.98,1.0,1.02,1.05)`、`battle_timeout=300`、`return_timeout=45`、`open_timeout=6.0`、`click_delay=0.9`、`poll_interval=0.8`、`max_auto_clicks=4`、`auto_wait=1.0`、`auto_toggle_click=(1868,52)`、`auto_window=30.0`、`stats_enabled=true`、`stats_clicks=4`、`min_stats_clicks=2`、`stats_click_delay=0.9`、`stats_fallback_wait=6.0`、`match_timeout=120`、`pvp_enter_timeout=60`、`pvp_abandon_timeout=15`、`pvp_end_timeout=30`、`world_timeout=30`、`abandon_pvp=true`、`pvp_pause_click=(1865,45)`、`pvp_abandon_click=(1253,674)`。
+配置键（可省略）：`target="被阻截的路线"`、`difficulty="II"`、`difficulty_xy=(90,268)`、`thresholds={}`、`menu_threshold=0.85`、`scales=(0.95,0.98,1.0,1.02,1.05)`、`battle_timeout=300`、`return_timeout=45`、`open_timeout=6.0`、`click_delay=0.9`、`poll_interval=0.8`、`max_auto_clicks=4`、`auto_wait=1.0`、`auto_toggle_click=(1868,52)`、`auto_window=30.0`、`stats_enabled=true`、`stats_clicks=4`、`min_stats_clicks=2`、`stats_click_delay=0.9`、`stats_fallback_wait=6.0`、`match_timeout=120`、`pvp_enter_timeout=60`、`pvp_abandon_timeout=15`、`pvp_end_timeout=30`、`world_timeout=30`、`abandon_pvp=true`、`pvp_pause_click=(1865,45)`、`pvp_abandon_click=(1253,674)`、`with_activity=true`、`activity={}`（给 activity_daily 的覆盖配置，如 `max_claims` / `scroll` / `claim_retries`）。
 
 > 这两个任务**没有**新建 / 修改 `configs/tasks/*.yaml`；注册任务（`bso_gi/tasks/builtin/__init__.py` / `registry`）、`tools/all_checks.py` 登记测试、可选任务配置 yaml 由 lead 完成。
-> 流水线顺序：`commission_activity`（危机讨伐 + 奇波对决）→ `activity_daily`（最后 F5 日常/周常领取）。
+> **合并后的一条线**：只挂 `commission_activity` 这一个任务（它内部最后调用 `ActivityDailyTask`）；`activity_daily` 仍保留为独立任务，可按需单独调度，但一条龙不需要再排它。
 
 ---
 
@@ -296,10 +316,11 @@
 
 ### 7.1 单元测试（`tests/test_activity_daily.py`，无游戏 / 无 GUI）
 
-- 纯函数：`pick_text_box`（「不领取结算」/「领取结算」互不误认）、`box_center`、`pick_claim_match`、`same_point`、`milestone_click_points`（OCR 数字→上移 36 / 固定兜底 / 顺序）、`milestone_box_lit`（白底灰盒 False、亮色 True、灰盒 False、无图 False）、`battle_auto_green`（无图/小图 unknown、黑图 no_green、亮绿 on）。
+- 纯函数：`pick_text_box`（「不领取结算」/「领取结算」互不误认）、`box_center`、`pick_claim_match`、`same_point`、`claimed_row_ys`（只挑「已领取」行的 y）、`near_claimed_y`（同行容差判断）、`milestone_click_points`（OCR 数字→上移 36 / 固定兜底 / 顺序）、`milestone_box_lit`（白底灰盒 False、亮色 True、灰盒 False、无图 False）、`battle_auto_green`（无图/小图 unknown、黑图 no_green、亮绿 on）。
 - 模板/anchors：18 个任务模板 png 存在、`have: true`、阈值与 `TEMPLATE_THRESHOLDS` 一致、scales 含 1.0 且 ≥3 档；旧 `settlement_claim` 已移除；关键坐标都在 1920×1080 内。
 - activity_daily：
   - F5 → 日常 3 项 + 宝箱 20 → 周常 2 项 + 宝箱 20 → 关闭；5 行领取 + 2 次宝箱 = 7 次「获得」弹窗点空白；只点亮的 20 号盒一次，40/60/80/100 一次都不点；不误点前往/进行中；上下滚动；结果 stats = `{daily:3, weekly:2, daily_boxes:1, weekly_boxes:1}`；
+  - **已领取（灰底+✓+「已领取」）行**：假状态机故意在 2 个预置已领取行上放 stale `activity_claim` 匹配 + OCR「已领取」→ 任务识别后全部跳过、一次都不点、不计数；日志记录识别到 2 个已领取行；
   - 点了「领取」按钮仍在 → 重试 1 次成功才计数；重试 2 次仍失败 → 跳过并 warn 日志、继续领下一个、不卡死；
   - 宝箱点后仍亮 → 重试成功才计数；重试仍亮 → 跳过记日志；
   - 已在页不按 F5；周常 OCR 缺失 → 坐标兜底 (1092,45)；没有可领；F5 打不开 defer；中途被停 defer；`max_claims` / `scroll=False` 生效。
@@ -309,6 +330,8 @@
   - 不领取结算 / 战斗统计 / 返回走 OCR 路径：点 (1095,760) 不是 (1398,760)；统计 (1768,157)×2；返回 (1684,962)；
   - OCR 没看到目标条目 → defer「没选到危机讨伐条目」且不点 (326,208)；没有 OCR → defer 且不盲点；
   - 战斗结算超时 defer；阶段一中途被停 defer；阶段二匹配超时 defer 且 `crisis=True, pvp=False`；入口打不开 defer（ESC 重试、只点过委托兜底坐标）。
+  - **合并（with_activity=True）**：MergedCtx（CommissionCtx + 内嵌 ActivityCtx 页面状态机）走完整流程 → 在「退出挑战」之后才按 F5；活跃阶段领 2 行日常 + 1 行周常 + 2 个宝箱、关 5 次弹窗、关闭活跃页；stats `{crisis:True, pvp:True, activity_ok:True, daily:2, weekly:1, daily_boxes:1, weekly_boxes:1}`，文案含「活跃一条线完成」+「活跃领取完成」；
+  - **合并但 F5 打不开** → `defer` 且提示「最后 F5 活跃领取未完成」，stats 保留 `crisis=True, pvp=True, activity_ok=False`。
 
 ### 7.2 离线模板 / 检测器验证（录屏帧）
 
@@ -318,7 +341,8 @@
   - `milestone_box_lit`：v3 f_195/f_228、v4 f_111 都是 `{20: True, 40/60/80/100: False}`（与画面 20 号亮蓝紫、其余灰一致）；
   - 新模板在源帧得分：`settlement_decline` f_126 1.0/f_129 0.998/f_132 0.899（「领取结算」0.935 被 0.94 阈值排除）；`battle_stats_btn` f_144 0.906/f_147 0.941/f_150 1.0；`pvp_center_card` f_9 1.0；`pvp_pause` f_81 1.0；`pvp_abandon_btn` f_84 1.0；`pvp_start_match` f_21 1.0/f_24 0.885；`pvp_practice` f_15 1.0/f_18 0.986。
 - `tools/check_config.py`：无问题（只提示旧模板 battle_retry/battle_settle/menu_panel_bg 未采集）。
-- `tools/all_checks.py --no-ui --fast`：39/39 通过（109.3s）。（`test_activity_daily.py` 需 lead 在 all_checks 里登记后才会纳入。）
+- `python tests/test_activity_daily.py` → all ok（含新增已领取/合并用例）。
+- `tools/all_checks.py --no-ui --fast` → **40/40 通过（108.0s）**，其中 `test_activity_daily.py` 已由 lead 登记并纳入（1.6s）。
 
 ### 7.3 录屏计时异常（不要依赖计时判断状态）
 
@@ -330,7 +354,8 @@
 
 1. **活跃页「点领取 → 获得弹窗 → 关闭」录屏里未出现**（f_195–f_228 三个「领取」仍在，最后是停止录像）。按 `claim_rewards.py` 实机经验实现（OCR 区域 (420,160,1100,520) 找「获得/点击下方空白处关闭/恭喜获得」→ 点 (960,900)）。实机需确认：弹窗文案/位置、点空白能否关闭、点盒子后的弹窗是否同款。
 2. **周常活跃 tab 列表未拍到**：切 tab 后条目数、可领项、是否同布局、底部盒子是否独立计算——按对称假设实现，需实机看一次；若周常列表按钮样式不同，需要另采模板。
-3. **领完后按钮/盒子的「变灰」形态未拍到**：当前把「按钮消失或模板不再匹配」「盒子从高饱和亮色变灰」当成功。用户说已领过的会亮/变灰——如果已领盒子是变亮/打勾而不是变灰，`milestone_box_lit` 可能仍判亮 → 会再多点一次（一次性领取，多点一次应无副作用，但需实机确认并调整颜色判定）。
+3. **「已领取」条目 / 领完后按钮形态没有录屏截图**：用户口述已领取 =「灰底 + 绿色✓ + 右侧『已领取』」。当前用 **OCR 右侧按钮列找「已领取」**（`claimed_row_ys` / `near_claimed_y`，按行 y 跳过与确认），没有采「已领取」模板（仓库里没有该状态截图；如后续提供截图可补 `activity_claimed.png` / 绿色 ✓ 模板）。实机需确认：OCR 对「已领取」的识别率、已领取按钮是否仍会误匹配 `activity_claim`（代码已按 OCR 已领取先行过滤，若 OCR 没读出来且模板又误匹配，可能仍重点一次——灰底按钮理论上不匹配蓝底模板）。领完后出现的「已领取」即判定成功；若只变灰没字样，则靠模板消失/变灰判定。
+   **盒子领完形态**：当前把「盒子从高饱和亮色变灰」当成功；若已领盒子是变亮/打勾而不是变灰，`milestone_box_lit` 可能仍判亮 → 会再多点一次（一次性领取，多点一次应无副作用，但需实机确认并调整颜色判定）。
 4. **宝箱点击位置 / 可领状态**：盒子中心用「OCR 数字中心上移 36px」+ 固定兜底；录屏里只有 20 号亮（20/100）。实机若 `20/100` 的数字识别不稳，会退到固定坐标；40/60/80/100 目前是灰的不会点。每档奖励「点一次全领完」按用户口述实现（点击后只点一次，靠盒子变灰确认；未做「一次只给一份」的循环）。
 5. **活跃度数值**：点盒子后只 OCR 左下「日活跃度 x/100」记日志；盒子领取本身未必改变活跃度数值，所以判定以盒子亮→灰为准。
 6. **「战斗统计」面板 UI 未拍到**：按用户口述「点右上角按钮 → 多点几下直到关掉/回上一页」实现为「点统计 → 面板盖住按钮时连点同一位置（至少 2、最多 4 次）→ 统计按钮与返回按钮同时回到画面 → 点返回」。若面板关闭按钮不在原位/不在同坐标，可能点满 4 次仍关不掉 → 后续等返回超时 defer。需实机确认后调 `stats_clicks` / 增加关闭 X 模板。
@@ -340,6 +365,8 @@
 10. **1920×1080 实机 vs 录屏 1918×1056（v3）/1918×1040（v4）**：模板在源帧上验证；实机需用 `run_once` 复核阈值（尤其 `settlement_decline` 0.94 与 `battle_auto_off` 0.82 的区分度，以及 v4 模板 y 方向约 3.8% 的高度差是否被 scales 0.95–1.05 覆盖）。
 11. **再进一次委托**：实现为返回后回大世界 → ESC 菜单 → 委托 → 星协集会 → 奇波对决中心；若实机「返回」直接回大世界或关闭层级不同，`_back_to_world` 已做 ESC 循环 + OCR 复核兜底，仍需实机核对 ESC 次数。
 12. **登录/排队/断线等异常**：两个任务只处理预期界面；未知界面多数会 defer 并留截图，不会乱点。
+13. **合并后的失败语义**：阶段一/阶段二失败仍各自 defer，不会进 F5；仅当委托+对决成功但最后活跃阶段失败时，返回 `defer("委托/对决已完成，但最后 F5 活跃领取未完成：…", crisis=True, pvp=True, activity_ok=False, …)`，调度器重跑时会从委托重新开始（阶段一/二没有幂等跳过逻辑；如需只补活跃，可单独跑 `activity_daily`）。
+14. **活跃页顺序**：严格按「每 tab 先列表逐项领取 → 再盒子」执行（日常：行→盒子；周常：行→盒子）。若用户实际要「日常行→周常行→再盒子」，需要调整 run 顺序（当前按「日常/周常两 tab 同样」理解）。
 
 ---
 
@@ -347,8 +374,8 @@
 
 | 文件 | 说明 |
 |---|---|
-| `bso_gi/tasks/builtin/activity_daily.py` | 新任务：F5 日常/周常活跃领取（行领取 + 宝箱 + 每步截图确认/重试/跳过 + 弹窗关闭 + 滚动） |
-| `bso_gi/tasks/builtin/commission_activity.py` | 新任务：阶段一危机讨伐（被阻截的路线/自动战斗按需开/不领取结算/战斗统计连点/返回）+ 阶段二奇波对决（再进委托/多人对决/练习赛/开始匹配/放弃对决/退出挑战） |
+| `bso_gi/tasks/builtin/activity_daily.py` | 独立任务 + 合并任务的阶段：F5 日常/周常活跃领取（已领取行跳过 + 行领取 + 宝箱 + 每步截图确认/重试/跳过 + 弹窗关闭 + 滚动；先列表后盒子） |
+| `bso_gi/tasks/builtin/commission_activity.py` | 合并任务（label 活跃一条线）：阶段一危机讨伐（被阻截的路线/自动战斗按需开/不领取结算/战斗统计连点/返回）+ 阶段二奇波对决（再进委托/多人对决/练习赛/开始匹配/放弃对决/退出挑战）+ **阶段三直接调用 ActivityDailyTask 领 F5**（`with_activity` 默认 true） |
 | `templates/activity_claim.png`（已有，启用） | 「领取」按钮模板 |
 | `templates/activity_page.png`（已有，补登记） | 「日常活跃」选中 tab 模板 |
 | `templates/activity_close.png` | 新裁：右上角 X |
@@ -371,7 +398,7 @@
 | `docs/research/ACTIVITY.md` | 本文件 |
 
 **待 lead 处理（不在本轮改动范围）**：
-- 在 `bso_gi/tasks/builtin/__init__.py` / `bso_gi/registry.py` 的 `all_tasks()` 注册 `ActivityDailyTask`、`CommissionActivityTask`（流水线顺序：`commission_activity` → `activity_daily`）。
+- 在 `bso_gi/tasks/builtin/__init__.py` / `bso_gi/registry.py` 的 `all_tasks()` 注册 `ActivityDailyTask`、`CommissionActivityTask`；**一条龙只挂 `commission_activity`（合并任务）**，`activity_daily` 单独保留（可选）。
 - 在 `tools/all_checks.py` 登记 `tests/test_activity_daily.py`。
 - 可选：`configs/tasks/activity_daily.yaml`、`configs/tasks/commission_activity.yaml`（不建也能用默认值）。
 - 实机 `run_once` 验证（上述第 8 节清单）。

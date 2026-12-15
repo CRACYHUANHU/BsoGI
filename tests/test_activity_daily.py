@@ -41,10 +41,11 @@ from bso_gi.actions import Actions  # noqa: E402
 from bso_gi.tasks.base import Verb  # noqa: E402
 from bso_gi.tasks.builtin import set_actions  # noqa: E402
 from bso_gi.tasks.builtin.activity_daily import (  # noqa: E402
-    ACTIVITY_VALUE_REGION, MILESTONE_BOX_CENTERS, MILESTONE_OFFSET_Y,
+    ACTIVITY_VALUE_REGION, CLAIM_TEXT_REGION, MILESTONE_BOX_CENTERS, MILESTONE_OFFSET_Y,
     MILESTONE_REGION, REWARD_REGION, TAB_REGION, TEMPLATE_THRESHOLDS,
-    ActivityDailyTask, box_center, milestone_box_lit, milestone_click_points,
-    pick_claim_match, pick_text_box, same_point,
+    ActivityDailyTask, box_center, claimed_row_ys, milestone_box_lit,
+    milestone_click_points, near_claimed_y, pick_claim_match, pick_text_box,
+    same_point,
 )
 from bso_gi.tasks.builtin import commission_activity as ca  # noqa: E402
 from bso_gi.tasks.builtin.commission_activity import (  # noqa: E402
@@ -155,7 +156,8 @@ class ActivityCtx:
     def __init__(self, *, page_open=False, daily_claims=3, weekly_claims=2,
                  ocr_available=True, tab_ocr=True, allow_open=True,
                  stop_after_claims=None, boxes_lit=None,
-                 stubborn_claim_centers=None, stubborn_boxes=None):
+                 stubborn_claim_centers=None, stubborn_boxes=None,
+                 preclaimed_ys=None):
         self.log = FakeLog()
         self.input = FakeInput(self)
         self.template_dir = EMPTY_TPL
@@ -166,6 +168,10 @@ class ActivityCtx:
                            for i in range(daily_claims)]
         self.weekly_left = [FakeMatch("activity_claim", 1685, 242 + i * 136, 0.95 - i * 0.01)
                             for i in range(weekly_claims)]
+        # 已领取（灰底+✓+「已领取」）的行：每个 tab 独立；初始预置在 daily + 本轮领取后自动记录
+        self.claimed_ys = {"daily": set(int(y) for y in (preclaimed_ys or [])), "weekly": set()}
+        self.preclaimed_stale = [FakeMatch("activity_claim", 1685, int(y), 0.90)
+                                 for y in (preclaimed_ys or [])]
         self.allow_open = allow_open
         self.tab_ocr = tab_ocr
         self.popup = False
@@ -266,6 +272,7 @@ class ActivityCtx:
                 self._left().remove(m)
                 self.claimed += 1
                 self.popup = True
+                self.claimed_ys[self.tab].add(int(m.center[1]))
                 if self.stop_after is not None and self.claimed >= self.stop_after:
                     self._stop = True
                 return
@@ -285,7 +292,9 @@ class ActivityCtx:
         if name == "activity_claim":
             if not self.page_open or self.popup:
                 return []
-            return list(self._left())
+            # 预置的「已领取」行也故意返回一个 stale 模板匹配，验证任务靠 OCR 已领取跳过它
+            stale = list(self.preclaimed_stale) if self.tab == "daily" else []
+            return list(self._left()) + stale
         if name == "activity_page":
             if self.page_open and self.tab == "daily":
                 return [FakeMatch("activity_page", 817, 41, 0.99)]
@@ -317,6 +326,9 @@ class ActivityCtx:
                     FakeText("周常活跃", (1052, 26, 79, 34))]
         if r == REWARD_REGION and self.popup:
             return [FakeText("获得", (800, 220, 200, 50))]
+        if r == CLAIM_TEXT_REGION and self.page_open:
+            return [FakeText("已领取", (1635, int(y) - 16, 100, 32))
+                    for y in sorted(self.claimed_ys[self.tab])]
         if r == MILESTONE_REGION and self.page_open:
             out = []
             for label in ("20", "40", "60", "80", "100"):
@@ -572,7 +584,62 @@ FAST_CFG = {
     "stats_click_delay": 0.01, "stats_fallback_wait": 0.1,
     "match_timeout": 1.0, "pvp_enter_timeout": 1.0,
     "pvp_abandon_timeout": 1.0, "pvp_end_timeout": 1.0, "world_timeout": 1.0,
+    "with_activity": False,  # 旧的两阶段用例；合并用例见 MERGED_CFG
 }
+MERGED_CFG = dict(FAST_CFG, with_activity=True)
+
+
+class MergedCtx(CommissionCtx):
+    """CommissionCtx + 最后 F5 活跃页（页面操作复用 ActivityCtx 状态机）。"""
+
+    def __init__(self, state="world", **kw):
+        super().__init__(state=state, **kw)
+        self.act = ActivityCtx(page_open=False, daily_claims=2, weekly_claims=1)
+        self.f5_after_pvp = None
+
+    def on_key(self, vk):
+        if vk == 116:  # F5
+            self.f5_after_pvp = (799, 821) in self.clicks  # 已点过「退出挑战」
+            self.act.on_key(vk)
+            return
+        super().on_key(vk)
+
+    def click(self, x, y, button="left", jitter=True):
+        if self.act.page_open:
+            self.act.click(x, y, button)
+            return
+        super().click(x, y, button)
+
+    def click_match(self, m):
+        if self.act.page_open:
+            self.act.click_match(m)
+            return
+        super().click_match(m)
+
+    def find_all(self, name, **kw):
+        if self.act.page_open:
+            return self.act.find_all(name, **kw)
+        return super().find_all(name, **kw)
+
+    def find(self, name, **kw):
+        if self.act.page_open and name in ("activity_close", "activity_page", "activity_claim"):
+            return self.act.find(name, **kw)
+        return super().find(name, **kw)
+
+    def read_text(self, region, min_conf=0.4):
+        if self.act.page_open and tuple(region) in (
+                TAB_REGION, REWARD_REGION, MILESTONE_REGION, ACTIVITY_VALUE_REGION,
+                CLAIM_TEXT_REGION):
+            return self.act.read_text(region, min_conf)
+        return super().read_text(region, min_conf)
+
+    def grab_or_none(self):
+        if self.act.page_open:
+            return self.act.grab_or_none()
+        return super().grab_or_none()
+
+    def should_stop(self):
+        return self._stop or self.act.should_stop()
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -600,6 +667,11 @@ check("pick_claim_match：同分取最上面", pick_claim_match([m1, m2]) is m2)
 check("pick_claim_match：空返回 None", pick_claim_match([]) is None)
 check("same_point：容差内命中", same_point(1686, 244, [(1685, 242)], 30))
 check("same_point：容差外不命中", not same_point(1685, 300, [(1685, 242)], 30))
+claimed_items = [FakeText("已领取", (1635, 300, 100, 30)), FakeText("前往>", (1650, 640, 80, 30))]
+check("claimed_row_ys：只挑出「已领取」行的 y",
+      claimed_row_ys(claimed_items) == [315], repr(claimed_row_ys(claimed_items)))
+check("near_claimed_y：同行命中 / 不同行不命中",
+      near_claimed_y(320, [315], 45) and not near_claimed_y(430, [315], 45))
 
 # 宝箱 OCR 定位
 nums = [FakeText("20", (780, 1040, 40, 22)), FakeText("100", (1617, 1040, 40, 22))]
@@ -719,6 +791,25 @@ check("最后点了右上角 X 关闭活跃页", ctx.close_clicks == 1 and not c
       f"close_clicks={ctx.close_clicks} page_open={ctx.page_open}")
 check("结果文案含宝箱数量", "宝箱" in res.message and "3" in res.message and "2" in res.message,
       res.message)
+
+print()
+print("activity_daily：已领取（灰底+✓+「已领取」）的行先识别 → 跳过不点")
+ctx = ActivityCtx(page_open=True, daily_claims=2, weekly_claims=1,
+                  boxes_lit={"daily": set(), "weekly": set()},
+                  preclaimed_ys=[650, 920])
+res = ActivityDailyTask({"confirm_wait": 0.01}).run(ctx)
+check("结果 DONE，统计 daily=2 / weekly=1（已领取行不计数）",
+      res.verb == Verb.DONE and res.stats.get("daily") == 2
+      and res.stats.get("weekly") == 1,
+      f"verb={res.verb} stats={res.stats} msg={res.message}")
+check("stale「领取」候选 (x≈1685, y=650/920) 一次都没点",
+      not any(abs(x - 1685) <= 40 and (abs(y - 650) <= 30 or abs(y - 920) <= 30)
+              for x, y in ctx.clicks),
+      str(ctx.clicks))
+check("日志记录了识别到 2 个「已领取」行",
+      _has_log(ctx, "info", "已领取") and _has_log(ctx, "info", "2 个"),
+      "已领取 log missing")
+check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
 
 print()
 print("activity_daily：点了「领取」按钮仍在 → 重试；重试成功才计数")
@@ -892,6 +983,44 @@ check("战斗统计 OCR 点 (1768,157) 共 2 次",
 check("返回 OCR 点 (1684,962) → 状态 crisis_after 后进阶段二",
       ctx.return_clicks == 1 and ctx.state == "world",
       f"state={ctx.state} return={ctx.return_clicks}")
+
+print()
+print("commission_activity（合并）：对决回大世界后直接接 F5 活跃领取")
+ctx = MergedCtx(state="world")
+res = CommissionActivityTask(MERGED_CFG).run(ctx)
+check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}")
+check("统计：crisis/pvp/activity_ok + daily=2/weekly=1/boxes 1+1",
+      res.stats.get("crisis") is True and res.stats.get("pvp") is True
+      and res.stats.get("activity_ok") is True
+      and res.stats.get("daily") == 2 and res.stats.get("weekly") == 1
+      and res.stats.get("daily_boxes") == 1 and res.stats.get("weekly_boxes") == 1,
+      repr(res.stats))
+check("F5 是在奇波对决「退出挑战」之后才按的", ctx.f5_after_pvp is True,
+      repr(ctx.f5_after_pvp))
+check("合并阶段活跃领取：3 行 + 2 宝箱、关 5 次弹窗、点 20 盒 ×2、关闭页",
+      ctx.act.claimed == 3 and ctx.act.box_clicks == ["20", "20"]
+      and ctx.act.popup_dismissed == 5 and ctx.act.close_clicks == 1
+      and not ctx.act.page_open,
+      f"claimed={ctx.act.claimed} boxes={ctx.act.box_clicks} "
+      f"popups={ctx.act.popup_dismissed} close={ctx.act.close_clicks}")
+check("结果文案含「活跃一条线完成」与「活跃领取完成」",
+      "活跃一条线完成" in res.message and "活跃领取完成" in res.message, res.message)
+check("委托阶段与活跃阶段都没有误点",
+      ctx.bad_clicks == [] and ctx.act.bad_clicks == [],
+      f"{ctx.bad_clicks} / {ctx.act.bad_clicks}")
+
+print()
+print("commission_activity（合并）：委托/对决完成但 F5 活跃打不开 → defer 保留前两段结果")
+ctx = MergedCtx(state="world")
+ctx.act.allow_open = False
+res = CommissionActivityTask(dict(MERGED_CFG, open_timeout=0.12)).run(ctx)
+check("结果 DEFER 且提示最后 F5 活跃领取未完成",
+      res.verb == Verb.DEFER and "最后 F5 活跃领取未完成" in res.message
+      and "打不开" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("统计保留 crisis=True / pvp=True / activity_ok=False",
+      res.stats.get("crisis") is True and res.stats.get("pvp") is True
+      and res.stats.get("activity_ok") is False, repr(res.stats))
 
 print()
 print("commission_activity：OCR 没看到目标条目 → 不盲点第一行")

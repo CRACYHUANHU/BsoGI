@@ -38,13 +38,14 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import Task, TaskContext, TaskResult, Verb
 from ..common.ui import back_to_main
 from . import get_actions
 from .activity_daily import (
     DEFAULT_SCALES,
     DEFAULT_THRESHOLD,
     TEMPLATE_THRESHOLDS,
+    ActivityDailyTask,
     box_center,
     pick_text_box,
 )
@@ -159,8 +160,9 @@ def battle_auto_green(image: Any) -> str:
 
 class CommissionActivityTask(Task):
     name = "commission_activity"
-    label = "委托活跃（危机讨伐+奇波对决）"
-    description = "复现两段录屏：危机讨伐（被阻截的路线/自动战斗/不领取结算/战斗统计/返回）→ 再进委托 → 奇波对决（多人对决/练习赛/匹配/PvP/退出）"
+    label = "活跃一条线（委托+对决+活跃）"
+    description = ("复现两段录屏并接 F5 领奖：危机讨伐（被阻截的路线/自动战斗/不领取结算/战斗统计/返回）"
+                   "→ 再进委托 → 奇波对决（多人对决/练习赛/匹配/PvP/退出）→ F5 活跃页逐项领取日常/周常 + 宝箱")
     default_interval = 6 * 3600
     default_enabled = True
 
@@ -204,6 +206,8 @@ class CommissionActivityTask(Task):
         self.pvp_pause_click = (int(pz[0]), int(pz[1]))
         ab = self.config.get("pvp_abandon_click", PVP_ABANDON_FALLBACK) or PVP_ABANDON_FALLBACK
         self.pvp_abandon_click = (int(ab[0]), int(ab[1]))
+        # 合并：奇波对决回到大世界后直接接 F5 活跃领取（activity_daily 作为阶段被调用）
+        self.with_activity = bool(self.config.get("with_activity", True))
         self._battle_started_at = 0.0
 
     # ── 识别小工具 ────────────────────────────────────────────────────
@@ -840,9 +844,32 @@ class CommissionActivityTask(Task):
                 1800, "奇波对决未完成（多人对决 → 练习赛 → 匹配 → PvP → 退出挑战 某一步超时）",
                 crisis=True, pvp=False)
 
-        return TaskResult.done(
-            f"活跃流程完成：危机讨伐「{self.target}」(不领取结算) + 奇波对决练习赛 PvP",
-            crisis=True, pvp=True)
+        # ── 阶段三：直接接 F5 活跃领取（activity_daily 作为其中的阶段）──
+        base = f"危机讨伐「{self.target}」(不领取结算) + 奇波对决练习赛 PvP"
+        if not self.with_activity:
+            return TaskResult.done(f"活跃流程完成：{base}", crisis=True, pvp=True)
+
+        # activity_daily 的配置：先取 commission 配置里的同名键，再被 activity 子字典覆盖
+        act_cfg = {k: self.config[k] for k in (
+            "threshold", "thresholds", "scales", "max_claims", "max_scroll_pages",
+            "scroll", "popup_wait", "poll_interval", "claim_retries", "confirm_wait",
+            "click_delay", "open_timeout",
+        ) if k in self.config}
+        sub = self.config.get("activity")
+        if isinstance(sub, dict):
+            act_cfg.update(sub)
+        ctx.log.info("委托 + 奇波对决完成，直接进 F5 活跃页领取日常/周常")
+        act_res = ActivityDailyTask(act_cfg).run(ctx)
+        merged = {"crisis": True, "pvp": True, "activity_ok": act_res.verb == Verb.DONE}
+        for k in ("daily", "weekly", "daily_boxes", "weekly_boxes"):
+            if isinstance(getattr(act_res, "stats", None), dict) and k in act_res.stats:
+                merged[k] = act_res.stats[k]
+        if act_res.verb == Verb.DONE:
+            return TaskResult.done(f"活跃一条线完成：{base} → {act_res.message}", **merged)
+        return TaskResult.defer(
+            float(getattr(act_res, "defer_seconds", 1800.0) or 1800.0),
+            f"委托/对决已完成，但最后 F5 活跃领取未完成：{act_res.message}",
+            reason=getattr(act_res, "reason", "") or "", **merged)
 
     def _back_main(self, ctx: TaskContext) -> bool:
         try:
