@@ -351,6 +351,66 @@ check("删除配置写回 onedragon.yaml",
       _ok_del and "改名配置" not in _d["configs"] and _d.get("current") == "默认配置",
       f"{_ok_del} {list(_d['configs'])}")
 
+# ── 一条龙 v2：GUI 读写委托 OneDragonConfig（schema_version / params / after_action / on_failure）──
+_d0 = _d.get("configs", {}).get("默认配置", {})
+check("GUI 写出的 onedragon.yaml 是 v2（schema_version=2 / params / after_action / on_failure）",
+      _d.get("schema_version") == 2 and isinstance(_d0.get("params"), dict)
+      and _d0.get("after_action") == "" and _d0.get("on_failure") == "continue",
+      str((_d.get("schema_version"), sorted(_d0.keys()))))
+_od_cfg2 = app2._pipe_cfg()
+_od_cfg2["params"] = {"home_base": {"feed_enabled": False}}
+_od_cfg2["after_action"] = "stop"
+_od_cfg2["on_failure"] = "stop"
+app2._save_dragon()
+_od_round = gui_tk.load_onedragon(tmp_cfg)
+_d_r = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("params / after_action / on_failure 经 GUI 保存 + load_onedragon 往返不丢",
+      _od_round["configs"]["默认配置"]["params"] == {"home_base": {"feed_enabled": False}}
+      and _od_round["configs"]["默认配置"]["after_action"] == "stop"
+      and _od_round["configs"]["默认配置"]["on_failure"] == "stop"
+      and _d_r["configs"]["默认配置"]["params"] == {"home_base": {"feed_enabled": False}}
+      and _d_r["configs"]["默认配置"]["after_action"] == "stop"
+      and _d_r["configs"]["默认配置"]["on_failure"] == "stop",
+      str(_od_round["configs"]["默认配置"]))
+_od_cfg2["params"] = {}
+_od_cfg2["after_action"] = ""
+_od_cfg2["on_failure"] = "continue"
+app2._save_dragon()
+
+# v1 → v2 自动迁移（临时目录）
+_tmp_mig = tempfile.mkdtemp(prefix="bso_gui_mig_")
+with open(os.path.join(_tmp_mig, "onedragon.yaml"), "w", encoding="utf-8") as _fm:
+    _fm.write("current: 默认配置\n"
+              "configs:\n"
+              "  默认配置:\n"
+              "    order: [open_game, self_check, claim_rewards]\n"
+              "    enabled: {open_game: true, self_check: false, claim_rewards: true}\n"
+              "  晚间:\n"
+              "    order: [home_base, combat]\n"
+              "    enabled: {home_base: true, combat: false}\n")
+_od_mig = gui_tk.load_onedragon(_tmp_mig)
+check("load_onedragon：v1 自动迁成 v2（schema_version / params / after_action / on_failure）",
+      _od_mig.get("schema_version") == 2
+      and _od_mig.get("current") == "默认配置"
+      and _od_mig["configs"]["默认配置"]["order"] == ["open_game", "self_check", "claim_rewards"]
+      and _od_mig["configs"]["默认配置"]["enabled"] == {
+          "open_game": True, "self_check": False, "claim_rewards": True}
+      and _od_mig["configs"]["默认配置"]["params"] == {}
+      and _od_mig["configs"]["默认配置"]["after_action"] == ""
+      and _od_mig["configs"]["默认配置"]["on_failure"] == "continue"
+      and "晚间" in _od_mig["configs"]
+      and _od_mig["configs"]["晚间"]["order"] == ["home_base", "combat"],
+      str(_od_mig)[:300])
+_od_short = gui_tk.normalize_onedragon(
+    {"order": ["home_base", "self_check"],
+     "enabled": {"home_base": True, "self_check": False}}, _tmp_mig)
+check("normalize_onedragon：顶层旧简式迁成 v2 的「默认配置」",
+      _od_short.get("schema_version") == 2 and _od_short.get("current") == "默认配置"
+      and _od_short["configs"]["默认配置"]["order"] == ["home_base", "self_check"]
+      and _od_short["configs"]["默认配置"]["enabled"] == {"home_base": True, "self_check": False}
+      and _od_short["configs"]["默认配置"]["params"] == {}, str(_od_short))
+shutil.rmtree(_tmp_mig, ignore_errors=True)
+
 # ── 任务参数写回 configs/tasks/<name>.yaml ────────────────────────────
 app2._apply_task_params("home_base", {"feed_enabled": True, "load_timeout": 90})
 _hb = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "home_base.yaml"), encoding="utf-8"))
@@ -627,6 +687,55 @@ for _n in list(app3._pipe_cfg().get("enabled", {})):
     app3._pipe_cfg()["enabled"][_n] = False
 check("没有启用任务时 ▶ 运行 直接返回 False 不启动线程",
       app3._run_pipeline() is False and app3._pipeline_thread is None)
+
+# ── ▶ 运行：resolve_plan → Task 实例（params 覆写）/ on_failure / after_action 传给协调器 ──
+class _FakeCoord:
+    resident = False
+    last_error = ""
+
+    def __init__(self):
+        self.calls = []
+
+    def run_pipeline(self, tasks, *, source="pipeline", stop_on_failure=False,
+                     after_action=""):
+        self.calls.append({"tasks": list(tasks), "source": source,
+                           "stop_on_failure": stop_on_failure,
+                           "after_action": after_action})
+        return f"job-{len(self.calls)}"
+
+
+_od_cfg3 = app3._pipe_cfg()
+_od_cfg3["enabled"] = {n: False for n in _od_cfg3.get("order", [])}
+_od_cfg3["enabled"]["home_base"] = True
+_od_cfg3["params"] = {"home_base": {"feed_enabled": False}}
+_od_cfg3["on_failure"] = "stop"
+_od_cfg3["after_action"] = "wait"
+_old_coord3 = app3.coordinator
+app3.coordinator = _FakeCoord()
+_ok_run3 = app3._run_pipeline()
+_call3 = app3.coordinator.calls[0] if app3.coordinator.calls else {}
+_tasks3 = _call3.get("tasks") or []
+check("▶ 运行 按 resolve_plan 建 Task（params 覆写进 config）",
+      _ok_run3 and len(_tasks3) == 1 and _tasks3[0].name == "home_base"
+      and _tasks3[0].config.get("feed_enabled") is False
+      and _tasks3[0].enabled is True,
+      str(_call3)[:220])
+check("▶ 运行 把 on_failure=stop / after_action=wait / source=pipeline 传给协调器",
+      _call3.get("stop_on_failure") is True and _call3.get("after_action") == "wait"
+      and _call3.get("source") == "pipeline",
+      str({k: _call3.get(k) for k in ("stop_on_failure", "after_action", "source")}))
+_od_cfg3["enabled"]["self_check"] = True
+_od_cfg3["on_failure"] = "continue"
+_od_cfg3["after_action"] = ""
+_ok_run3b = app3._run_pipeline()
+_call3b = app3.coordinator.calls[1] if len(app3.coordinator.calls) > 1 else {}
+_names3b = [t.name for t in (_call3b.get("tasks") or [])]
+check("on_failure=continue → stop_on_failure=False；after_action 空 → ''",
+      _ok_run3b and _call3b.get("stop_on_failure") is False
+      and _call3b.get("after_action") == ""
+      and _names3b == ["self_check", "home_base"],
+      str((_names3b, _call3b.get("stop_on_failure"), _call3b.get("after_action"))))
+app3.coordinator = _old_coord3
 root3.destroy()
 
 # ── 只读保护：测试没往真实 configs 写东西 ─────────────────────────────

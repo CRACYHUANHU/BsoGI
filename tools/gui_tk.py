@@ -39,6 +39,8 @@ from bso_gi.tasks.triggers import (
     trigger_record_from_item, trigger_type_key, trigger_type_label, trigger_upsert_item,
     _trigger_name_of,
 )
+# 一条龙 v2（nav-dev）：读写 / 迁移 / 配置集操作 / resolve_plan 全在 bso_gi.onedragon
+from bso_gi.onedragon import OneDragonConfig, OneDragonError
 
 BG = '#ffffff'; NAV = '#f6f7fa'; CARD = '#ffffff'; CARD2 = '#f2f4f8'
 TEXT = '#181a20'; DIM = '#7a8190'; BLUE = '#4f8cff'; GREEN = '#43c58a'; BORDER = '#e3e7ef'
@@ -389,73 +391,76 @@ def default_pipeline_order(registry: Optional[dict] = None) -> list[str]:
     return order
 
 
+def _od_task_loader(config_dir: Optional[str] = None):
+    """给 OneDragonConfig 用的任务参数加载器：读 config_dir/tasks/<name>.yaml。"""
+    def _load(name: str) -> dict:
+        return load_task_cfg_for(name, config_dir)
+
+    return _load
+
+
+def _od_from_dict(data: Any, config_dir: Optional[str] = None):
+    """dict → OneDragonConfig（v1 自动迁移；default_order 用默认一条龙顺序）。"""
+    return OneDragonConfig.from_dict(
+        data if isinstance(data, dict) else None,
+        default_order=default_pipeline_order(),
+        default_name=DEFAULT_DRAGON_CONFIG,
+        task_loader=_od_task_loader(config_dir),
+    )
+
+
+def _od_commit(data: Any, cfg) -> dict:
+    """把 OneDragonConfig 的 v2 结果写回调用方手里的 dict（保持旧的就地修改语义）。"""
+    new = cfg.to_dict()
+    if isinstance(data, dict):
+        data.clear()
+        data.update(new)
+        return data
+    return new
+
+
 def build_default_onedragon(config_dir: Optional[str] = None) -> dict:
+    """默认一条龙（v2 结构）：默认顺序 + 各任务 yaml 的默认启用状态。"""
     order = default_pipeline_order()
     enabled = {n: _task_default_enabled(n, config_dir) for n in order}
-    return {
-        "current": DEFAULT_DRAGON_CONFIG,
-        "configs": {DEFAULT_DRAGON_CONFIG: {"order": order, "enabled": enabled}},
-    }
+    raw = {"current": DEFAULT_DRAGON_CONFIG,
+           "configs": {DEFAULT_DRAGON_CONFIG: {"order": order, "enabled": enabled}}}
+    try:
+        return _od_from_dict(raw, config_dir).to_dict()
+    except Exception:  # noqa: BLE001  OneDragon 核心不可用时退回旧结构
+        return raw
 
 
 def normalize_onedragon(raw: Any, config_dir: Optional[str] = None) -> dict:
-    """把 onedragon.yaml 的各种旧写法统一成 ``{current, configs:{name:{order,enabled}}}``。"""
-    if not isinstance(raw, dict):
+    """把 onedragon.yaml 的各种写法迁成 v2 字典（委托 bso_gi.onedragon.OneDragonConfig）。"""
+    if not isinstance(raw, dict) or (not raw.get("configs") and "order" not in raw
+                                     and "enabled" not in raw):
         return build_default_onedragon(config_dir)
-    configs_raw = raw.get("configs")
-    if not isinstance(configs_raw, dict) or not configs_raw:
-        # 兼容简式：顶层直接写 order / enabled
-        if "order" in raw or "enabled" in raw:
-            configs_raw = {DEFAULT_DRAGON_CONFIG: {"order": raw.get("order"),
-                                                    "enabled": raw.get("enabled")}}
-        else:
-            return build_default_onedragon(config_dir)
-    configs: dict[str, dict] = {}
-    fallback_order: Optional[list[str]] = None
-    for name, spec in configs_raw.items():
-        if not isinstance(spec, dict):
-            continue
-        order_raw = spec.get("order")
-        if isinstance(order_raw, list):
-            order = [str(n) for n in order_raw if isinstance(n, str)]
-        else:
-            if fallback_order is None:
-                fallback_order = default_pipeline_order()
-            order = list(fallback_order)
-        enabled_raw = spec.get("enabled")
-        enabled: dict[str, bool] = {}
-        if isinstance(enabled_raw, dict):
-            enabled = {str(k): bool(v) for k, v in enabled_raw.items()}
-        elif isinstance(enabled_raw, list):
-            enabled = {str(n): True for n in enabled_raw}
-        for n in order:
-            if n not in enabled:
-                enabled[n] = _task_default_enabled(n, config_dir)
-        configs[str(name)] = {"order": order, "enabled": enabled}
-    if not configs:
+    try:
+        return _od_from_dict(raw, config_dir).to_dict()
+    except OneDragonError:
+        # 坏结构：退回默认配置（GUI 继续可用）；要细查错误用 load_onedragon
         return build_default_onedragon(config_dir)
-    current = str(raw.get("current") or "")
-    if current not in configs:
-        current = (DEFAULT_DRAGON_CONFIG if DEFAULT_DRAGON_CONFIG in configs
-                   else next(iter(configs)))
-    return {"current": current, "configs": configs}
 
 
 def load_onedragon(config_dir: Optional[str] = None) -> dict:
+    """读 configs/onedragon.yaml → v2 字典（v1 自动迁移；没有文件 → 默认配置）。"""
     path = onedragon_path(config_dir)
     if not os.path.exists(path):
         return build_default_onedragon(config_dir)
-    return normalize_onedragon(_read_yaml(path, None), config_dir)
+    cfg = OneDragonConfig.load(
+        path,
+        default_order=default_pipeline_order(),
+        default_name=DEFAULT_DRAGON_CONFIG,
+        task_loader=_od_task_loader(config_dir),
+    )
+    return cfg.to_dict()
 
 
 def save_onedragon(data: dict, config_dir: Optional[str] = None) -> None:
-    header = (
-        "# 一条龙配置（GUI「一条龙」页维护，也可以手改）\n"
-        "# current: 当前使用的配置名\n"
-        "# configs.<配置名>.order: 任务执行顺序（任务名，来自 bso_gi.tasks.registry）\n"
-        "# configs.<配置名>.enabled: 这套配置里每个任务是否启用\n"
-    )
-    _cfg_atomic_write_yaml(onedragon_path(config_dir), data, header=header)
+    """把一条龙 v2 字典交给 OneDragonConfig 校验后原子写回 configs/onedragon.yaml。"""
+    cfg = _od_from_dict(data, config_dir)
+    cfg.save(onedragon_path(config_dir))
 
 
 def ensure_onedragon_file(config_dir: Optional[str] = None) -> None:
@@ -463,47 +468,67 @@ def ensure_onedragon_file(config_dir: Optional[str] = None) -> None:
         save_onedragon(build_default_onedragon(config_dir), config_dir)
 
 
-def dragon_new_config(data: dict, name: str, copy_from: Optional[str] = None) -> dict:
-    """新建一套配置（默认复制当前配置的顺序与启用状态）。"""
-    name = str(name or "").strip()
-    if not name:
-        raise ValueError("配置名不能为空")
-    configs = data.setdefault("configs", {})
-    if name in configs:
-        raise ValueError(f"配置已存在：{name}")
-    src = configs.get(copy_from or data.get("current")) or {}
-    configs[name] = {"order": list(src.get("order", [])),
-                     "enabled": dict(src.get("enabled", {}))}
-    return data
+def dragon_new_config(data: dict, name: str, copy_from: Optional[str] = None,
+                      config_dir: Optional[str] = None) -> dict:
+    """新建一套配置（委托 OneDragonConfig.add_config：复制来源配置的 order/enabled/params 等）。"""
+    cfg = _od_from_dict(data, config_dir)
+    cfg.add_config(name, copy_from=copy_from)
+    return _od_commit(data, cfg)
 
 
-def dragon_rename_config(data: dict, old: str, new: str) -> dict:
-    new = str(new or "").strip()
-    if not new:
-        raise ValueError("配置名不能为空")
-    configs = data.get("configs", {})
-    if old not in configs:
-        raise ValueError(f"配置不存在：{old}")
-    if new == old:
-        return data
-    if new in configs:
-        raise ValueError(f"配置已存在：{new}")
-    data["configs"] = {(new if k == old else k): v for k, v in configs.items()}
-    if data.get("current") == old:
-        data["current"] = new
-    return data
+def dragon_rename_config(data: dict, old: str, new: str,
+                         config_dir: Optional[str] = None) -> dict:
+    """重命名一套配置（委托 OneDragonConfig.rename；当前配置会跟着改名）。"""
+    cfg = _od_from_dict(data, config_dir)
+    try:
+        cfg.rename(old, new)
+    except KeyError as e:
+        raise ValueError(str(e)) from e
+    return _od_commit(data, cfg)
 
 
-def dragon_delete_config(data: dict, name: str) -> dict:
-    configs = data.get("configs", {})
-    if name not in configs:
-        raise ValueError(f"配置不存在：{name}")
-    if len(configs) <= 1:
-        raise ValueError("至少要保留一个配置")
-    del configs[name]
-    if data.get("current") == name:
-        data["current"] = next(iter(configs))
-    return data
+def dragon_delete_config(data: dict, name: str,
+                         config_dir: Optional[str] = None) -> dict:
+    """删除一套配置（委托 OneDragonConfig.delete；至少保留一套）。"""
+    cfg = _od_from_dict(data, config_dir)
+    try:
+        cfg.delete(name)
+    except KeyError as e:
+        raise ValueError(str(e)) from e
+    return _od_commit(data, cfg)
+
+
+# ── 一条龙 v2 执行计划（GUI / 测试共用的纯函数）────────────────────────────
+def pipeline_plan_for(data: Any, config_name: Optional[str] = None,
+                      config_dir: Optional[str] = None):
+    """一条龙 v2 数据 → ``(entry, [(任务名, 合并后的参数), ...])``。
+
+    顺序 / 启用过滤 / 参数合并由 ``OneDragonConfig.resolve_plan()`` 负责；
+    ``entry.after_action`` / ``entry.on_failure`` 由调用方（▶ 运行）传给协调器。
+    """
+    cfg = _od_from_dict(data, config_dir)
+    name = config_name or cfg.current()
+    entry = cfg.get_config(name)
+    plan = cfg.resolve_plan(name, task_loader=_od_task_loader(config_dir))
+    return entry, plan
+
+
+def build_pipeline_tasks(plan, registry: Optional[dict] = None) -> list:
+    """把 ``resolve_plan()`` 的 ``[(任务名, params)]`` 变成 Task 实例（config = 合并后的 params）。"""
+    registry = registry if registry is not None else task_registry()
+    tasks = []
+    for item in plan or []:
+        try:
+            name, params = item
+        except Exception:  # noqa: BLE001
+            continue
+        cls = registry.get(name) if isinstance(registry, dict) else None
+        if cls is None:
+            continue
+        task = cls(dict(params or {}))
+        task.enabled = True      # 一条龙 plan 里出现 = 这次要跑
+        tasks.append(task)
+    return tasks
 
 
 # ── 全局设置（configs/app.yaml）─────────────────────────────────────────────
@@ -909,6 +934,8 @@ class AppFrame(ttk.Frame):
                     self.master.after(0, self._pipeline_done)
                 except Exception:  # noqa: BLE001
                     pass
+            elif kind == 'after_action':
+                self._log(f'一条龙完成动作：{message}')
         except Exception:  # noqa: BLE001
             pass
 
@@ -2394,7 +2421,8 @@ class AppFrame(ttk.Frame):
 
     def _dragon_new(self, name):
         try:
-            dragon_new_config(self._dragon, name, copy_from=self._pipeline_cfg)
+            dragon_new_config(self._dragon, name, copy_from=self._pipeline_cfg,
+                              config_dir=self.config_dir)
         except Exception as e:  # noqa: BLE001
             self._log(f'新建配置失败：{e}')
             return False
@@ -2419,7 +2447,7 @@ class AppFrame(ttk.Frame):
     def _dragon_rename(self, new):
         old = self._pipeline_cfg
         try:
-            dragon_rename_config(self._dragon, old, new)
+            dragon_rename_config(self._dragon, old, new, config_dir=self.config_dir)
         except Exception as e:  # noqa: BLE001
             self._log(f'重命名失败：{e}')
             return False
@@ -2444,7 +2472,7 @@ class AppFrame(ttk.Frame):
     def _dragon_delete(self):
         old = self._pipeline_cfg
         try:
-            dragon_delete_config(self._dragon, old)
+            dragon_delete_config(self._dragon, old, config_dir=self.config_dir)
         except Exception as e:  # noqa: BLE001
             self._log(f'删除配置失败：{e}')
             return False
@@ -2484,16 +2512,42 @@ class AppFrame(ttk.Frame):
         return [n for n in cfg.get('order', []) if n in known and bool(enabled.get(n, False))]
 
     def _run_pipeline(self):
-        """▶ 运行：按当前配置的顺序，把启用的任务各跑一次（提交给 TaskCoordinator）。"""
-        names = self._pipeline_enabled_names()
-        if not names:
+        """▶ 运行：v2 resolve_plan → 按合并后的 params 建 Task 实例 → 交给 TaskCoordinator。
+
+        - on_failure=stop：第一个非 done 的任务就停（continue = 失败继续）；
+        - after_action：""=什么都不做 / "stop"=停掉常驻并清空 / "wait"=等当前任务结束，
+          由协调器在整条流水线结束时执行。
+        """
+        try:
+            entry, plan = pipeline_plan_for(self._dragon, self._pipeline_cfg,
+                                            self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'一条龙：读取配置失败: {e}')
+            return False
+        if not plan:
             self._log('一条龙：当前配置里没有启用的任务')
             return False
+        try:
+            registry = task_registry()
+        except Exception as e:  # noqa: BLE001
+            registry = {}
+            self._log(f'任务注册表加载失败: {e}')
+        tasks = build_pipeline_tasks(plan, registry=registry)
+        if not tasks:
+            self._log('一条龙：没有可用的任务（任务名都不在注册表里）')
+            return False
+        names = [t.name for t in tasks]
         try:
             self._save_dragon()
         except Exception as e:  # noqa: BLE001
             self._log(f'保存 onedragon.yaml 失败: {e}')
+        on_failure = str(getattr(entry, 'on_failure', 'continue') or 'continue')
+        after_action = str(getattr(entry, 'after_action', '') or '')
+        stop_on_failure = (on_failure == 'stop')
         self._log('一条龙开始：' + ' → '.join(names))
+        if stop_on_failure or after_action:
+            self._log(f'一条龙选项：on_failure={on_failure}'
+                      + (f'，after_action={after_action}' if after_action else ''))
         coord = getattr(self, 'coordinator', None)
         if coord is None:
             self._log('一条龙失败: 任务协调器不可用')
@@ -2508,7 +2562,9 @@ class AppFrame(ttk.Frame):
                 self.btn_stop.set_enabled(True)
             except Exception:  # noqa: BLE001
                 pass
-        jid = coord.run_pipeline(names, source='pipeline')
+        jid = coord.run_pipeline(tasks, source='pipeline',
+                                 stop_on_failure=stop_on_failure,
+                                 after_action=after_action)
         if jid is None:
             self._log(f"一条龙无法启动：{coord.last_error or '被拒绝'}")
             self._pipeline_done()

@@ -13,11 +13,15 @@
     ==================================  ======================================================
     ``run(task_name, source=)``         单个任务立即跑一次 → 返回 RunId（被拒绝返回 None）
     ``run_once(tasks=None, source=)``   所有启用任务（或指定任务列表）各跑一次
-    ``run_pipeline(names, source=)``    按给定顺序各跑一次（失败继续、取消即停）
+    ``run_pipeline(tasks, source=, stop_on_failure=False, after_action="")``
+                                        按给定顺序各跑一次（任务名或 Task 实例；失败默认继续，
+                                        stop_on_failure=True 第一个非 done 就停；取消即停；
+                                        after_action："" / "stop" / "wait"，结束时执行）
     ``start_resident(source=)``         常驻模式：按各任务的 interval 轮转（调度器语义）
     ``stop()`` / ``pause()`` / ``resume()``   停止（取消当前 + 停常驻 + 释放环境）/ 暂停 / 恢复
     ``snapshot()``                      当前状态 / 任务 / 进度 / 上次结果（version 单调递增）
-    ``add_listener(cb)``                事件回调（SchedulerEvent：start/error/finish/pipeline_finish/window）
+    ``add_listener(cb)``                事件回调（SchedulerEvent：start/error/finish/
+                                        pipeline_finish/after_action/window）
     ``wait_idle(timeout)``              等当前任务 / 队列清空
     ==================================  ======================================================
 
@@ -32,7 +36,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
-from .base import Task, TaskResult, new_run_id
+from .base import Task, TaskResult, Verb, new_run_id
 from .scheduler import SchedulerEvent, execute_task
 
 log = logging.getLogger(__name__)
@@ -77,6 +81,10 @@ class _Job:
     tasks: list[Task]
     source: str = "manual"
     job_id: str = field(default_factory=new_run_id)
+    #: 一条龙（pipeline / once）：第一个非 done 的任务就停（on_failure=stop）
+    stop_on_failure: bool = False
+    #: 一条龙结束后的动作：""=什么都不做 / "stop"=停掉常驻并清空 / "wait"=等当前任务结束
+    after_action: str = ""
 
 
 class TaskCoordinator:
@@ -113,6 +121,7 @@ class TaskCoordinator:
         self._pause_event = threading.Event()
         self._active_cancel: Optional[threading.Event] = None
         self._stop_in_progress = False
+        self._release_after_job = False
         self._version = 0
         # 状态快照字段
         self._current_task = ""
@@ -322,8 +331,22 @@ class TaskCoordinator:
             return None
         return self._enqueue(_Job(kind="run", tasks=[task], source=source))
 
-    def run_pipeline(self, task_names: Sequence[Any], *, source: str = "pipeline") -> Optional[str]:
-        """按给定顺序各跑一次（失败继续，取消即停）。成功返回 job id，被拒返回 None。"""
+    def run_pipeline(self, task_names: Sequence[Any], *, source: str = "pipeline",
+                     stop_on_failure: bool = False,
+                     after_action: str = "") -> Optional[str]:
+        """按给定顺序各跑一次。``task_names`` 里的条目可以是任务名或 Task 实例。
+
+        - ``stop_on_failure=True``：第一个非 ``done`` 的任务就停（on_failure=stop）；
+          默认 False = 失败继续（旧行为）。
+        - ``after_action``：整条流水线结束后的动作（对应用一条龙 v2 的 after_action）：
+          ``""`` = 什么都不做；``"stop"`` = 停掉常驻 / 清空队列并释放运行环境；
+          ``"wait"`` = 等当前任务结束（当前流水线结束时即 idle，不额外停常驻）。
+        成功返回 job id，被拒绝返回 None（原因见 ``last_error``）。
+        """
+        action = str(after_action or "").strip().lower()
+        if action not in ("", "stop", "wait"):
+            self._fail(f"after_action 只能是 '' / stop / wait，实际 {after_action!r}")
+            return None
         names = list(task_names or [])
         if not names:
             self._fail("任务列表为空")
@@ -333,7 +356,9 @@ class TaskCoordinator:
         except Exception as e:  # noqa: BLE001
             self._fail(f"任务列表里有无效任务: {e}")
             return None
-        return self._enqueue(_Job(kind="pipeline", tasks=tasks, source=source))
+        return self._enqueue(_Job(kind="pipeline", tasks=tasks, source=source,
+                                  stop_on_failure=bool(stop_on_failure),
+                                  after_action=action))
 
     def run_once(self, tasks: Optional[Sequence[Any]] = None, *,
                  source: str = "once") -> Optional[str]:
@@ -606,6 +631,13 @@ class TaskCoordinator:
                                           source=job.source))
             finally:
                 with self._cond:
+                    release_app = bool(self._release_after_job)
+                    self._release_after_job = False
+                if release_app:
+                    # after_action=stop：job 结束后再释放运行环境（不能在 job 里等自己）；
+                    # 先释放再把 active 清掉，保证 wait_idle() 返回时 App 已经释放。
+                    self._release_app()
+                with self._cond:
                     self._active = None
                     self._active_cancel = None
                     self._stop_in_progress = False
@@ -667,6 +699,7 @@ class TaskCoordinator:
             return
 
         results: list[tuple[Task, TaskResult]] = []
+        stopped_early = False
         job_started = time.time()
         total = len(job.tasks)
         for idx, task in enumerate(job.tasks):
@@ -733,6 +766,11 @@ class TaskCoordinator:
             results.append((task, result))
             if job.kind in ("pipeline", "once") and job_cancel.is_set():
                 break
+            if job.stop_on_failure and job.kind in ("pipeline", "once") \
+                    and result.verb is not Verb.DONE:
+                # on_failure=stop：第一个非 done 就停（失败 / defer / retry / skip 都算）
+                stopped_early = True
+                break
 
         if job.kind in ("pipeline", "once"):
             summary = "；".join(f"{t.name}:{r.verb.value}" for t, r in results) or "（未执行）"
@@ -740,8 +778,39 @@ class TaskCoordinator:
                 "pipeline_finish", "", summary,
                 stats={"results": [{"task": t.name, "verb": r.verb.value,
                                     "reason": r.reason or "", "run_id": r.run_id}
-                                   for t, r in results]},
+                                   for t, r in results],
+                       "stop_on_failure": bool(job.stop_on_failure),
+                       "stopped_early": bool(stopped_early),
+                       "after_action": job.after_action,
+                       "completed": len(results),
+                       "total": total},
                 source=source, started_at=job_started, ended_at=time.time()))
+            self._apply_after_action(job.after_action)
+
+    def _apply_after_action(self, action: str) -> None:
+        """一条龙结束后的动作（对应 onedragon v2 的 after_action）。
+
+        - ``""``：什么都不做；
+        - ``"stop"``：停掉常驻、清空队列，并在本 job 收尾后释放运行环境（App）；
+        - ``"wait"``：等当前任务结束——本 job 在这里已经结束（收尾即 idle），
+          所以只发一个事件、不额外停常驻。
+        """
+        action = str(action or "").strip().lower()
+        if action == "stop":
+            with self._cond:
+                self._resident = False
+                self._resident_tasks = []
+                self._pending.clear()
+                self._pause_event.clear()
+                self._release_after_job = True
+                self._bump_locked()
+            self._emit(SchedulerEvent(
+                "after_action", "", "stop：停止常驻 / 清空队列 / 释放运行环境",
+                source="pipeline"))
+        elif action == "wait":
+            self._emit(SchedulerEvent(
+                "after_action", "", "wait：等当前任务结束（当前任务结束即 idle）",
+                source="pipeline"))
 
 
 # ── 进程级单例 ───────────────────────────────────────────────────────────────
