@@ -730,6 +730,16 @@ class AppFrame(ttk.Frame):
 
             cmd_path = os.path.join(ROOT, "logs", "gui_cmd.json")
             res_path = os.path.join(ROOT, "logs", "gui_result.json")
+            # 启动时先记下文件里已有的 id 当基线：那是上一次运行留下的旧命令，
+            # 不能一开界面就把它执行掉（之前会导致“刚打开 BsoGI 就自己拉起游戏”）。
+            if not getattr(self, "_cmd_baseline_ready", False):
+                self._cmd_baseline_ready = True
+                try:
+                    if os.path.exists(cmd_path):
+                        with open(cmd_path, "r", encoding="utf-8") as f:
+                            self._last_cmd_id = str(json.load(f).get("id", ""))
+                except Exception:  # noqa: BLE001
+                    pass
             if os.path.exists(cmd_path):
                 with open(cmd_path, "r", encoding="utf-8") as f:
                     cmd = json.load(f)
@@ -779,7 +789,17 @@ class AppFrame(ttk.Frame):
                 # 直接拉起启动器并点击「启动游戏」——不走 App.start()，
                 # 因为 App.start() 第一件事是 locate()，没窗口会抛 AppError。
                 # 管理员权限 + 这边的进程就是管理员，所以能点。
-                result = self._cmd_launch_game(args)
+                # 放后台线程执行：这个流程要几十秒，同步跑会把界面卡死。
+                def _launch_work(a=args):
+                    try:
+                        self._cmd_launch_game(a)
+                    except Exception as e:  # noqa: BLE001
+                        self._log(f"launch_game 失败: {e}")
+                try:
+                    threading.Thread(target=_launch_work, daemon=True).start()
+                    result = {"id": cid, "ok": True, "action": "launch_game", "queued": True}
+                except Exception as e:  # noqa: BLE001
+                    result = {"id": cid, "ok": False, "error": str(e)[:200]}
             elif action == "shot":
                 # 抓一张图写到指定路径（管理员进程能抓）
                 out = args.get("out", os.path.join(ROOT, "logs", "cmd_shot.png"))
