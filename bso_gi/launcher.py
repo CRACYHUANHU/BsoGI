@@ -381,11 +381,23 @@ def launch_game(
     add(f"启动 {launcher}")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     # 注意：Popen 的 OSError（含 winerror=740 需要提权）原样抛给调用方处理
-    popen_fn([launcher], cwd=os.path.dirname(str(launcher)), creationflags=flags)
-    sleeper(0.5)
+    _existing = 0
+    for _h in api_obj.enum_windows(visible_only=False):
+        _t = api_obj.get_window_text(_h)
+        if any(k in str(_t or "") for k in LAUNCHER_TITLE_KEYWORDS):
+            _r = api_obj.get_client_rect(_h)
+            if getattr(_r, "width", 0) > 500:
+                _existing = int(_h)
+                break
+    if _existing:
+        add(f"已有启动器窗口 0x{_existing:X}（不重复启动启动器）")
+        hwnd = _existing
+    else:
+        popen_fn([launcher], cwd=os.path.dirname(str(launcher)), creationflags=flags)
+        sleeper(0.5)
+        hwnd = 0
 
     # 找启动器主窗口：Electron 主窗口可能隐藏（只露 160x28 小窗）→ 枚举所有窗口
-    hwnd = 0
     scan_deadline = min(deadline, mono() + LAUNCHER_WINDOW_WAIT)
     while True:
         for h in api_obj.enum_windows(visible_only=False):
