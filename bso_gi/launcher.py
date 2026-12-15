@@ -335,6 +335,10 @@ def _click_start_journey(
             _log_msg(logger, f"点「开始旅程」异常: {e}")
             sleeper(1.5)
             continue
+        try:
+            api.try_set_foreground(hwnd)
+        except Exception:  # noqa: BLE001
+            pass
         _log_msg(logger, source)
         return True
     return False
@@ -431,6 +435,10 @@ def launch_game(
                     break
             if game_w is None:
                 return {"ok": False, "error": "等不到游戏窗口", "steps": steps}
+            try:
+                api_obj.try_set_foreground(int(game_w.hwnd))
+            except Exception:  # noqa: BLE001
+                pass
             add(f"游戏窗口就绪 0x{int(game_w.hwnd):X} {game_w.client_size}")
             if not auto_enter:
                 add("已关闭「自动进入游戏」，跳过点「开始旅程」")
@@ -563,6 +571,10 @@ def launch_game(
                 add(f"真实鼠标重点失败: {e}")
     if game_w is None:
         return {"ok": False, "error": "等不到游戏窗口", "steps": steps}
+    try:
+        api_obj.try_set_foreground(int(game_w.hwnd))
+    except Exception:  # noqa: BLE001
+        pass
     add(f"游戏窗口就绪 0x{int(game_w.hwnd):X} {game_w.client_size}")
 
     if not auto_enter:
