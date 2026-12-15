@@ -2161,6 +2161,11 @@ class AppFrame(ttk.Frame):
             self._reload_tasks()
         except Exception:  # noqa: BLE001
             pass
+        # 启动后也把游戏内叠加层挂上（不用等「启动游戏」）
+        try:
+            self.master.after(1500, self._attach_overlay)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _build_log(self, parent):
         head = self._section(parent, '运行日志', '实时输出', top=18)
@@ -2319,6 +2324,11 @@ class AppFrame(ttk.Frame):
         cur = list(self.tree.item(name, 'values'))
         label = cur[0] if cur else name
         self._log(f'立即运行：{label}')
+        try:
+            if getattr(self, '_overlay', None) is not None:
+                self._overlay.set_lines(['BsoGI · 运行中', f'任务：{label}'])
+        except Exception:  # noqa: BLE001
+            pass
         if self.core and getattr(self.core, 'scheduler', None):
             self.core.scheduler.run_task_now(name)
         else:
