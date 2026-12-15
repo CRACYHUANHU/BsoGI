@@ -2979,10 +2979,10 @@ class AppFrame(ttk.Frame):
             ]
             self._overlay = Overlay(self.master, w.hwnd, lines)
             self._log(f'叠加层已挂到游戏窗口 0x{w.hwnd:X}')
-            # flow 识别结果 → 遮罩识别框（红=recognize，绿=expect）
+            # flow 识别结果不再画识别框（识别框只作为调试用，默认关闭）
             try:
                 if getattr(self, 'coordinator', None) is not None:
-                    self.coordinator.on_recognition = self._on_recognition
+                    self.coordinator.on_recognition = None
             except Exception:  # noqa: BLE001
                 pass
             # 点击动效层（透明穿透）：任务每次点击 → 在点击位置闪一圈
