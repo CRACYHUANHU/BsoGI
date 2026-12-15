@@ -681,6 +681,11 @@ class AppFrame(ttk.Frame):
         for text, fn in [('启用/禁用', self._toggle_task), ('立即跑一次', self._run_task_now), ('刷新', self._reload_tasks),
                          ('刷新记录', self._refresh_history), ('生成桌面快捷方式', self._make_shortcut)]:
             self._btn(row, text=text, command=fn, padx=11, pady=6).pack(side='left', padx=(0, 6))
+        # 启动时就把任务列表填上（之前只有点「刷新」才填，所以页面是空的）
+        try:
+            self._reload_tasks()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _build_log(self, parent):
         head = self._section(parent, '运行日志', '实时输出', top=18)
