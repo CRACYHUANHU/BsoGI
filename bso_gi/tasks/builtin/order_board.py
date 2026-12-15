@@ -20,10 +20,10 @@ import re
 
 from ..base import Task, TaskContext, TaskResult
 from ..common.ui import click_if_found
+from . import get_actions
 
-VK_ESC = 0x1B
-VK_CTRL = 0x11
-VK_A = 0x41
+# 键位不再写死：ESC = 动作 "escape"，Ctrl+A = 动作 "select_all"，都在
+# configs/actions.yaml 的动作表里。
 
 # 工作室页数量控件 / 按钮（1920x1080 实测）
 QTY_FIELD = (1460, 828)      # 数量数字
@@ -88,7 +88,7 @@ class OrderBoardTask(Task):
         for _ in range(4):
             if ctx.has("home_hub_title", threshold=0.82):
                 return True
-            ctx.key(VK_ESC)
+            get_actions().press(ctx, "escape")
             ctx.sleep(1.0)
             ctx.invalidate()
         return ctx.has("home_hub_title", threshold=0.82)
@@ -180,7 +180,7 @@ class OrderBoardTask(Task):
                      or "工作室" in getattr(t, "text", "")]
             if not links:
                 details[key] = "材料图标点了，但没找到跳转链接"
-                ctx.key(VK_ESC)
+                get_actions().press(ctx, "escape")
                 ctx.sleep(1.0)
                 ctx.invalidate()
                 continue
@@ -188,7 +188,7 @@ class OrderBoardTask(Task):
             lb = getattr(lk, "box", None)
             if not (self.do_jump and lb):
                 details[key] = f"找到链接未点: {getattr(lk, 'text', '')}"
-                ctx.key(VK_ESC)
+                get_actions().press(ctx, "escape")
                 ctx.sleep(1.0)
                 ctx.invalidate()
                 continue
@@ -234,7 +234,7 @@ class OrderBoardTask(Task):
                         refresh_candidates.append(cx)
                 else:
                     details[key] = f"{tag} → 非生产页（只记录，不点）"
-            ctx.key(VK_ESC)
+            get_actions().press(ctx, "escape")
             ctx.sleep(1.2)
             ctx.invalidate()
 
@@ -302,7 +302,7 @@ class OrderBoardTask(Task):
         ctx.click(QTY_FIELD[0], QTY_FIELD[1])
         ctx.sleep(0.4)
         try:
-            ctx.input.hotkey(VK_CTRL, VK_A)
+            get_actions().press(ctx, "select_all")
             ctx.sleep(0.1)
             ctx.input.type_text(str(need))
         except Exception:  # noqa: BLE001

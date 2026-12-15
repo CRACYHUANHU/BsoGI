@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from ..base import Task, TaskContext, TaskResult
 from ..common.ui import back_to_main, click_if_found, dismiss_popups
+from . import get_actions
 
 # 菜单打开时可见的锚点（顶部信封图标）
 MENU_ANCHOR = "menu_btn_mail"
@@ -38,7 +39,7 @@ class ClaimRewardsTask(Task):
         for _ in range(2):
             if ctx.should_stop():
                 return False
-            ctx.key(0x1B)      # ESC
+            get_actions().press(ctx, "escape")      # ESC
             ctx.sleep(1.0)
             if ctx.has(MENU_ANCHOR, threshold=0.82):
                 return True
@@ -102,7 +103,7 @@ class ClaimRewardsTask(Task):
                     details["邮件"] = "已点全部领取" if n else "点击失败"
                 else:
                     details["邮件"] = "未进入邮件页"
-                ctx.key(0x1B)     # 关邮件
+                get_actions().press(ctx, "escape")     # 关邮件
                 ctx.sleep(0.8)
             else:
                 details["邮件"] = "信封点击失败"
@@ -119,7 +120,7 @@ class ClaimRewardsTask(Task):
                     details["活跃"] = f"领取 {n} 次"
                 else:
                     details["活跃"] = "未进入活跃页"
-                ctx.key(0x1B)
+                get_actions().press(ctx, "escape")
                 ctx.sleep(0.8)
             else:
                 details["活跃"] = "活跃入口点击失败"

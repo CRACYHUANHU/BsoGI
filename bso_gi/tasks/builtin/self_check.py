@@ -18,11 +18,13 @@ from __future__ import annotations
 import json
 import os
 import time
+from typing import Optional
 
 import numpy as np
 
 from ..base import Task, TaskContext, TaskResult
 from ...config import ROOT
+from . import get_actions
 
 
 class SelfCheckTask(Task):
@@ -195,17 +197,21 @@ class SelfCheckTask(Task):
         return [b for b in AUTO_ORDER if b != current and b in available_backends()]
 
     # ── 键盘兜底 ────────────────────────────────────────────────────────
-    def _try_keyboard(self, ctx: TaskContext, vk: int = 0x1B) -> dict:
+    def _try_keyboard(self, ctx: TaskContext, vk: Optional[int] = None) -> dict:
         """鼠标点不动时，试三种按键模式看键盘通道通不通。
 
-        用 Esc 而不是别的键：它通常不会触发什么不可逆的操作
-        （最多关掉一个面板，再按一次就回来）。
+        默认用动作表里的 escape（VK 27 = Esc）而不是别的键：它通常不会触发什么
+        不可逆的操作（最多关掉一个面板，再按一次就回来）。这里要逐种 key_mode
+        新建原始 SendInputBackend 探针（测的是通道本身），所以直接用 VK 值发、
+        不经过 ctx；VK 从 configs/actions.yaml 的 escape 动作取，不再写死。
         """
         import time as _t
 
         from ...input.sendinput import SendInputBackend
         from ...win32 import api
 
+        if vk is None:
+            vk = get_actions().get_spec("escape").vk
         out: dict = {"keyboard_tried": [], "keyboard_effective": False}
         hwnd = ctx.input.hwnd
         ctx.invalidate()

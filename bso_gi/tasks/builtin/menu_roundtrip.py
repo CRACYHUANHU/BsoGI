@@ -16,8 +16,9 @@ from __future__ import annotations
 import time
 
 from ..base import Task, TaskContext, TaskResult
+from . import get_actions
 
-VK_ESC = 0x1B
+# 键位在 configs/actions.yaml 的动作表里：ESC = 动作 "escape"（不再写死 VK）。
 
 
 class MenuRoundTripTask(Task):
@@ -45,14 +46,14 @@ class MenuRoundTripTask(Task):
 
         # ② 打开菜单
         ctx.log.action("按 ESC 打开菜单")
-        ctx.key(VK_ESC)
+        get_actions().press(ctx, "escape")
         ctx.sleep(1.0)
 
         opened = ctx.wait(self.menu, timeout=4.0, threshold=self.threshold)
         if opened is None:
             # 有时候 ESC 会先关掉别的东西，再按一次
             ctx.log.info("菜单没出现，再按一次 ESC")
-            ctx.key(VK_ESC)
+            get_actions().press(ctx, "escape")
             ctx.sleep(1.0)
             opened = ctx.wait(self.menu, timeout=4.0, threshold=self.threshold)
 
@@ -68,7 +69,7 @@ class MenuRoundTripTask(Task):
 
         # ③ 关掉
         ctx.log.action("按 ESC 关闭菜单")
-        ctx.key(VK_ESC)
+        get_actions().press(ctx, "escape")
         ctx.sleep(1.0)
 
         closed = ctx.wait(self.hud, timeout=5.0, threshold=self.threshold)

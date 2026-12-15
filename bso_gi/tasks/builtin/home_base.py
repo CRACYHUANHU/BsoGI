@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from ..base import Task, TaskContext, TaskResult
 from ..common.ui import click_if_found
+from . import get_actions
 
-VK_ESC = 0x1B
-VK_G = 0x47
-VK_H = 0x48
+# 键位不再写死在这里：ESC / G(家园中枢) / H(进入·离开家园) 的 VK 码在
+# configs/actions.yaml 的动作表里（escape / home_hub / home_leave）。
+# 本流程目前走「ESC 开菜单 → 点家园中枢」，不直接按 G/H。
 
 # 菜单底部「家园中枢」按钮（1920x1080 实测）
 MENU_HUB = (578, 1006)
@@ -48,7 +49,7 @@ class HomeBaseTask(Task):
         d: dict[str, str] = {}
 
         # 0) 打开家园中枢：ESC → 菜单 → 点「家园中枢」→ 等 2.5s
-        ctx.key(VK_ESC)
+        get_actions().press(ctx, "escape")
         ctx.sleep(1.2)
         ctx.invalidate()
         ctx.click(MENU_HUB[0], MENU_HUB[1])
@@ -68,7 +69,7 @@ class HomeBaseTask(Task):
         d["订单看板"] = "✓"
 
         # ③ 回中枢：ESC → 点菜单底部「家园中枢」（不在家园时也能点它）→ 耕作小屋
-        ctx.key(VK_ESC)
+        get_actions().press(ctx, "escape")
         ctx.sleep(1.2)
         ctx.invalidate()
         ctx.click(MENU_HUB[0], MENU_HUB[1])
@@ -98,7 +99,7 @@ class HomeBaseTask(Task):
             d["一键添加"] = "×"
 
         # ⑥ 关闭种子仓库，结束（不做离开家园，不再多按 ESC）
-        ctx.key(VK_ESC)
+        get_actions().press(ctx, "escape")
         ctx.sleep(1.0)
 
         return TaskResult.done("家园基础流程完成", **d)
