@@ -197,17 +197,20 @@ def find_game_window(profile: GameProfile = AZUR_PROMILIA, min_score: float = 39
             return w
     try:
         import logging
-        logging.getLogger(__name__).info(
-            "find_game_window: 没有达到阈值 %.0f 的候选，共 %d 个：%s",
-            min_score, len(cands),
-            "; ".join(
-                f"hwnd=0x{w.hwnd:X} pid={w.pid} exe={w.exe_name} class={w.class_name} "
-                f"title={w.title!r} score={w.score:.0f} ({w.reason})"
-                for w in cands) or "无")
+        global _CAND_SIG_LAST
+        _sig = tuple((w.hwnd, round(w.score)) for w in cands)
+        if _sig != globals().get("_CAND_SIG_LAST"):
+            globals()["_CAND_SIG_LAST"] = _sig
+            logging.getLogger(__name__).info(
+                "find_game_window: 没有达到阈值 %.0f 的候选，共 %d 个：%s",
+                min_score, len(cands),
+                "; ".join(
+                    f"hwnd=0x{w.hwnd:X} pid={w.pid} exe={w.exe_name} class={w.class_name} "
+                    f"title={w.title!r} score={w.score:.0f} ({w.reason})"
+                    for w in cands) or "无")
     except Exception:  # noqa: BLE001
         pass
     return None
-
 
 def find_any_game_exe_process(profile: GameProfile = AZUR_PROMILIA) -> list[int]:
     """游戏进程是否在跑但还没有窗口（登录中 / 加载中）。"""
