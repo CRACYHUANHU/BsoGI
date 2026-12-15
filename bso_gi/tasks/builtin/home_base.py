@@ -22,7 +22,7 @@ MENU_HUB = (578, 1006)
 
 class HomeBaseTask(Task):
     name = "home_base"
-    label = "家园日常"
+    label = "家园收取"
     description = "固定脚本：家园中枢→两个小篮子→货品出售/订单看板→耕作小屋宝箱→种子管理(优先高星+一键添加)"
     default_interval = 4 * 3600
     default_enabled = True

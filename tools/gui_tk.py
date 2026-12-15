@@ -803,9 +803,26 @@ class AppFrame(ttk.Frame):
         sel = self.tree.selection()
         if not sel: return
         iid = sel[0]; cur = list(self.tree.item(iid, 'values')); cur[1] = '否' if cur[1] == '是' else '是'; self.tree.item(iid, values=cur)
+        try:
+            import yaml
+            p = os.path.join(ROOT, 'configs', 'tasks', str(iid) + '.yaml')
+            d = yaml.safe_load(open(p, encoding='utf-8')) or {}
+            d['enabled'] = (cur[1] == '是')
+            yaml.safe_dump(d, open(p, 'w', encoding='utf-8'), allow_unicode=True, sort_keys=False)
+            self._log(f'{cur[0]} → {"启用" if cur[1] == "是" else "停用"}')
+        except Exception as e:
+            self._log(f'写配置失败: {e}')
     def _run_task_now(self):
         sel = self.tree.selection()
-        if sel: self._log(f'请求立即运行 {sel[0]}')
+        if not sel: return
+        name = sel[0]
+        cur = list(self.tree.item(name, 'values'))
+        label = cur[0] if cur else name
+        self._log(f'立即运行：{label}')
+        if self.core and getattr(self.core, 'scheduler', None):
+            self.core.scheduler.run_task_now(name)
+        else:
+            self._start_manage(run_task=name)
     def _start(self):
         if self.worker and self.worker.is_alive(): return
         self._start_manage(); self.btn_start.set_enabled(False); self.btn_stop.set_enabled(True)
