@@ -76,19 +76,23 @@ print("双版本安装")
 print("-" * 56)
 
 # ① 完整安装
-#    注意：`complete` 的判定阈值是 20GB（真实游戏 97GB），测试里造不出那么大的文件。
-#    所以这里用一个**稀疏文件**（truncate 出来的空洞文件，几乎不占磁盘）模拟大体量。
-tmp1 = make_install(_td.tempdir(), with_exe=True, size_mb=0)
-with open(os.path.join(tmp1, "AzurPromilia_Game", "AzurPromilia_Data",
-                       "resources.assets"), "wb") as f:
-    f.truncate(25 * 1024 * 1024 * 1024)   # 25GB 稀疏文件
-i1 = versions.inspect(tmp1)
+#    注意：`complete` 的判定阈值是 20GB（真实游戏 97GB）。
+#    以前用 truncate(25GB) 造「稀疏文件」，但 NTFS 上它照样真占 20GB+，
+#    测试超时被杀时 atexit 清理不跑 → 每跑一轮留 20GB，几天就把 C 盘塞满。
+#    现在改成造小文件 + 临时把阈值调小（COMPLETE_GB），不再写大文件。
+tmp1 = make_install(_td.tempdir(), with_exe=True, size_mb=30)
+_old_complete_gb = getattr(versions, "COMPLETE_GB", 20)
+versions.COMPLETE_GB = 0.001
+try:
+    i1 = versions.inspect(tmp1)
+finally:
+    versions.COMPLETE_GB = _old_complete_gb
 check("完整安装识别为 complete", i1["complete"], f"{i1.get('size_gb')} GB")
 check("找到主程序", i1["exe"])
 check("找到启动器", bool(i1["launcher"]))
 check("识别 ACE", i1["has_ace"])
 check("没有 B站 SDK", not i1["has_bili_sdk"])
-check("体积计算精确到小数点后两位", i1["size_gb"] >= 25.0, f"{i1.get('size_gb')} GB")
+check("体积计算精确到小数点后两位", i1["size_gb"] >= 0.02, f"{i1.get('size_gb')} GB")
 
 # ② 只有启动器（官网版那种）
 tmp2 = make_install(_td.tempdir(), with_exe=False, size_mb=5)
