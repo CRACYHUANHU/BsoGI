@@ -177,7 +177,13 @@ class CommissionActivityTask(Task):
         self.scales = tuple(self.config.get("scales", DEFAULT_SCALES))
         self.battle_timeout = float(self.config.get("battle_timeout", 300.0))
         self.return_timeout = float(self.config.get("return_timeout", 45.0))
-        self.open_timeout = float(self.config.get("open_timeout", 6.0))
+        # 页面切换等待：默认 30s（可配），不要 7s 就放弃；点击没反应按 2.5s 间隔重试
+        self.open_timeout = float(self.config.get("open_timeout", 30.0))
+        self.open_click_interval = float(self.config.get("open_click_interval", 2.5))
+        self.open_click_wait = float(self.config.get("open_click_wait", 3.0))
+        self.open_max_clicks = max(1, int(self.config.get("open_max_clicks", 4)))
+        self._open_hub_rounds = 0
+        self._open_hub_clicks = 0
         self.click_delay = float(self.config.get("click_delay", 0.9))
         self.poll_interval = float(self.config.get("poll_interval", 0.8))
         # 自动战斗开关
@@ -248,18 +254,23 @@ class CommissionActivityTask(Task):
         return None
 
     def _click_text_or_template(self, ctx: TaskContext, *, template: Optional[str] = None,
-                                region=None, texts=(), exclude=()) -> bool:
-        """点击优先级：模板 → OCR 文字中心。**没有坐标兜底**；没命中打 [没找到] 返回 False。"""
+                                templates=(), region=None, texts=(), exclude=(),
+                                min_conf: float = 0.4) -> bool:
+        """点击优先级：模板（可多候选/多尺度）→ OCR 文字中心。无坐标兜底；没命中返回 False。"""
+        names = []
         if template:
-            m = self._find_template(ctx, template, region)
+            names.append(template)
+        names.extend(str(t) for t in (templates or ()) if t)
+        for name in names:
+            m = self._find_template(ctx, name, region)
             if m is not None:
-                ctx.log.action("点击模板 %s (score=%.2f)", template,
+                ctx.log.action("点击模板 %s (score=%.2f)", name,
                                float(getattr(m, "score", 0.0) or 0.0))
                 ctx.click_match(m)
                 ctx.sleep(self.click_delay)
                 return True
         if texts and region is not None:
-            items = self._read_text(ctx, region)
+            items = self._read_text(ctx, region, min_conf=min_conf)
             box = pick_text_box(items, texts, exclude=exclude)
             if box is not None:
                 cx, cy = box_center(box)
@@ -268,9 +279,43 @@ class CommissionActivityTask(Task):
                 ctx.sleep(self.click_delay)
                 return True
         ctx.log.warn("[没找到] %s%s，等待重试",
-                     f"模板 {template}" if template else "",
+                     f"模板 {'/'.join(names)}" if names else "",
                      f" / OCR {'/'.join(texts)}" if texts else "")
         return False
+
+    # 菜单「委托」入口：模板（新旧两版）+ OCR 变体（含空格/异体字）；敏感度放宽到 0.25
+    MENU_COMMISSION_TEXTS = ("委托", "委 托", "委讬", "委拖", "委托Adventure")
+    MENU_COMMISSION_TEMPLATES = ("menu_btn_commission", "menu_btn_commission_v2")
+
+    def _menu_open(self, ctx: TaskContext) -> bool:
+        """ESC 菜单是否开着（信封/活跃/委托任一模板或文字命中都算）。"""
+        try:
+            if ctx.has("menu_btn_mail", threshold=0.85) or ctx.has("menu_btn_activity", threshold=0.85):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return self._menu_commission_box(ctx) is not None
+
+    def _menu_commission_box(self, ctx: TaskContext):
+        """找菜单里的「委托」入口：先模板（新旧两版），再 OCR 变体，返回 (box, desc)。"""
+        for name in self.MENU_COMMISSION_TEMPLATES:
+            m = self._find_template(ctx, name, MENU_REGION)
+            if m is not None:
+                cx, cy = int(m.center[0]), int(m.center[1])
+                return (cx - 20, cy - 10, 40, 20), f"模板 {name} ({cx},{cy})"
+        items = self._read_text(ctx, MENU_REGION, min_conf=0.25)
+        box = pick_text_box(items, self.MENU_COMMISSION_TEXTS, exclude=("商城", "商阪"))
+        if box is not None:
+            return box, f"OCR「{self._menu_text_of(items, box)}」"
+        return None
+
+    def _menu_text_of(self, items, box):
+        for it in items or []:
+            b = getattr(it, "box", None)
+            if b is not None and len(b) >= 4 and \
+                    (int(b[0]), int(b[1]), int(b[2]), int(b[3])) == tuple(box):
+                return str(getattr(it, "text", "") or "")
+        return "?"
 
     def _click_hit(self, ctx: TaskContext, hit) -> None:
         kind, val = hit
@@ -325,31 +370,95 @@ class CommissionActivityTask(Task):
 
     # ── 阶段一：委托 → 危机讨伐 ─────────────────────────────────────
     def _open_hub(self, ctx: TaskContext) -> bool:
-        """ESC 菜单 → 点「委托」→ 委托首页（模板/OCR 命中才点；点后确认首页出现）。"""
+        """ESC 菜单 →「委托」→ 委托首页（页面切换默认最多等 30s，多次重试；不 7s 就放弃）。
+
+        每轮日志 `[重试] 打开委托页 第N次`：
+        - ESC 没开菜单 → 重按 ESC；
+        - 菜单开着 → 模板（新旧两版/多尺度）+ OCR 变体（委托/委 托/委讬/委拖）找「委托」，点了没跳就重试点击；
+        - 一轮仍不进 → ESC 重来下一轮；总超时才 defer 并写清轮数/点击次数。
+        """
+        self._open_hub_rounds = 0
+        self._open_hub_clicks = 0
         if self._at_hub(ctx):
             return True
         actions = get_actions()
-        for attempt in range(3):
+        timeout = max(0.1, float(self.open_timeout))
+        deadline = time.time() + timeout
+        interval = max(0.05, float(self.open_click_interval))
+        wait_slice = max(0.05, float(self.open_click_wait))
+        rounds = 0
+        clicks = 0
+        while time.time() < deadline:
             if ctx.should_stop():
-                return False
-            ctx.log.action("按 ESC 打开菜单")
-            actions.press(ctx, "escape")
-            ctx.sleep(0.9)
-            clicked = self._click_text_or_template(
-                ctx, template="menu_btn_commission", region=MENU_REGION,
-                texts=("委托",), exclude=("商城",))
-            if clicked:
-                ctx.sleep(1.2)
-                if self._wait_until(ctx, lambda: self._at_hub(ctx), self.open_timeout):
+                break
+            rounds += 1
+            ctx.log.info("[重试] 打开委托页 第%d次", rounds)
+            if self._at_hub(ctx):
+                self._open_hub_rounds = rounds
+                return True
+            # 1) 菜单没开？ESC 打开（没看到菜单就重按一次）
+            if self._menu_commission_box(ctx) is None and not self._menu_open(ctx):
+                for esc_try in range(2):
+                    if ctx.should_stop() or time.time() >= deadline:
+                        break
+                    ctx.log.action("按 ESC 打开菜单")
+                    actions.press(ctx, "escape")
+                    ctx.sleep(0.9)
+                    if hasattr(ctx, "invalidate"):
+                        ctx.invalidate()
+                    if self._at_hub(ctx):
+                        self._open_hub_rounds = rounds
+                        return True
+                    if self._menu_commission_box(ctx) is not None:
+                        break
+                    ctx.log.warn("[重试] 打开委托页 第%d次：ESC 后没看到菜单，再按一次", rounds)
+            # 2) 重新找菜单里的「委托」并点击；没跳转 → 间隔 2-3s 重试点击
+            for click_try in range(self.open_max_clicks):
+                if ctx.should_stop() or time.time() >= deadline:
+                    break
+                if self._at_hub(ctx):
+                    self._open_hub_rounds = rounds
                     return True
-                ctx.log.warn("[未确认] 点「委托」后没进入委托首页（第%d次），ESC 重试", attempt + 1)
-            else:
-                ctx.sleep(0.4)
+                clicked = self._click_text_or_template(
+                    ctx, template="menu_btn_commission",
+                    templates=("menu_btn_commission_v2",),
+                    region=MENU_REGION,
+                    texts=self.MENU_COMMISSION_TEXTS,
+                    exclude=("商城", "商阪"), min_conf=0.25)
+                if not clicked:
+                    ctx.log.warn("[重试] 打开委托页 第%d次：菜单里没找到「委托」，重新开菜单", rounds)
+                    break
+                clicks += 1
+                self._open_hub_clicks = clicks
+                ctx.sleep(1.0)
+                slice_t = min(wait_slice, max(0.05, deadline - time.time()))
+                if self._wait_until(ctx, lambda: self._at_hub(ctx), slice_t):
+                    ctx.log.info("[确认] 点「委托」→ 看到委托首页（第%d轮，第%d次点击）",
+                                 rounds, click_try + 1)
+                    self._open_hub_rounds = rounds
+                    return True
+                ctx.log.warn("[未确认] 第%d轮第%d次点「委托」后没进入委托首页，稍后重试点击",
+                             rounds, click_try + 1)
+                if not self._menu_open(ctx):
+                    break
+                ctx.sleep(min(interval, max(0.05, deadline - time.time())))
             if ctx.should_stop():
-                return False
-            actions.press(ctx, "escape")
-            ctx.sleep(0.6)
+                break
+            if self._at_hub(ctx):
+                self._open_hub_rounds = rounds
+                return True
+            if time.time() < deadline:
+                ctx.log.info("[重试] 打开委托页 第%d次未成功，ESC 重来", rounds)
+                actions.press(ctx, "escape")
+                ctx.sleep(0.7)
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
+        self._open_hub_rounds = rounds
+        if not ctx.should_stop():
+            ctx.log.warn("[未确认] 打不开委托页（已尝试 %d 轮 / %d 次点击，超时 %.0fs）",
+                         rounds, clicks, timeout)
         return self._at_hub(ctx)
+
 
     def _go_region_cards(self, ctx: TaskContext) -> bool:
         """委托首页 → 底部「星协集会」tab → 星协集会卡片页（OCR 命中才点，等待+确认）。"""
@@ -963,7 +1072,8 @@ class CommissionActivityTask(Task):
                 ctx.snapshot("commission-open-fail")
             except Exception:  # noqa: BLE001
                 pass
-            return {"ok": False, "message": "打不开委托页（ESC 菜单 → 委托）"}
+            return {"ok": False,
+                    "message": f"打不开委托页（ESC 菜单 → 委托；已尝试 {self._open_hub_rounds} 轮 / {self._open_hub_clicks} 次点击）"}
         return {"ok": True, "message": "已进入委托首页"}
 
     def _run_crisis_phase(self, ctx: TaskContext) -> tuple[bool, str]:

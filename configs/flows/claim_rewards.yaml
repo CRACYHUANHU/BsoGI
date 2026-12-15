@@ -1,8 +1,9 @@
 # 领取邮件 + 活跃结算 —— Flow 流程
 #
-# 页面级步骤由 YAML 声明（ESC 菜单 → 邮件页 → 全部领取 → 活跃页 → 逐个领取 → 回主界面）；
-# 领取循环、奖励弹窗 OCR 关闭、点击后确认按钮消失等复杂逻辑在 claim_rewards.py 的 call 回调里。
-# 所有点击只认模板或 OCR 命中的中心；无坐标兜底（旧 (960,900) 已删除）。
+# 页面跳转声明在 YAML 里（打开菜单→打开邮件→邮件领取→打开活跃→活跃领取→回主界面），
+# 每一步的 expect 都由引擎等待；等待期间会先跑 interrupts（报刊/财经、奖励弹窗、月卡等）
+# 和通用兜底（popup_close → ESC → 空白），弹窗挡住也能继续。
+# 领取循环/奖励弹窗 OCR 关闭/按钮消失确认仍在 claim_rewards.py 的 call 回调里。
 name: claim_rewards
 description: ESC 菜单 → 邮件全部领取 → 活跃奖励逐个领取 → 回主界面
 done_message: 领取流程完成
@@ -20,15 +21,37 @@ steps:
     expect: {type: template, name: menu_btn_mail, threshold: 0.82}
     timeout: 4.0
 
-  - id: mail
+  - id: open_mail
     recognize: {type: template, name: menu_btn_mail, threshold: 0.82}
+    action: {type: click}
+    expect: {type: template, name: mail_claim_all, threshold: 0.82}
+    timeout: 6.0
+
+  - id: claim_mail
+    recognize: {type: template, name: mail_claim_all, threshold: 0.82}
     action: {type: call, name: claim_mail}
     expect: {type: template, name: menu_btn_mail, threshold: 0.82}
     timeout: 6.0
     stats_key: 邮件
 
-  - id: activity
-    recognize: {type: template, name: menu_btn_mail, threshold: 0.82}
+  - id: open_activity
+    recognize: {type: template, name: menu_btn_activity, threshold: 0.82}
+    action: {type: click}
+    expect:
+      type: any
+      of:
+        - {type: template, name: activity_page, threshold: 0.82}
+        - {type: ocr_text, keywords: ["日常活跃", "周常活跃"], region: [690, 8, 570, 76],
+           min_conf: 0.4}
+    timeout: 8.0
+
+  - id: claim_activity
+    recognize:
+      type: any
+      of:
+        - {type: template, name: activity_page, threshold: 0.82}
+        - {type: ocr_text, keywords: ["日常活跃", "周常活跃"], region: [690, 8, 570, 76],
+           min_conf: 0.4}
     action: {type: call, name: claim_activity}
     expect:
       type: any

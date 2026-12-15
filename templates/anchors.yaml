@@ -567,3 +567,13 @@ workshop_claim_basket:
   - 0.9
   - 1.0
   - 1.1
+menu_btn_commission_v2:
+  have: true
+  desc: 新 ESC 菜单右下「委托 Adventure」按钮（logs/frames/scheduler-commission-open-fail-015127.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.95
+  - 0.98
+  - 1.0
+  - 1.02
+  - 1.05

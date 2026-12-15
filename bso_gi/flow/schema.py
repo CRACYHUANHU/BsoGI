@@ -42,6 +42,8 @@
   ``{when: <recognize>, then: <action>, max_times?: int, log?: str}``（max_times=0 表示不限）
 - ``nudge``：expect 超时前先点空白再重试：``{enabled: bool, max_times: int, wait?: float}``
 - ``blank_point``：blank_click / nudge 用的安全空白点 ``[x, y]``（默认 [960,900]）
+- ``fallback``：目标持续找不到时的「关弹窗」兜底轮：``{enabled, after, max_times, timeout_add}``
+  （先试 popup_close 模板 → 点空白 → 按 ESC，成功后重试原目标）
 """
 from __future__ import annotations
 
@@ -218,6 +220,7 @@ class Flow:
     interrupts: list[Interrupt] = field(default_factory=list)
     nudge: dict[str, Any] = field(default_factory=dict)
     blank_point: tuple[int, int] = (960, 900)
+    fallback: dict[str, Any] = field(default_factory=dict)
 
     def step_map(self) -> dict[str, Step]:
         return {s.id: s for s in self.steps}
@@ -257,6 +260,7 @@ class Flow:
             "interrupts": [i.to_dict() for i in self.interrupts],
             "nudge": dict(self.nudge),
             "blank_point": list(self.blank_point),
+            "fallback": dict(self.fallback),
         }
 
 

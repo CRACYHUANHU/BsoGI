@@ -73,9 +73,12 @@ class FakeLog:
 class FakeInput:
     def __init__(self):
         self.events = []
+        self.on_key = None
 
     def key_press(self, vk, hold=0.03):
         self.events.append(("press", int(vk)))
+        if self.on_key is not None:
+            self.on_key(int(vk), hold)
 
     def type_text(self, text):
         self.events.append(("type", str(text)))
@@ -525,6 +528,147 @@ check("expect 超时 → [轻推] 点空白 (960,900) → 看到 target → 流�
       and any("[轻推] 页面没跳转，点空白处再试" in t for _, t in ctx.log.lines)
       and any("[确认] 点click_n_src → 看到模板 target" in t for _, t in ctx.log.lines),
       f"{res.verb} {res.message} clicks={ctx.clicks} logs={log_text(ctx)}")
+
+print("flow：通用兜底 ESC（未知弹窗挡住目标 → 按 ESC → 继续）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.positions["hidden_target"] = (200, 300)
+ctx._esc_hook_done = False
+
+
+def _key_hook(vk, hold):
+    if vk == 27 and not ctx._esc_hook_done:
+        ctx._esc_hook_done = True
+        ctx.visible.add("hidden_target")
+
+
+ctx.input.on_key = _key_hook
+flow = flow_from_dict({
+    "name": "t_fallback_esc",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "fallback": {"enabled": True, "after": 0.03, "max_times": 2,
+                 "esc_max": 2, "esc_total": 3, "timeout_add": 0.2},
+    "steps": [
+        {"id": "need_target", "recognize": {"type": "template", "name": "hidden_target"},
+         "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow)
+check("任意弹窗挡住目标 → 超时前 [兜底] 按 ESC 一次 → 弹窗消失 → 继续 done",
+      res.verb is Verb.DONE and ("press", 27) in ctx.input.events
+      and any("[兜底] 目标没出现，按 ESC 试关闭 (第1次)" in t for _, t in ctx.log.lines),
+      f"{res.verb} {res.message} events={ctx.input.events} logs={log_text(ctx)}")
+
+print("\nflow：通用兜底 ESC 次数用尽 → 仍找不到 → defer（不乱退）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.positions["never_target"] = (200, 300)
+flow = flow_from_dict({
+    "name": "t_fallback_esc_max",
+    "defaults": {"timeout": 0.35, "poll_interval": 0.01, "retry": 0},
+    "fallback": {"enabled": True, "after": 0.03, "max_times": 4,
+                 "esc_max": 2, "esc_total": 2, "timeout_add": 0.08},
+    "steps": [
+        {"id": "never", "recognize": {"type": "template", "name": "never_target"},
+         "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow)
+_presses = [e for e in ctx.input.events if e[0] == "press" and e[1] == 27]
+check("ESC 上限 2 次：只按 2 次 ESC（之后走空白/超时）→ defer",
+      res.verb is Verb.DEFER and len(_presses) == 2
+      and sum(1 for _, t in ctx.log.lines if "[兜底] 目标没出现，按 ESC 试关闭" in t) == 2,
+      f"{res.verb} {res.message} press27={len(_presses)} logs={log_text(ctx)}")
+
+print("\nflow：兜底轮 popup_close 模板命中 → 关掉后重试目标")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.add_template("popup_close", (1850, 80), 0.95)
+ctx.positions["after_close"] = (70, 80)
+
+
+def _hook_popup(x, y):
+    if (x, y) == (1850, 80):
+        ctx.visible.add("after_close")
+
+
+ctx.click_hook = _hook_popup
+flow = flow_from_dict({
+    "name": "t_fallback_tpl",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "fallback": {"enabled": True, "after": 0.03, "max_times": 2,
+                 "esc_max": 2, "esc_total": 2, "timeout_add": 0.2,
+                 "template": "popup_close"},
+    "steps": [
+        {"id": "after_close", "recognize": {"type": "template", "name": "after_close"},
+         "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow)
+check("目标没出现 → [兜底] 点到 popup_close (1850,80) → 再找到原目标 → done",
+      res.verb is Verb.DONE and ctx.clicks == [(1850, 80)]
+      and any("[兜底] 目标没出现，尝试关弹窗 → 点到 popup_close (1850,80)" in t
+              for _, t in ctx.log.lines),
+      f"{res.verb} {res.message} clicks={ctx.clicks} logs={log_text(ctx)}")
+
+print("\nflow：报刊/财经弹窗（今日集市行情/财报）挡住 activity_page 与 sell_page_orders")
+print("-" * 58)
+_newspaper = [FakeText("财报", (100, 100, 80, 30), 0.99),
+              FakeText("今日集市行情", (700, 300, 200, 34), 0.98),
+              FakeText("今日新闻", (980, 300, 140, 34), 0.98),
+              FakeText("明日预告", (1240, 300, 140, 34), 0.98)]
+# 从 home_base.yaml 读取已合并 _common 的 interrupts（含 newspaper_popup）
+_common_intr = [i.to_dict() for i in sample.interrupts]
+ctx = FakeFlowCtx()
+ctx.positions["activity_page"] = (900, 45)
+ctx.positions["sell_page_orders"] = (100, 1000)
+ctx.ocr_items = list(_newspaper)
+
+
+def _hook_news(x, y):
+    if (x, y) == (960, 900) and ctx.ocr_items:
+        ctx.ocr_items = []
+        if "activity_page" not in ctx.visible:
+            ctx.visible.add("activity_page")
+        else:
+            ctx.visible.add("sell_page_orders")
+
+
+ctx.click_hook = _hook_news
+
+
+def _show_news_again(c, step):
+    ctx.ocr_items = list(_newspaper)
+    ctx.visible.discard("sell_page_orders")
+    return True
+
+
+# 报刊弹窗里可能没有 popup_close 模板（实机未裁）→ close_popup 走 OCR X/空白
+ctx.positions["popup_close"] = (1850, 80)      # 但模板不 visible → 走空白
+flow = flow_from_dict({
+    "name": "t_newspaper",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "interrupts": _common_intr,
+    "steps": [
+        {"id": "activity", "recognize": {"type": "template", "name": "activity_page"},
+         "action": {"type": "none"}},
+        {"id": "again", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "show_again"}},
+        {"id": "sell_orders", "recognize": {"type": "template", "name": "sell_page_orders"},
+         "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow, callbacks={"show_again": _show_news_again})
+check("报刊/财经弹窗挡住 activity_page → interrupt 关掉 → 继续；再挡住 sell_page_orders → 再关掉 → done",
+      res.verb is Verb.DONE and (960, 900) in ctx.clicks
+      and sum(1 for _, t in ctx.log.lines if "[中断] 看到 报刊/财经弹窗" in t) == 2
+      and "activity_page" in ctx.visible and "sell_page_orders" in ctx.visible,
+      f"{res.verb} {res.message} clicks={ctx.clicks} logs={log_text(ctx)}")
+check("newspaper 中断在 _common 中配置 max_times=10 且关键词含今日集市行情/今日新闻/明日预告/财报",
+      any(i.id == "newspaper_popup" and i.max_times >= 10 for i in sample.interrupts)
+      and "今日集市行情" in open(os.path.join(flows_dir, "_common.yaml"), encoding="utf-8").read()
+      and "财报" in open(os.path.join(flows_dir, "_common.yaml"), encoding="utf-8").read(),
+      "common newspaper interrupt missing")
 
 print("\nflow：取消（cancel）/ 复用 TaskContext 状态")
 print("-" * 58)

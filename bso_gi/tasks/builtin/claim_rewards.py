@@ -178,20 +178,8 @@ class ClaimRewardsTask(Task):
             ctx.sleep(0.4)
         return False
 
-    def _cb_mail(self, ctx: TaskContext, step) -> dict:
-        m = self._find_button(ctx, MENU_ANCHOR)
-        if m is None:
-            return {"ok": False, "message": "ESC 菜单里找不到信封入口 menu_btn_mail"}
-        ctx.log.action("点菜单「邮件」")
-        ctx.click_match(m)
-        ctx.sleep(1.2)
-        if hasattr(ctx, "invalidate"):
-            ctx.invalidate()
-        if not self._wait_page(ctx, ("mail_claim_all",)):
-            get_actions().press(ctx, "escape")
-            ctx.sleep(0.8)
-            self._ensure_menu(ctx)
-            return {"ok": False, "message": "点信封后没进入邮件页（没看到 mail_claim_all）"}
+    def _cb_claim_mail(self, ctx: TaskContext, step) -> dict:
+        """已在邮件页（YAML 的 open_mail 已确认 mail_claim_all）：全部领取 + ESC 回菜单。"""
         n = self._claim_mail(ctx)
         self._claimed += n
         get_actions().press(ctx, "escape")
@@ -204,19 +192,8 @@ class ClaimRewardsTask(Task):
         return {"ok": True, "value": "已点全部领取" if n else "点击失败",
                 "message": f"邮件领取 {n} 次"}
 
-    def _cb_activity(self, ctx: TaskContext, step) -> dict:
-        m = self._find_button(ctx, "menu_btn_activity")
-        if m is None:
-            return {"ok": False, "message": "ESC 菜单里找不到活跃入口 menu_btn_activity"}
-        ctx.log.action("点菜单「活跃」")
-        ctx.click_match(m)
-        ctx.sleep(1.2)
-        if hasattr(ctx, "invalidate"):
-            ctx.invalidate()
-        if not self._wait_page(ctx, ("activity_page",)):
-            get_actions().press(ctx, "escape")
-            ctx.sleep(0.8)
-            return {"ok": False, "message": "点活跃入口后没进入活跃页（没看到 activity_page）"}
+    def _cb_claim_activity(self, ctx: TaskContext, step) -> dict:
+        """已在活跃页（YAML 的 open_activity 已确认）：逐个领取 → ESC → 回主界面。"""
         n = self._claim_loop(ctx, ["activity_claim"], "活跃")
         self._claimed += n
         get_actions().press(ctx, "escape")
@@ -253,9 +230,9 @@ class ClaimRewardsTask(Task):
             return TaskResult.defer(600, f"加载领取流程失败: {e}")
         res = run_flow(ctx, flow, callbacks={
             "ensure_menu": self._cb_ensure_menu,
-            "claim_mail": self._cb_mail,
-            "claim_mail_flow": self._cb_mail,   # 兼容旧 YAML 名称
-            "claim_activity": self._cb_activity,
+            "claim_mail": self._cb_claim_mail,
+            "claim_mail_flow": self._cb_claim_mail,   # 兼容旧 YAML 名称
+            "claim_activity": self._cb_claim_activity,
         })
         if res.verb.value != "done":
             if ctx.should_stop():

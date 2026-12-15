@@ -196,6 +196,7 @@ class FlowRunner:
         # 每轮流程运行重置：interrupt 处理次数 / nudge 次数 / 单帧 OCR 缓存
         self._interrupt_counts: dict[int, int] = {}
         self._nudges_used = 0
+        self._fallback_esc_used = 0
         self._ocr_frame_ref: Any = None
         self._ocr_cache: dict[tuple[Any, ...], list[Any]] = {}
 
@@ -401,6 +402,8 @@ class FlowRunner:
         t = str(act.get("type") or "").strip().lower()
         if t in ("blank_click", "click_blank"):
             return "点空白处关闭"
+        if t == "close_popup":
+            return "关弹窗（popup_close 模板 → OCR X → 点空白）"
         if t == "click":
             if act.get("template"):
                 return f"点模板 {act['template']}"
@@ -457,13 +460,80 @@ class FlowRunner:
             return True
         return False
 
+    def _fallback_try(self, ctx: Any, cfg: Mapping[str, Any], esc_in_wait: int) -> str:
+        """目标一直没出现时的兜底轮：popup_close 模板 → ESC → 点空白。返回做了什么。"""
+        template = str(cfg.get("template") or "popup_close")
+        spec: dict[str, Any] = {
+            "type": "template", "name": template,
+            "threshold": float(cfg.get("threshold", 0.82)),
+        }
+        if cfg.get("region") is not None:
+            spec["region"] = cfg["region"]
+        frame = _fresh_frame(ctx)
+        hit = self._recognize(ctx, spec, frame)
+        if hit.ok and hit.center is not None:
+            x, y = hit.center
+            self._log(ctx, "action",
+                      "[兜底] 目标没出现，尝试关弹窗 → 点到 %s (%d,%d)", template, x, y)
+            try:
+                ctx.click(x, y)
+            except Exception as e:  # noqa: BLE001
+                self._log(ctx, "warn", "[兜底] 点 %s 失败: %s", template, e)
+                return "click_failed"
+            try:
+                ctx.sleep(float(cfg.get("wait", self.flow.nudge.get("wait", 0.3)) or 0.3))
+            except Exception:  # noqa: BLE001
+                pass
+            _safe_invalidate(ctx)
+            return "template"
+        esc_max = int(cfg.get("esc_max", 2) or 0)
+        esc_total = int(cfg.get("esc_total", 4) or 0)
+        if esc_in_wait < esc_max and self._fallback_esc_used < esc_total:
+            self._fallback_esc_used += 1
+            n = self._fallback_esc_used
+            self._log(ctx, "action", "[兜底] 目标没出现，按 ESC 试关闭 (第%d次)", n)
+            try:
+                from ..tasks.builtin import get_actions
+                get_actions().press(ctx, "escape")
+            except Exception as e:  # noqa: BLE001
+                self._log(ctx, "warn", "[兜底] 按 ESC 失败: %s", e)
+                return "esc_failed"
+            try:
+                ctx.sleep(float(cfg.get("wait", 0.3) or 0.3))
+            except Exception:  # noqa: BLE001
+                pass
+            _safe_invalidate(ctx)
+            return "esc"
+        # ESC 次数用尽仍未关掉：点空白处再试（nudge 语义）
+        x, y = self._blank_xy(ctx, cfg)
+        self._log(ctx, "action", "[兜底] 目标没出现，尝试点空白处 (%d,%d)", x, y)
+        try:
+            ctx.click(x, y)
+        except Exception as e:  # noqa: BLE001
+            self._log(ctx, "warn", "[兜底] 点空白处失败: %s", e)
+            return "blank_failed"
+        try:
+            ctx.sleep(float(cfg.get("wait", 0.3) or 0.3))
+        except Exception:  # noqa: BLE001
+            pass
+        _safe_invalidate(ctx)
+        return "blank"
+
     # ── 轮询识别 ──────────────────────────────────────────────────────────
     def _wait_recognize(self, ctx: Any, spec: Mapping[str, Any], timeout: float,
                         poll: float, *, step_id: str) -> Hit:
         timeout = max(0.0, float(timeout))
         poll = max(0.01, float(poll))
-        deadline = time.time() + timeout
+        start = time.time()
+        deadline = start + timeout
         desc = describe(spec)
+        fb_cfg = getattr(self.flow, "fallback", {}) or {}
+        fb_enabled = bool(fb_cfg.get("enabled", False))
+        fb_after = max(0.05, float(fb_cfg.get("after", 4.5) or 4.5))
+        fb_max = max(0, int(fb_cfg.get("max_times", 0) or 0))
+        fb_events = 0
+        esc_in_wait = 0
+        next_fb_at = start + fb_after
         first_logged = False
         last_log = 0.0
         while True:
@@ -473,6 +543,7 @@ class FlowRunner:
             # 1) 每轮先检查中断弹窗：命中 → 处理 → 重新抓帧继续等原目标（并重置超时）
             if self._check_interrupts(ctx, frame, step_id):
                 deadline = time.time() + timeout
+                next_fb_at = time.time() + fb_after
                 ctx.sleep(min(poll, 0.2))
                 continue
             # 2) 再判原识别目标
@@ -480,6 +551,19 @@ class FlowRunner:
             if hit.ok:
                 return hit
             now = time.time()
+            # 3) 目标一直没出现 → 兜底轮（popup_close 模板 → ESC → 点空白），关弹窗后重试原目标
+            if fb_enabled and fb_events < fb_max and now >= next_fb_at:
+                fb_events += 1
+                what = self._fallback_try(ctx, fb_cfg, esc_in_wait)
+                if what == "esc":
+                    esc_in_wait += 1
+                extend = max(fb_after, float(fb_cfg.get("timeout_add", 0) or 0))
+                deadline = max(deadline, time.time() + extend)
+                next_fb_at = time.time() + fb_after
+                if what in ("esc_failed", "click_failed", "blank_failed"):
+                    # 动作失败也继续等，但避免立刻死循环（next_fb_at 已推后）
+                    pass
+                continue
             if now >= deadline:
                 return Hit.miss(hit.desc or desc)
             if (not first_logged) or (now - last_log >= MISS_LOG_INTERVAL):
@@ -508,6 +592,8 @@ class FlowRunner:
                 pass
             _safe_invalidate(ctx)
             return ActionOutcome(True, f"点击空白处 ({x},{y})")
+        if typ == "close_popup":
+            return self._do_close_popup(ctx, act)
         if typ == "click":
             return self._do_click(ctx, act, hit)
         if typ == "key":
@@ -546,6 +632,66 @@ class FlowRunner:
         if typ == "call":
             return self._do_call(ctx, step, act)
         return ActionOutcome(False, f"未知动作类型: {typ}")
+
+    def _do_close_popup(self, ctx: Any, act: Mapping[str, Any]) -> ActionOutcome:
+        """关弹窗：popup_close 模板 → OCR 右上角 X → 点空白处（都不写死坐标）。"""
+        template = str(act.get("template") or "popup_close")
+        spec: dict[str, Any] = {
+            "type": "template", "name": template,
+            "threshold": float(act.get("threshold", 0.82)),
+        }
+        if act.get("region") is not None:
+            spec["region"] = act["region"]
+        hit = self._recognize(ctx, spec, _fresh_frame(ctx))
+        if hit.ok and hit.center is not None:
+            x, y = hit.center
+            self._log(ctx, "action", "[流] 关闭弹窗：点模板 %s (%d,%d)", template, x, y)
+            try:
+                ctx.click(x, y)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点击弹窗关闭模板失败: {e}")
+            try:
+                ctx.sleep(float(act.get("wait", 0.3) or 0.3))
+            except Exception:  # noqa: BLE001
+                pass
+            _safe_invalidate(ctx)
+            return ActionOutcome(True, f"关闭弹窗（模板 {template}）")
+        # OCR 找右上角 X / ×
+        xspec: dict[str, Any] = {
+            "type": "ocr_text",
+            "keywords": list(act.get("ocr_x", ["X", "×", "✕", "╳"])),
+            "min_conf": float(act.get("ocr_x_min_conf", 0.35)),
+        }
+        if act.get("ocr_x_region") is not None:
+            xspec["region"] = act["ocr_x_region"]
+        hit = self._recognize(ctx, xspec, _fresh_frame(ctx))
+        if hit.ok and hit.center is not None:
+            x, y = hit.center
+            self._log(ctx, "action", "[流] 关闭弹窗：点 OCR「%s」(%d,%d)",
+                      hit.text or "X", x, y)
+            try:
+                ctx.click(x, y)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点击 OCR X 失败: {e}")
+            try:
+                ctx.sleep(float(act.get("wait", 0.3) or 0.3))
+            except Exception:  # noqa: BLE001
+                pass
+            _safe_invalidate(ctx)
+            return ActionOutcome(True, f"关闭弹窗（OCR {hit.text or 'X'}）")
+        # 最后兜底：点空白处
+        x, y = self._blank_xy(ctx, act)
+        self._log(ctx, "action", "[流] 关闭弹窗：没找到模板/OCR X，点空白处 (%d,%d)", x, y)
+        try:
+            ctx.click(x, y)
+        except Exception as e:  # noqa: BLE001
+            return ActionOutcome(False, f"点击空白处失败: {e}")
+        try:
+            ctx.sleep(float(act.get("wait", 0.3) or 0.3))
+        except Exception:  # noqa: BLE001
+            pass
+        _safe_invalidate(ctx)
+        return ActionOutcome(True, "关闭弹窗（点空白处）")
 
     def _do_click(self, ctx: Any, act: Mapping[str, Any], hit: Hit) -> ActionOutcome:
         center: Optional[tuple[int, int]] = None
@@ -737,6 +883,7 @@ class FlowRunner:
         flow = self.flow
         self._interrupt_counts = {}
         self._nudges_used = 0
+        self._fallback_esc_used = 0
         self._ocr_frame_ref = None
         self._ocr_cache = {}
         steps: Sequence[Any] = list(flow.steps)

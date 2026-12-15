@@ -28,6 +28,9 @@ def flow_from_dict(data: Mapping[str, Any], *, source: str = "") -> Flow:
     nudge = data.get("nudge") or {}
     if not isinstance(nudge, Mapping):
         nudge = {}
+    fallback = data.get("fallback") or {}
+    if not isinstance(fallback, Mapping):
+        fallback = {}
     bp = data.get("blank_point")
     try:
         blank_point = (int(bp[0]), int(bp[1])) if bp is not None else (960, 900)
@@ -45,6 +48,7 @@ def flow_from_dict(data: Mapping[str, Any], *, source: str = "") -> Flow:
         interrupts=interrupts,
         nudge=dict(nudge),
         blank_point=blank_point,
+        fallback=dict(fallback),
     )
     flow.validate()
     return flow
@@ -87,6 +91,8 @@ def _merge_common(data: Mapping[str, Any], common: Mapping[str, Any]) -> dict[st
         out["blank_point"] = common["blank_point"]
     if "nudge" not in out and "nudge" in common:
         out["nudge"] = dict(common["nudge"] or {})
+    if "fallback" not in out and "fallback" in common:
+        out["fallback"] = dict(common["fallback"] or {})
     flow_intr = list(out.get("interrupts") or [])
     seen_ids = {str(i.get("id")) for i in flow_intr
                 if isinstance(i, Mapping) and i.get("id")}
