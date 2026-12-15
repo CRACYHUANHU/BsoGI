@@ -212,25 +212,27 @@ def _find_start_game_button(img: Any, ocr_results: Any) -> tuple[int, int, str]:
 
 
 def _click_launcher_button(input_factory: Callable[[int, str], Any], api: Any,
-                           hwnd: int, cx: int, cy: int, sleeper: Callable[[float], None]) -> None:
-    """点启动器的「启动游戏」：先 postmessage（不抢鼠标），不行退 sendinput。"""
-    clicked = False
-    try:
-        with input_factory(hwnd, "postmessage") as ctrl:
-            ctrl.click(cx, cy)
-        clicked = True
-    except Exception:  # noqa: BLE001
-        clicked = False
-    if not clicked:
+                           hwnd: int, cx: int, cy: int, sleeper: Callable[[float], None],
+                           force_sendinput: bool = False) -> str:
+    """点启动器的「启动游戏」：默认先 postmessage（不抢鼠标）；force_sendinput=True 直接真实鼠标。
+    返回实际用的方式：'postmessage' / 'sendinput'。"""
+    if not force_sendinput:
         try:
-            api.try_set_foreground(hwnd)
+            with input_factory(hwnd, "postmessage") as ctrl:
+                ctrl.click(cx, cy)
+            return "postmessage"
         except Exception:  # noqa: BLE001
             pass
-        sleeper(0.5)
-        with input_factory(hwnd, "sendinput") as ctrl:
-            ctrl.move_to(cx, cy)
-            sleeper(0.3)
-            ctrl.click(cx, cy)
+    try:
+        api.try_set_foreground(hwnd)
+    except Exception:  # noqa: BLE001
+        pass
+    sleeper(0.5)
+    with input_factory(hwnd, "sendinput") as ctrl:
+        ctrl.move_to(cx, cy)
+        sleeper(0.3)
+        ctrl.click(cx, cy)
+    return "sendinput"
 
 
 def _click_start_journey(
@@ -424,18 +426,29 @@ def launch_game(
     cx, cy, step_text = _find_start_game_button(img, ocr_results)
     add(step_text)
     try:
-        _click_launcher_button(input_factory_fn, api_obj, hwnd, cx, cy, sleeper)
+        clicked_mode = _click_launcher_button(input_factory_fn, api_obj, hwnd, cx, cy, sleeper)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"点「启动游戏」失败: {e}", "steps": steps}
     add(f"点了 ({cx},{cy})")
 
-    # 等游戏窗口
+    # 等游戏窗口；postmessage 点了 6 秒没反应 → 换真实鼠标(sendinput)再点一次
+    # （B服 1.0.2.3 的 Electron 启动器不认窗口消息）
     game_w = None
+    tried_sendinput = (clicked_mode == "sendinput")
+    retry_at = mono() + 6.0
     while mono() < deadline:
         sleeper(0.5)
         game_w = find_win()
         if game_w is not None:
             break
+        if not tried_sendinput and mono() >= retry_at:
+            tried_sendinput = True
+            try:
+                _click_launcher_button(input_factory_fn, api_obj, hwnd, cx, cy, sleeper,
+                                       force_sendinput=True)
+                add("窗口消息点击没反应 → 已用真实鼠标重点一次")
+            except Exception as e:  # noqa: BLE001
+                add(f"真实鼠标重点失败: {e}")
     if game_w is None:
         return {"ok": False, "error": "等不到游戏窗口", "steps": steps}
     add(f"游戏窗口就绪 0x{int(game_w.hwnd):X} {game_w.client_size}")
