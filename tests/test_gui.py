@@ -97,6 +97,7 @@ root.destroy()
 print("\n配置界面（临时 configs）")
 import shutil
 import tempfile
+import time
 
 try:
     import yaml
@@ -121,6 +122,30 @@ with open(os.path.join(tmp_cfg, "triggers.yaml"), "w", encoding="utf-8") as _f:
              "    enable: true\n")
 with open(os.path.join(tmp_cfg, "triggers_hotkey.yaml"), "w", encoding="utf-8") as _f:
     _f.write("triggers:\n  test_hotkey_claim:\n    label: 测试热键领取\n    switch: false\n")
+with open(os.path.join(tmp_cfg, "app.yaml"), "w", encoding="utf-8") as _f:
+    _f.write(
+        "capture:\n"
+        "  backend: dxgi\n"
+        "  trigger_interval_ms: 80\n"
+        "input:\n"
+        "  backend: sendinput\n"
+        "window:\n"
+        "  title_keywords:\n"
+        "  - 蓝色星原\n"
+        "  hwnd: 0\n"
+        "launch:\n"
+        "  path: 'F:\\TestGame'\n"
+        "  args: '-popupwindow -screen-width 1280 -screen-height 720'\n"
+        "  auto_enter: false\n"
+        "  start_with_bot: false\n"
+        "notify:\n"
+        "  enabled: true\n"
+        "hotkey:\n"
+        "  enabled: true\n"
+        "  start: ctrl+alt+f1\n"
+        "  stop: ctrl+alt+f2\n"
+        "  pause: ctrl+alt+f3\n"
+        "  screenshot: ctrl+alt+f4\n")
 
 root2 = tk.Tk()
 root2.withdraw()
@@ -137,6 +162,116 @@ except Exception as _e:  # noqa: BLE001
     _ok_switch = False
     print(f"        切换异常: {_e}")
 check("新页面切换不抛异常", _ok_switch)
+
+# ── 启动页：截图器设置 / 窗口选择 / 启动参数 / 启动开关 ─────────────────
+print("\n启动页设置")
+check("启动页有截图器设置与窗口选择控件",
+      all(hasattr(app2, _a) for _a in (
+          "var_capture_mode", "cb_capture_mode", "var_trigger_ms", "ent_trigger_ms",
+          "btn_test_capture", "btn_select_window", "lbl_selected_window", "lbl_capture_result")))
+check("截屏模式从 app.yaml 读出来（DXGI）",
+      app2.var_capture_mode.get() == "DXGI", app2.var_capture_mode.get())
+check("触发器间隔从 app.yaml 读出来（80）",
+      app2.var_trigger_ms.get() == "80", app2.var_trigger_ms.get())
+check("启动页有游戏安装位置 / 启动参数 / 自动进入游戏 / 同时启动游戏(置灰)",
+      all(hasattr(app2, _a) for _a in (
+          "ent_game", "ent_launch_args", "var_launch_args", "var_auto_enter",
+          "var_start_with_bot", "chk_start_with_bot")))
+check("游戏安装位置从 app.yaml launch.path 预填",
+      app2.ent_game.get() == r"F:\TestGame", app2.ent_game.get())
+check("启动参数从 app.yaml launch.args 预填",
+      app2.var_launch_args.get() == "-popupwindow -screen-width 1280 -screen-height 720",
+      app2.var_launch_args.get())
+check("自动进入游戏从 app.yaml 读（false）", app2.var_auto_enter.get() is False)
+check("同时启动游戏开关置灰（无效）",
+      str(app2.chk_start_with_bot.cget("state")) == "disabled")
+
+app2.var_capture_mode.set("BitBlt")
+app2._on_capture_mode_change()
+_cfg = gui_tk.load_app_cfg(tmp_cfg)
+check("截屏模式写回 app.yaml capture.backend=bitblt（其它字段保留）",
+      (_cfg.get("capture") or {}).get("backend") == "bitblt"
+      and (_cfg.get("capture") or {}).get("trigger_interval_ms") == 80
+      and (_cfg.get("input") or {}).get("backend") == "sendinput", str(_cfg.get("capture")))
+app2.var_trigger_ms.set("120")
+app2._on_trigger_ms_change()
+_cfg = gui_tk.load_app_cfg(tmp_cfg)
+check("触发器间隔写回 app.yaml capture.trigger_interval_ms",
+      (_cfg.get("capture") or {}).get("trigger_interval_ms") == 120)
+app2.var_trigger_ms.set("abc")
+_bad_ms = app2._on_trigger_ms_change()
+check("非法触发器间隔被拒绝并恢复",
+      _bad_ms is False and app2.var_trigger_ms.get() == "120", app2.var_trigger_ms.get())
+
+app2.var_launch_args.set("-gui-test-arg")
+app2._save_launch_args()
+_cfg = gui_tk.load_app_cfg(tmp_cfg)
+check("启动参数写回 app.yaml launch.args",
+      (_cfg.get("launch") or {}).get("args") == "-gui-test-arg", str(_cfg.get("launch")))
+app2.var_auto_enter.set(True)
+app2._save_launch_flags()
+_cfg = gui_tk.load_app_cfg(tmp_cfg)
+check("自动进入游戏开关写回 app.yaml launch.auto_enter",
+      (_cfg.get("launch") or {}).get("auto_enter") is True)
+
+from types import SimpleNamespace
+_fake_win = SimpleNamespace(hwnd=0x1234, title="GUI测试窗口", exe_name="AzurPromilia.exe",
+                            client_size=(1920, 1080))
+_ok_sel = app2._select_window(_fake_win)
+_cfg = gui_tk.load_app_cfg(tmp_cfg)
+_win = _cfg.get("window") or {}
+check("选择窗口写回 window.hwnd + window.title_keywords",
+      _ok_sel and _win.get("hwnd") == 0x1234 and _win.get("title_keywords") == ["GUI测试窗口"],
+      str(_win))
+check("目标窗口标签更新为手动", "手动" in app2.lbl_selected_window.cget("text"),
+      app2.lbl_selected_window.cget("text"))
+
+_res_txt = app2._apply_capture_result({"ok": True, "w": 1920, "h": 1080, "ms": 42.5, "backend": "dxgi"})
+check("抓图测试结果显示尺寸 / 耗时",
+      "1920x1080" in _res_txt and "42.5" in _res_txt
+      and app2.lbl_capture_result.cget("text") == _res_txt, _res_txt)
+_err = app2._capture_test_sync(None, "auto")
+check("没有窗口时抓图测试返回错误不崩",
+      _err.get("ok") is False and bool(_err.get("error")), str(_err))
+
+# ── 设置页：通知 / 快捷键 ─────────────────────────────────────────────
+print("\n设置页：通知 / 快捷键")
+check("通知开关从 app.yaml 读（true）", app2.var_notify_enabled.get() is True)
+check("快捷键从 app.yaml 读出来",
+      (app2.var_hk_start.get(), app2.var_hk_stop.get(),
+       app2.var_hk_pause.get(), app2.var_hk_screenshot.get())
+      == ("ctrl+alt+f1", "ctrl+alt+f2", "ctrl+alt+f3", "ctrl+alt+f4"),
+      str((app2.var_hk_start.get(), app2.var_hk_stop.get())))
+check("通知提示文字控件存在", hasattr(app2, "chk_notify"))
+_ok_notify = app2._notify("测试通知内容")
+check("通知开启时写一条运行日志",
+      _ok_notify is True and any("通知：测试通知内容" in str(x) for x in list(app2.log_q.queue)))
+app2.var_notify_enabled.set(False)
+app2._save_notify_setting()
+_cfg = gui_tk.load_app_cfg(tmp_cfg)
+check("通知开关写回 app.yaml notify.enabled=False",
+      (_cfg.get("notify") or {}).get("enabled") is False)
+check("通知关闭时 _notify 不输出", app2._notify("不应出现") is False)
+
+app2.var_hk_start.set("ctrl+alt+shift+1")
+app2.var_hk_stop.set("ctrl+alt+shift+2")
+app2.var_hk_pause.set("ctrl+alt+shift+3")
+app2.var_hk_screenshot.set("ctrl+alt+shift+4")
+_ok_hk = app2._save_hotkeys()
+_cfg = gui_tk.load_app_cfg(tmp_cfg)
+_hk = _cfg.get("hotkey") or {}
+check("快捷键写回 app.yaml hotkey.start/stop/pause/screenshot",
+      _ok_hk and _hk.get("start") == "ctrl+alt+shift+1"
+      and _hk.get("stop") == "ctrl+alt+shift+2"
+      and _hk.get("pause") == "ctrl+alt+shift+3"
+      and _hk.get("screenshot") == "ctrl+alt+shift+4", str(_hk))
+check("首页热键条跟着更新",
+      "ctrl+alt+shift+1" in app2.lbl_hotkey_strip.cget("text"),
+      app2.lbl_hotkey_strip.cget("text"))
+app2.var_hk_start.set("")
+_empty_hk = app2._save_hotkeys()
+check("空快捷键被拒绝", _empty_hk is False)
+app2.var_hk_start.set("ctrl+alt+shift+1")
 
 # ── 一条龙：左栏任务列表 ─────────────────────────────────────────────
 order = list(app2._pipe_cfg().get("order", []))
@@ -401,6 +536,78 @@ app2._refresh_triggers()
 root2.update_idletasks()
 check("刷新后触发器状态跟着变",
       any(e["name"] == "test_claim_rewards" and e["enabled"] for e in app2._trigger_entries))
+
+# ── 实时触发：触发器增删改 + 轮询执行器启停 ───────────────────────────
+print("\n触发器增删改 / 执行器")
+app2._trigger_clear_form()
+app2.var_trg_name.set("测试状态触发")
+app2.var_trg_type.set("画面状态")
+app2.var_trg_interval.set("5")
+app2.var_trg_state.set("main_hud")
+app2._set_trigger_task_choice("claim_rewards")
+_ok_tsave = app2._trigger_save()
+_items = gui_tk.load_trigger_items(tmp_cfg)
+_it = next((it for it in _items if it.get("name") == "测试状态触发"), {})
+check("新增触发器写回 configs/triggers.yaml（名称/类型/间隔/状态/动作）",
+      _ok_tsave and _it.get("type") == "state" and _it.get("interval") == 5
+      and _it.get("state") == "main_hud" and _it.get("task") == "claim_rewards"
+      and _it.get("enabled") is False, str(_it))
+
+app2._trigger_clear_form()
+app2.var_trg_name.set("测试状态触发")
+app2.var_trg_interval.set("5")
+app2._set_trigger_task_choice("claim_rewards")
+_dup = app2._trigger_save()
+check("触发器重名被拒绝",
+      _dup is False and sum(1 for it in gui_tk.load_trigger_items(tmp_cfg)
+                            if it.get("name") == "测试状态触发") == 1)
+
+_ok_edit = app2._trigger_edit("测试状态触发")
+check("编辑触发器回填表单",
+      _ok_edit and app2.var_trg_name.get() == "测试状态触发"
+      and app2.var_trg_type.get() == "画面状态"
+      and app2.var_trg_interval.get() == "5"
+      and app2.var_trg_state.get() == "main_hud", app2.var_trg_name.get())
+app2.var_trg_interval.set("7")
+app2.var_trg_type.set("定时 / 总是")
+app2._set_trigger_task_choice("self_check")
+_ok_tsave2 = app2._trigger_save()
+_it = next((it for it in gui_tk.load_trigger_items(tmp_cfg)
+            if it.get("name") == "测试状态触发"), {})
+check("编辑触发器写回（类型 / 间隔 / 动作）",
+      _ok_tsave2 and _it.get("type") == "always" and _it.get("interval") == 7
+      and _it.get("task") == "self_check", str(_it))
+
+app2._refresh_triggers()
+root2.update_idletasks()
+_rows = [r["entry"] for r in app2._trigger_rows]
+check("触发器列表包含新增条目且默认关闭",
+      any(e.get("name") == "测试状态触发" and not e.get("enabled") for e in _rows),
+      str([(e.get("name"), e.get("enabled")) for e in _rows]))
+
+_ok_del = app2._trigger_delete("测试状态触发")
+check("删除触发器写回 configs/triggers.yaml",
+      _ok_del and not any(it.get("name") == "测试状态触发"
+                          for it in gui_tk.load_trigger_items(tmp_cfg)))
+
+# 执行器启停：先把所有触发器关掉，避免测试中真的去抓游戏画面
+for _e in list(app2._trigger_entries):
+    app2._set_trigger_enabled(_e, False)
+app2._refresh_triggers()
+root2.update_idletasks()
+app2.var_trigger_running.set(True)
+app2._toggle_trigger_executor()
+root2.update_idletasks()
+check("实时触发执行器能启动（开关控制）",
+      app2._trigger_thread is not None and app2._trigger_thread.is_alive()
+      and "运行中" in app2.lbl_trigger_status.cget("text"),
+      app2.lbl_trigger_status.cget("text"))
+time.sleep(0.2)
+app2.var_trigger_running.set(False)
+app2._toggle_trigger_executor()
+check("实时触发执行器能停止",
+      app2._trigger_thread is None and "未启动" in app2.lbl_trigger_status.cget("text"),
+      app2.lbl_trigger_status.cget("text"))
 root2.destroy()
 
 # ── 空配置目录：自动建 onedragon.yaml / triggers.yaml ─────────────────
@@ -432,6 +639,11 @@ _real_trig = os.path.join(ROOT, "configs", "triggers.yaml")
 _txt = open(_real_trig, encoding="utf-8").read() if os.path.exists(_real_trig) else ""
 check("测试没往真实 triggers.yaml 写测试触发器", "test_claim_rewards" not in _txt
       and "test_hotkey_claim" not in _txt)
+_real_app = os.path.join(ROOT, "configs", "app.yaml")
+_real_app_txt = open(_real_app, encoding="utf-8").read() if os.path.exists(_real_app) else ""
+check("测试没往真实 app.yaml 写测试设置",
+      "gui-test-arg" not in _real_app_txt and "ctrl+alt+shift+" not in _real_app_txt
+      and "GUI测试窗口" not in _real_app_txt)
 
 shutil.rmtree(tmp_cfg, ignore_errors=True)
 shutil.rmtree(tmp_empty, ignore_errors=True)
