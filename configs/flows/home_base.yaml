@@ -6,7 +6,7 @@ defer_seconds: 600
 defaults:
   timeout: 8.0
   poll_interval: 0.5
-  retry: 2
+  retry: 0
 steps:
 - id: enter_hub
   recognize:
@@ -27,7 +27,7 @@ steps:
       threshold: 0.82
       optional: true
   timeout: 30.0
-  retry: 2
+  retry: 0
   stats_key: 家园中枢
 - id: basket1
   recognize:
@@ -103,7 +103,7 @@ steps:
   action:
     type: none
   timeout: 15.0
-  retry: 2
+  retry: 0
 - id: basket2
   recognize:
     type: template
@@ -178,7 +178,7 @@ steps:
   action:
     type: none
   timeout: 15.0
-  retry: 2
+  retry: 0
 - id: sell
   recognize:
     type: any
@@ -298,7 +298,7 @@ steps:
       threshold: 0.82
       optional: true
   timeout: 30.0
-  retry: 2
+  retry: 0
   stats_key: 订单看板
 - id: farm
   recognize:

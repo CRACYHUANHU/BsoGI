@@ -6,7 +6,7 @@ defer_seconds: 1800
 defaults:
   timeout: 4.0
   poll_interval: 0.4
-  retry: 2
+  retry: 0
 steps:
 - id: open_activity
   recognize:
@@ -41,7 +41,7 @@ steps:
       - 76
       optional: true
   timeout: 30.0
-  retry: 2
+  retry: 0
 - id: daily_claims
   recognize:
     type: any
@@ -99,7 +99,7 @@ steps:
       - 76
       optional: true
   stats_key: daily
-  retry: 2
+  retry: 0
 - id: daily_boxes
   recognize:
     type: any
@@ -157,7 +157,7 @@ steps:
       - 76
       optional: true
   stats_key: daily_boxes
-  retry: 2
+  retry: 0
 - id: weekly_tab
   recognize:
     type: any
@@ -197,7 +197,7 @@ steps:
       - 周常活跃
       - 周常活
       min_conf: 0.3
-  retry: 2
+  retry: 0
 - id: weekly_claims
   recognize:
     type: any
@@ -238,7 +238,7 @@ steps:
       - 周常活
       min_conf: 0.3
   stats_key: weekly
-  retry: 2
+  retry: 0
 - id: weekly_boxes
   recognize:
     type: any
@@ -270,7 +270,7 @@ steps:
       - 周常活
       min_conf: 0.3
   stats_key: weekly_boxes
-  retry: 2
+  retry: 0
 - id: close_page
   recognize:
     type: always
@@ -278,4 +278,4 @@ steps:
     type: call
     name: close_page
   stats_key: closed
-  retry: 2
+  retry: 0

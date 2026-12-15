@@ -6,7 +6,7 @@ defer_seconds: 1800
 defaults:
   timeout: 20.0
   poll_interval: 0.4
-  retry: 2
+  retry: 0
 steps:
 - id: open_menu
   recognize:
@@ -28,7 +28,7 @@ steps:
       threshold: 0.82
       optional: true
   timeout: 15.0
-  retry: 2
+  retry: 0
 - id: open_mail
   recognize:
     type: template
@@ -95,4 +95,4 @@ steps:
       optional: true
   timeout: 20.0
   stats_key: 邮件
-  retry: 2
+  retry: 0

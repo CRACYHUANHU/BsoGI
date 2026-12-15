@@ -538,6 +538,12 @@ class CommissionCtx:
         r = tuple(region)
         s = self.state
         if r == (0, 0, 1920, 1080):
+            if s == "giveup_dialog":
+                confirm_text = "确 认" if self.giveup_spaced_confirm else "确认"
+                return [FakeText("提示", (900, 300, 80, 30)),
+                        FakeText("是否放弃领取奖励并结算？", (700, 380, 440, 44)),
+                        FakeText("取消", (760, 488, 60, 24)),
+                        FakeText(confirm_text, (940, 488, 60, 24))]
             out = []
             for reg in (ca.HUB_TITLE_REGION, ca.BOTTOM_TAB_REGION, ca.CRISIS_TITLE_REGION,
                         ca.WORLD_REGION, ca.PVP_TABS_REGION):
@@ -684,9 +690,9 @@ class MergedCtx(CommissionCtx):
         return super().find(name, **kw)
 
     def read_text(self, region, min_conf=0.4):
-        if self.act.page_open and tuple(region) in (
+        if self.act.page_open and (tuple(region) == (0, 0, 1920, 1080) or tuple(region) in (
                 TAB_REGION, REWARD_REGION, MILESTONE_REGION, ACTIVITY_VALUE_REGION,
-                CLAIM_TEXT_REGION):
+                CLAIM_TEXT_REGION)):
             return self.act.read_text(region, min_conf)
         return super().read_text(region, min_conf)
 

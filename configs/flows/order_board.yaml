@@ -6,7 +6,7 @@ defer_seconds: 120
 defaults:
   timeout: 4.0
   poll_interval: 0.4
-  retry: 2
+  retry: 0
 steps:
 - id: ensure_board
   recognize:
@@ -30,7 +30,7 @@ steps:
       threshold: 0.82
       optional: true
   timeout: 30.0
-  retry: 2
+  retry: 0
 - id: process_orders
   recognize:
     type: any
@@ -66,4 +66,4 @@ steps:
       threshold: 0.82
       optional: true
   timeout: 30.0
-  retry: 2
+  retry: 0
