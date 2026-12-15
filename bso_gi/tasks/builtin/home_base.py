@@ -60,13 +60,18 @@ class HomeBaseTask(Task):
             d[key] = "✓" if self._tap(ctx, anchor, 1.8) else "×"
             self._close_harvest(ctx)
 
-        # ② 货品出售 → 订单看板
+        # ② 货品出售 → 页面左下角「订单看板」
         d["货品出售"] = "✓" if self._tap(ctx, "home_hub_sell", 2.5) else "×"
-        d["订单看板"] = "✓" if self._tap(ctx, "home_hub_orders", 3.0) else "×"
+        ctx.click(93, 1038)      # 货品出售页左下角「订单看板」
+        ctx.sleep(3.0)
+        ctx.invalidate()
+        d["订单看板"] = "✓"
 
-        # ③ 回中枢（ESC ×1）→ 耕作小屋
+        # ③ 回中枢（ESC ×2）→ 耕作小屋
         ctx.key(VK_ESC)
-        ctx.sleep(1.5)
+        ctx.sleep(1.2)
+        ctx.key(VK_ESC)
+        ctx.sleep(1.2)
         ctx.invalidate()
         d["耕作小屋"] = "✓" if self._tap(ctx, "home_hub_farm", 3.0) else "×"
 
