@@ -3374,6 +3374,39 @@ class AppFrame(ttk.Frame):
         cur = self._task_enabled_from_cfg(name, cls)
         self._set_task_enabled(name, not cur)
 
+    def _wait_game_ready_then_run(self, name, timeout=240):
+        """等游戏真的进入「游戏内画面」（main_hud / home_inside / home_hub）再触发任务。"""
+        import time as _t
+        from bso_gi.capture import ScreenCapture
+        from bso_gi.capture.frame import Frame
+        from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
+        try:
+            from bso_gi.vision.screen_state import detect_state
+        except Exception:  # noqa: BLE001
+            detect_state = None
+        t0 = _t.time()
+        while _t.time() - t0 < timeout:
+            _t.sleep(2.0)
+            w = find_game_window(AZUR_PROMILIA)
+            if w is None:
+                continue
+            st = "unknown"
+            try:
+                with ScreenCapture(w.hwnd) as cap:
+                    img = cap.grab().image
+                if detect_state is not None:
+                    st = detect_state(Frame(image=img))[0]
+            except Exception:  # noqa: BLE001
+                continue
+            if st in ("main_hud", "home_inside", "home_hub"):
+                self._log(f"游戏已就绪（{st}）→ 运行任务")
+                try:
+                    self.master.after(0, lambda n=name: self._run_task_now(n))
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+        self._log("等游戏就绪超时，任务未启动")
+
     def _run_task_now(self, name=None):
         """立即跑一次。name 为空时用当前选中的任务（卡片上的「▶ 启动」会直接传 name）。
 
@@ -3402,7 +3435,8 @@ class AppFrame(ttk.Frame):
                 self._log('没找到游戏窗口 → 先自动拉起游戏')
                 self._launch_game()
                 try:
-                    self.master.after(60000, lambda: self._run_task_now(name))
+                    threading.Thread(target=self._wait_game_ready_then_run,
+                                     args=(name,), daemon=True).start()
                 except Exception:  # noqa: BLE001
                     pass
                 return False
