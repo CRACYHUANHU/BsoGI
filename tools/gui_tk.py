@@ -701,6 +701,14 @@ class AppFrame(ttk.Frame):
         except Exception as e:  # noqa: BLE001
             self.coordinator = None
             self._coord_import_error = str(e)
+        # 通知中心 → GUI「通知：…」日志（worker 线程回主线程）；只接回调，不改外观
+        try:
+            from bso_gi.notify import get_notifier
+            self._notify_cb = (lambda title, message, level:
+                               self.after(0, lambda: self._notify(f'{title}：{message}')))
+            get_notifier().add_gui_callback(self._notify_cb)
+        except Exception:  # noqa: BLE001
+            self._notify_cb = None
         self._wheel_canvases: set = set()
         self.bind_all('<MouseWheel>', self._dispatch_wheel, add='+')
         try:
@@ -871,6 +879,13 @@ class AppFrame(ttk.Frame):
             coord = getattr(self, 'coordinator', None)
             if coord is not None:
                 coord.remove_listener(self._on_coord_event)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cb = getattr(self, '_notify_cb', None)
+            if cb is not None:
+                from bso_gi.notify import get_notifier
+                get_notifier().remove_gui_callback(cb)
         except Exception:  # noqa: BLE001
             pass
         super().destroy()

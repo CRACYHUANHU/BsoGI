@@ -100,12 +100,15 @@ class TaskCoordinator:
         session: Any = None,
         prepare: Optional[Callable[[Any], None]] = None,
         resident_retry_delay: float = 2.0,
+        notifier: Any = None,
     ):
         self._app_factory = app_factory or _default_app_factory
         self._task_factory = task_factory or _default_task_factory
         self._tasks_provider = tasks_provider or _default_tasks_provider
         self._prepare = _default_prepare if prepare is None else prepare
         self._session_override = session
+        #: 通知中心（Notifier）；None = 进程级默认（bso_gi.notify.get_notifier()）
+        self._notifier = notifier
         self._listeners: list[Callable[[SchedulerEvent], None]] = []
         if on_event is not None:
             self._listeners.append(on_event)
@@ -166,6 +169,12 @@ class TaskCoordinator:
             log.warning("[coord] %s %s %s", ev.kind, ev.task, ev.message)
         elif ev.kind != "idle":
             log.info("[coord] %s %s %s", ev.kind, ev.task, ev.message)
+        # 可观测性：事件 → 通知摘要（按 app.yaml notify.enabled / notify.events 过滤；异常全吞）
+        try:
+            from ..notify import notify_coordinator_event
+            notify_coordinator_event(ev, notifier=self._notifier)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _bump_locked(self) -> None:
         self._version += 1

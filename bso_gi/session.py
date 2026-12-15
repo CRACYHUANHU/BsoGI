@@ -23,7 +23,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -107,6 +107,136 @@ class SessionStore:
             }
         return out
 
+    # ── 运行统计（今天 / 指定日期）───────────────────────────────────────
+    def _read_day_from_disk(self, day: str) -> list[SessionRecord]:
+        if not os.path.exists(self.path):
+            return []
+        out: list[SessionRecord] = []
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    at = d.get("at", 0)
+                    try:
+                        if time.strftime("%Y-%m-%d", time.localtime(float(at))) != day:
+                            continue
+                        out.append(SessionRecord(**d))
+                    except (TypeError, ValueError, OverflowError, OSError):
+                        continue
+        except OSError:
+            return []
+        return out
+
+    def today_records(self, day: Optional[str] = None) -> list[SessionRecord]:
+        """某天的全部记录（默认今天）：以 JSONL 文件为准（跨进程完整），文件读不到时退回内存。"""
+        target = day or time.strftime("%Y-%m-%d")
+        disk = self._read_day_from_disk(target)
+        if disk:
+            return disk
+        with self._lock:
+            mem = list(self._records)
+        out: list[SessionRecord] = []
+        for r in mem:
+            try:
+                if time.strftime("%Y-%m-%d", time.localtime(r.at)) == target:
+                    out.append(r)
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+        return out
+
+    def stats_today(self, day: Optional[str] = None, *, top: int = 5) -> dict:
+        """运行统计（默认今天）。
+
+        分类是互斥的：``success``（verb=done）/ ``timeout``（reason=timeout）/
+        ``cancelled``（reason=cancelled）/ ``failed``（其余非 done：retry/defer/skip）。
+        返回键：day / runs / success / failed / timeout / cancelled / success_rate /
+        total_seconds / avg_seconds / verbs / top_tasks（按次数再按耗时排，默认前 5）。
+        """
+        target = day or time.strftime("%Y-%m-%d")
+        rows = self.today_records(target)
+        runs = len(rows)
+        success = failed = timeout = cancelled = 0
+        total_seconds = 0.0
+        verbs: Counter = Counter()
+        by_task: dict[str, list[SessionRecord]] = defaultdict(list)
+        for r in rows:
+            verbs[str(r.verb)] += 1
+            try:
+                seconds = max(0.0, float(r.seconds or 0.0))
+            except (TypeError, ValueError):
+                seconds = 0.0
+            total_seconds += seconds
+            by_task[str(r.task)].append(r)
+            reason = str(r.reason or "")
+            if reason == "timeout":
+                timeout += 1
+            elif reason == "cancelled":
+                cancelled += 1
+            elif r.verb == "done":
+                success += 1
+            else:
+                failed += 1
+        top_tasks: list[dict] = []
+        for task, task_rows in by_task.items():
+            task_seconds = 0.0
+            for x in task_rows:
+                try:
+                    task_seconds += max(0.0, float(x.seconds or 0.0))
+                except (TypeError, ValueError):
+                    pass
+            top_tasks.append({
+                "task": task,
+                "runs": len(task_rows),
+                "seconds": round(task_seconds, 2),
+                "avg_seconds": round(task_seconds / len(task_rows), 2) if task_rows else 0.0,
+                "last": task_rows[-1].when if task_rows else "",
+            })
+        top_tasks.sort(key=lambda d: (-int(d["runs"]), -float(d["seconds"]), str(d["task"])))
+        if top and top > 0:
+            top_tasks = top_tasks[:int(top)]
+        return {
+            "day": target,
+            "runs": runs,
+            "success": success,
+            "failed": failed,
+            "timeout": timeout,
+            "cancelled": cancelled,
+            "success_rate": round(success / runs, 3) if runs else 0.0,
+            "total_seconds": round(total_seconds, 2),
+            "avg_seconds": round(total_seconds / runs, 2) if runs else 0.0,
+            "verbs": dict(verbs),
+            "top_tasks": top_tasks,
+        }
+
+    def render_stats(self, stats: Optional[dict] = None) -> str:
+        """把 stats_today() 排成可读文字（CLI / GUI 用）。"""
+        s = stats if stats is not None else self.stats_today()
+        lines = [
+            f"运行统计（{s.get('day', '')}）",
+            (f"次数 {s.get('runs', 0)} · 成功 {s.get('success', 0)} · 失败 {s.get('failed', 0)}"
+             f" · 超时 {s.get('timeout', 0)} · 取消 {s.get('cancelled', 0)}"),
+            (f"平均耗时 {float(s.get('avg_seconds', 0.0)):.2f}s"
+             f" · 总耗时 {float(s.get('total_seconds', 0.0)):.1f}s"
+             f" · 成功率 {float(s.get('success_rate', 0.0)) * 100:.0f}%"),
+        ]
+        top = s.get("top_tasks") or []
+        if top:
+            lines.append("Top 任务：")
+            for i, d in enumerate(top, 1):
+                lines.append(
+                    f"  {i}. {d.get('task')}  {d.get('runs')} 次 / "
+                    f"{float(d.get('seconds', 0.0)):.1f}s"
+                    f"（平均 {float(d.get('avg_seconds', 0.0)):.1f}s）")
+        else:
+            lines.append("（这一天还没有运行记录）")
+        return "\n".join(lines)
+
     def clear_memory(self) -> None:
         with self._lock:
             self._records.clear()
@@ -158,3 +288,29 @@ class SessionStore:
             verbs = " ".join(f"{k}×{v}" for k, v in d["verbs"].items())
             lines.append(f"{task:<24} {d['runs']:>4} {d['total_s']:>7.1f}s {d['avg_s']:>6.1f}s  {verbs}")
         return "\n".join(lines)
+
+
+def _main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI：``python -m bso_gi.session --stats``（今天的运行统计）。"""
+    import argparse
+
+    ap = argparse.ArgumentParser("bso_gi.session", description="会话记录 / 运行统计")
+    ap.add_argument("--stats", action="store_true", help="打印今天的运行统计")
+    ap.add_argument("--date", help="统计指定日期 YYYY-MM-DD（配合 --stats）")
+    ap.add_argument("--json", action="store_true", help="统计以 JSON 输出")
+    ap.add_argument("--path", help="session.jsonl 路径（默认 logs/session.jsonl）")
+    args = ap.parse_args(list(argv) if argv is not None else None)
+    store = SessionStore(path=args.path)
+    if args.stats or args.date:
+        stats = store.stats_today(args.date)
+        if args.json:
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+        else:
+            print(store.render_stats(stats))
+        return 0
+    print(store.render_summary())
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(_main())
