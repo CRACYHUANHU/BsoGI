@@ -18,6 +18,7 @@ from .builtin.combat_task import CombatTask
 from .builtin.daily_commission import DailyCommissionTask
 from .builtin.claim_rewards import ClaimRewardsTask
 from .builtin.home_base import HomeBaseTask
+from .builtin.order_board import OrderBoardTask
 from .builtin.menu_roundtrip import MenuRoundTripTask
 from .builtin.open_game import OpenGameTask
 from .builtin.self_check import SelfCheckTask
@@ -31,6 +32,7 @@ BUILTIN: dict[str, Type[Task]] = {
     ClaimRewardsTask.name: ClaimRewardsTask,
     DailyCommissionTask.name: DailyCommissionTask,
     HomeBaseTask.name: HomeBaseTask,
+    OrderBoardTask.name: OrderBoardTask,
     CombatTask.name: CombatTask,
 }
 

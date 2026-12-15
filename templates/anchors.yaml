@@ -115,17 +115,29 @@ energy_insufficient:
   desc: 「体力不足」提示
   threshold: 0.85
 commission_title:
-  have: false
-  desc: 委托界面标题
+  have: true
+  desc: 日常委托页标题（B服）
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 commission_start:
-  have: false
-  desc: 委托界面的「挑战 / 前往」按钮
+  have: true
+  desc: 日常委托「单人挑战」按钮（B服）
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 battle_start:
-  have: false
-  desc: 准备界面的「开始挑战」
+  have: true
+  desc: 单人挑战页「开始委托」按钮（B服）
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 battle_team_panel:
   have: false
   desc: 准备界面的队伍面板边框
@@ -147,25 +159,41 @@ battle_retry:
   desc: 结算界面的「再次挑战」
   threshold: 0.85
 level_slot_1:
-  have: false
-  desc: 关卡列表第 1 个
-  threshold: 0.83
+  have: true
+  desc: 日常委托关卡 1（银光闪闪）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 level_slot_2:
-  have: false
-  desc: 关卡列表第 2 个
-  threshold: 0.83
+  have: true
+  desc: 日常委托关卡 2（结晶萃取）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 level_slot_3:
-  have: false
-  desc: 关卡列表第 3 个
-  threshold: 0.83
+  have: true
+  desc: 日常委托关卡 3（千锤百炼）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 home_bg:
   have: false
   desc: 家园界面的特征元素（地块 / 建筑轮廓）
   threshold: 0.82
 home_collect_all:
-  have: false
-  desc: 家园「一键收取」
+  have: true
+  desc: 耕作小屋「一键收取」按钮（B服）
   threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
 home_farm_harvest:
   have: false
   desc: 耕地「收获」
@@ -173,10 +201,6 @@ home_farm_harvest:
 home_farm_plant:
   have: false
   desc: 耕地「播种」
-  threshold: 0.85
-home_feed:
-  have: false
-  desc: 奇波「投喂」
   threshold: 0.85
 home_craft_collect:
   have: false
@@ -230,3 +254,107 @@ mail_delete_all:
   - 1.0
   - 1.1
   threshold: 0.85
+daily_commission_page:
+  have: true
+  desc: 日常委托页锚点（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_seed_manage:
+  have: true
+  desc: 耕作小屋「种子管理」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_feed_add:
+  have: true
+  desc: 奇波餐桌「一键添加」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_enter_confirm:
+  have: true
+  desc: 进入家园确认弹窗「确认」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+harvest_popup_close:
+  have: true
+  desc: 收获物品弹窗右上角 X（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_hub_farm:
+  have: true
+  desc: 家园中枢「耕作小屋」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_hub_title:
+  have: true
+  desc: 家园中枢标题（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_feed_btn:
+  have: true
+  desc: 家园中枢「奇波餐桌」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_hub_orders:
+  have: true
+  desc: 家园中枢「订单看板」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_hub_sell:
+  have: true
+  desc: 家园中枢「货品出售」按钮（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+order_board_title:
+  have: true
+  desc: 订单看板页面标题（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+workshop_title:
+  have: true
+  desc: 工作室页面标题（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+order_refresh_icon:
+  have: true
+  desc: 订单看板单个订单的刷新图标（B服）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1

@@ -33,7 +33,8 @@ def main() -> int:
         res = getattr(ev, "result", None)
         extra = ""
         if res is not None:
-            extra = f" status={getattr(res, 'status', '')} msg={getattr(res, 'message', '')} data={getattr(res, 'data', '')}"
+            extra = (f" verb={getattr(res, 'verb', '')} msg={getattr(res, 'message', '')}"
+                     f" stats={getattr(res, 'stats', '')}")
         log(f"EVENT {ev.kind} task={ev.task} {ev.message}{extra}")
 
     try:

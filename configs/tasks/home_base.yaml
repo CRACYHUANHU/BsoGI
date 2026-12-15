@@ -1,23 +1,17 @@
-# 家园
+# 家园日常（B服实测流程）
 enabled: true
-interval: 14400
-max_rounds: 8
+interval: 14400            # 4 小时
+load_timeout: 60           # 等家园加载完（按 G 打开家园中枢）的最长秒数
 
-entry: menu_btn_home
+# 奇波餐桌（喂食）—— 默认关闭（餐桌最没用；且「一键添加」会优先消耗金色食物）
+feed_enabled: false        # 打开才会去奇波餐桌
+feed_golden: false         # 是否允许消耗金色（高饱腹值）食物；默认 false
 
-steps:
-  - label: 一键收取
-    buttons: [home_collect_all]
-    exit_esc: 0
-
-  - label: 耕地补种
-    buttons: [home_farm_harvest, home_farm_plant]
-    exit_esc: 0
-
-  - label: 投喂
-    buttons: [home_feed]
-    exit_esc: 0
-
-  - label: 炉灶/工作台
-    buttons: [home_craft_collect]
-    exit_esc: 0
+# 流程在 bso_gi/tasks/builtin/home_base.py 里（B服 1920x1080 实测）：
+#   ESC → 家园 → 确认「是否要进入家园？」
+#   → 按 G 家园中枢 → 点「耕作小屋」→「一键收取」→ 关「收获物品」弹窗
+#   → ESC 回家园中枢 → 按 H 离开家园
+#
+# 相关模板（templates/）：
+#   menu_btn_home, home_enter_confirm, home_hub_title, home_hub_farm,
+#   home_collect_all, harvest_popup_close, home_feed_btn, home_feed_add

@@ -1,0 +1,11 @@
+# 订单看板：缺材料订单 → 材料图标 → 详情 → 家园-XXX 跳转 → 按需求数量生产；不够→刷新（每日共 6 次）
+enabled: true
+interval: 14400
+max_orders: 3          # 一轮最多处理几张订单
+icon_dy: -125          # 材料图标在「材料不足」文字上方多少像素
+do_jump: true          # 点「家园-XXX」链接跳转
+produce: true          # 到了工作室后：数量=订单还差的数（y-x）→ 开始生产（不 MAX）
+refresh_enabled: true  # 仍有「材料不足」时点刷新图标
+refresh_max_per_run: 1 # 每轮最多刷新 1 次（页面右下「总刷新次数：N」为 0 时自动停）
+
+# 相关模板：home_hub_title, home_hub_orders, order_board_title, workshop_title, order_refresh_icon
