@@ -44,6 +44,12 @@ action click 可用 ``index`` 选列表第 N 个（0 起，负数倒序）；``f
 - ``{type: snapshot, name: snap}``
 - ``{type: call, name: callback_name}``（Python 回调；返回 bool/None/TaskResult/dict）
 
+统一识别对象：所有类型都遵循 ``{type, region(roi 别名), ...params, optional?, all_results?}``；
+`template`/`ocr_text`/`color`/`state`/`numeric` 是并列通道，`any`/`all` 负责 And/Or 组合，
+`template_all`/`ocr_all`/`color`（多连通域）返回多结果列表，action click 可用 index/filter 选择。
+选型原则：文字按钮用 OCR，选中/亮灰/开关状态用颜色，图标/物件用模板（以后可换 YOLO），
+复杂目标用 and/or 组合；模板低分时由其他通道或后续 expect 复核，不单独判死。
+
 流程级字段：
 - ``interrupts``：意外弹窗/页面中断列表，引擎在等待 recognize / expect 时每轮先检查并处理：
   ``{when: <recognize>, then: <action>, max_times?: int, log?: str}``（max_times=0 表示不限）

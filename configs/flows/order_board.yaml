@@ -1,10 +1,3 @@
-# 订单看板 —— Flow 流程
-#
-# 页面进入与整体处理由 Flow 声明（识别 order_board_title → call 处理 → expect 确认仍在看板）；
-# 订单卡片循环、OCR 读取材料图标跳转、工作室数量/开始生产、刷新次数等复杂逻辑在
-# order_board.py 的 call 回调里。已删除 QTY_FIELD / BTN_START / 刷新图标坐标 / 队列小篮子 x=443
-# 等固定坐标点击（改为模板/OCR 命中：workshop_qty_minus+plus 中点、workshop_start_btn、
-# workshop_claim_basket、order_refresh_icon、OCR 文字框中心）。
 name: order_board
 description: 订单看板：提交材料足够的订单、按订单缺料跳转生产/采集、按需刷新
 done_message: 订单看板完成
@@ -14,16 +7,64 @@ defaults:
   timeout: 4.0
   poll_interval: 0.4
   retry: 0
-
 steps:
-  - id: ensure_board
-    recognize: {type: always}
-    action: {type: call, name: ensure_board}
-    expect: {type: template, name: order_board_title, threshold: 0.82}
-    timeout: 30.0
-
-  - id: process_orders
-    recognize: {type: template, name: order_board_title, threshold: 0.82}
-    action: {type: call, name: process_orders}
-    expect: {type: template, name: order_board_title, threshold: 0.82}
-    timeout: 30.0
+- id: ensure_board
+  recognize:
+    type: always
+  action:
+    type: call
+    name: ensure_board
+  expect:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 订单看板
+      min_conf: 0.3
+      region:
+      - 0
+      - 0
+      - 600
+      - 160
+    - type: template
+      name: order_board_title
+      threshold: 0.82
+      optional: true
+  timeout: 30.0
+- id: process_orders
+  recognize:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 订单看板
+      min_conf: 0.3
+      region:
+      - 0
+      - 0
+      - 600
+      - 160
+    - type: template
+      name: order_board_title
+      threshold: 0.82
+      optional: true
+  action:
+    type: call
+    name: process_orders
+  expect:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 订单看板
+      min_conf: 0.3
+      region:
+      - 0
+      - 0
+      - 600
+      - 160
+    - type: template
+      name: order_board_title
+      threshold: 0.82
+      optional: true
+  timeout: 30.0

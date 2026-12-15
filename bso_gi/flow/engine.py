@@ -223,6 +223,14 @@ class FlowRunner:
     def _recognize(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
         if not isinstance(spec, Mapping):
             return Hit.miss(str(spec))
+        # 统一识别对象别名：roi → region，params 字段并入顶层（不覆盖已写字段）
+        if "roi" in spec and "region" not in spec:
+            spec = dict(spec)
+            spec["region"] = spec["roi"]
+        if isinstance(spec.get("params"), Mapping):
+            spec = dict(spec)
+            for _k, _v in spec["params"].items():
+                spec.setdefault(_k, _v)
         t = str(spec.get("type") or "").strip().lower()
         try:
             if t == "template":
