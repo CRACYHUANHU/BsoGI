@@ -366,3 +366,19 @@ home_collect_resource:
   - 0.9
   - 1.0
   - 1.1
+home_hub_basket_buildings:
+  have: true
+  desc: 家园中枢 建筑管理右边的收取篮（B服）
+  threshold: 0.82
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_hub_basket_ranch:
+  have: true
+  desc: 家园中枢 奇波牧场上方的收取篮（B服）
+  threshold: 0.82
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
