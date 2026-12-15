@@ -1,0 +1,16 @@
+# 实时触发配置（GUI「实时触发」页读取 configs/triggers*.yaml）
+#
+# 写法一：triggers 列表
+#   triggers:
+#     - name: auto_claim_rewards
+#       label: 检测到主界面 → 领取奖励
+#       enabled: false
+#       when: {state: main_hud}
+#       action: {task: claim_rewards}
+#       cooldown: 300
+# 写法二：triggers 映射（键作为名字）
+#   triggers:
+#     auto_claim_rewards: {label: 检测到主界面, enabled: false, when: ..., action: ...}
+#
+# 触发器里的 enabled（也兼容 enable / switch）可以在 GUI 里勾选，会写回这个文件。
+triggers: []

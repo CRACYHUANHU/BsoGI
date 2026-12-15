@@ -1,0 +1,25 @@
+# 一条龙配置（GUI「一条龙」页维护，也可以手改）
+# current: 当前使用的配置名
+# configs.<配置名>.order: 任务执行顺序（任务名，来自 bso_gi.tasks.registry）
+# configs.<配置名>.enabled: 这套配置里每个任务是否启用
+current: 默认配置
+configs:
+  默认配置:
+    order:
+    - open_game
+    - self_check
+    - claim_rewards
+    - daily_commission
+    - home_base
+    - order_board
+    - combat
+    - menu_roundtrip
+    enabled:
+      open_game: true
+      self_check: true
+      claim_rewards: true
+      daily_commission: false
+      home_base: true
+      order_board: true
+      combat: false
+      menu_roundtrip: false

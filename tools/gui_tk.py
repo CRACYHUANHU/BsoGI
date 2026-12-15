@@ -1,7 +1,19 @@
-"""启动首页：全白色界面（浅色导航、白色内容区、白色卡片）。"""
+"""启动首页：全白色界面（浅色导航、白色内容区、白色卡片）。
+
+页面：启动 / 实时触发 / 独立任务 / 一条龙 / 辅助操控 / 运行日志 / 环境检测 / 设置。
+其中「一条龙」和「实时触发」的配置读写都在本文件里（纯函数 + Tk 界面）：
+
+- ``configs/onedragon.yaml``：多套「一条龙」配置，每套保存 ``order``（任务顺序）
+  与 ``enabled``（每个任务是否启用），当前使用哪套记在 ``current``；
+- ``configs/tasks/<name>.yaml``：任务参数（一条龙配置卡片和独立任务「配置」按钮
+  都会写回这里）；
+- ``configs/triggers*.yaml``：实时触发器清单（GUI 里可勾选启用，写回 ``enabled``）。
+"""
 from __future__ import annotations
-import os, queue, subprocess, sys, threading, time, tkinter as tk
-from tkinter import messagebox, ttk
+import os, queue, re, subprocess, sys, threading, time, tkinter as tk
+from dataclasses import dataclass
+from tkinter import messagebox, simpledialog, ttk
+from typing import Any, Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -15,9 +27,604 @@ BG = '#ffffff'; NAV = '#f6f7fa'; CARD = '#ffffff'; CARD2 = '#f2f4f8'
 TEXT = '#181a20'; DIM = '#7a8190'; BLUE = '#4f8cff'; GREEN = '#43c58a'; BORDER = '#e3e7ef'
 FONT = 'Microsoft YaHei UI'
 
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 配置读写（纯函数，测试可以直接调，不依赖 Tk）
+# ══════════════════════════════════════════════════════════════════════════
+CONFIG_DIR = os.path.join(ROOT, "configs")
+DEFAULT_DRAGON_CONFIG = "默认配置"
+#: 新建 onedragon.yaml 时的默认任务顺序（registry 里有就按这个排，其余追加在后面）
+DEFAULT_PIPELINE_ORDER = ("open_game", "self_check", "claim_rewards", "daily_commission",
+                          "home_base", "order_board", "combat", "menu_roundtrip")
+#: 内部 / 示例任务，不进默认一条龙（用户仍可在「+ 添加任务」里手动加）
+INTERNAL_TASKS = ("bridge", "example")
+
+_REGISTRY_CACHE: Optional[dict[str, Any]] = None
+
+
+def task_registry() -> dict[str, Any]:
+    """``{任务名: Task 类}``（缓存，避免每次建控件都扫 plugins 目录）。"""
+    global _REGISTRY_CACHE
+    if _REGISTRY_CACHE is None:
+        from bso_gi.tasks.registry import all_tasks
+
+        _REGISTRY_CACHE = all_tasks()
+    return _REGISTRY_CACHE
+
+
+def _reset_registry_cache() -> None:
+    """测试 / 热重载用：丢掉任务注册表缓存。"""
+    global _REGISTRY_CACHE
+    _REGISTRY_CACHE = None
+
+
+def config_dir_of(config_dir: Optional[str] = None) -> str:
+    return os.path.abspath(config_dir or CONFIG_DIR)
+
+
+def _write_text_atomic(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _read_yaml(path: str, default: Any = None) -> Any:
+    if yaml is None or not path or not os.path.exists(path):
+        return default
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except Exception:  # noqa: BLE001
+        return default
+    return default if data is None else data
+
+
+def _dump_yaml(data: Any, header: str = "") -> str:
+    if yaml is None:
+        raise RuntimeError("需要 pyyaml：pip install pyyaml")
+    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    return (header + text) if header else text
+
+
+# ── 任务参数控件定义 ──────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class ParamSpec:
+    """一个任务参数的控件描述。
+
+    ``kind``：bool（开关）/ int / float（数字）/ choice（下拉）/ text（文本框）/
+    csv（逗号分隔列表）/ point（两个小数 x,y）。
+    """
+
+    key: str
+    label: str = ""
+    kind: str = "text"
+    choices: tuple = ()
+    hint: str = ""
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    default: Any = None
+
+
+#: 各任务的参数说明（``enabled`` / ``interval`` 由 param_specs_for 统一加在最前面）。
+#: 这里没列到的标量参数会自动按值类型补一个控件；dict / list 这类复杂参数在卡片里
+#: 以「高级参数（直接编辑 YAML）」列出，不强行做控件。
+TASK_PARAM_SPECS: dict[str, tuple[ParamSpec, ...]] = {
+    "open_game": (
+        ParamSpec("server", "服务器", "choice", ("bilibili", "official"), "B服 / 官服"),
+        ParamSpec("launcher", "启动器路径", "text", hint="launcher.exe"),
+        ParamSpec("game_exe", "游戏 EXE 路径", "text", hint="AzurPromilia.exe"),
+        ParamSpec("launch_timeout", "启动超时（秒）", "int", minimum=10),
+    ),
+    "self_check": (
+        ParamSpec("probe_point", "探测点（x,y，0~1）", "point", hint="画面相对坐标"),
+        ParamSpec("change_threshold", "画面变化阈值", "float", minimum=0.0),
+        ParamSpec("try_all_backends", "自动尝试所有抓图后端", "bool"),
+        ParamSpec("anchors", "锚点检查（逗号分隔）", "csv", hint="留空 = 跳过"),
+    ),
+    "menu_roundtrip": (
+        ParamSpec("hud", "主界面锚点", "text", hint="模板名"),
+        ParamSpec("menu", "菜单锚点", "text", hint="模板名"),
+        ParamSpec("threshold", "匹配阈值", "float", minimum=0.0, maximum=1.0),
+    ),
+    "claim_rewards": (
+        ParamSpec("max_rounds", "活跃领取最多轮数", "int", minimum=1),
+    ),
+    "daily_commission": (
+        ParamSpec("max_runs", "最多连刷次数", "int", minimum=1),
+        ParamSpec("battle_timeout", "战斗超时（秒）", "int", minimum=10),
+        ParamSpec("loop_delay", "每轮间隔（秒）", "float", minimum=0.0),
+        ParamSpec("entry", "委托入口模板", "text"),
+        ParamSpec("start_button", "开始按钮模板", "text"),
+        ParamSpec("repeat_button", "再次挑战模板", "text"),
+        ParamSpec("settle_button", "结算按钮模板", "text"),
+        ParamSpec("ocr.enabled", "OCR 判断体力", "bool"),
+        ParamSpec("ocr.min_stamina", "最低体力", "int", minimum=0),
+    ),
+    "home_base": (
+        ParamSpec("load_timeout", "加载超时（秒）", "int", minimum=1),
+        ParamSpec("feed_enabled", "喂食奇波（feed_enabled）", "bool"),
+        ParamSpec("feed_golden", "金色食物优先（feed_golden）", "bool"),
+    ),
+    "order_board": (
+        ParamSpec("max_orders", "最多处理订单数", "int", minimum=1, maximum=3),
+        ParamSpec("icon_dy", "材料图标纵向偏移（icon_dy）", "int", hint="相对「材料不足」文字的 y 偏移"),
+        ParamSpec("do_jump", "点链接跳转（do_jump）", "bool"),
+        ParamSpec("produce", "自动生产（produce）", "bool"),
+        ParamSpec("refresh_enabled", "产不了就刷新（refresh_enabled）", "bool"),
+        ParamSpec("refresh_max_per_run", "每次最多刷新", "int", minimum=0),
+    ),
+    "combat": (
+        ParamSpec("timeout", "战斗超时（秒）", "int", minimum=10),
+        ParamSpec("low_hp_ratio", "低血量比例", "float", minimum=0.0, maximum=1.0),
+    ),
+    "example": (
+        ParamSpec("entry", "入口模板", "text"),
+        ParamSpec("buttons", "按钮序列（逗号分隔）", "csv"),
+        ParamSpec("max_rounds", "最多轮数", "int", minimum=1),
+    ),
+    "bridge": (),
+}
+
+#: 任务卡片上的小图标（纯字符，避免依赖 emoji 字体）
+TASK_GLYPHS: dict[str, str] = {
+    "open_game": "▶", "self_check": "◎", "menu_roundtrip": "⇄",
+    "claim_rewards": "★", "daily_commission": "⚔", "home_base": "⌂",
+    "order_board": "☰", "combat": "✦", "bridge": "⇄", "example": "✎",
+}
+
+
+def param_specs_for(name: str, cfg: Optional[dict] = None,
+                    registry: Optional[dict] = None) -> list[ParamSpec]:
+    """某个任务在配置卡片 / 配置弹窗里要显示哪些参数控件。"""
+    registry = registry if registry is not None else task_registry()
+    cls = registry.get(name)
+    default_enabled = bool(getattr(cls, "default_enabled", True)) if cls else True
+    try:
+        default_interval = max(1, int(round(float(getattr(cls, "default_interval", 3600))))) if cls else 3600
+    except (TypeError, ValueError):
+        default_interval = 3600
+    specs: list[ParamSpec] = [
+        ParamSpec("enabled", "调度器启用", "bool", hint="独立任务 / 调度器是否加载它",
+                  default=default_enabled),
+        ParamSpec("interval", "运行间隔（秒）", "int", minimum=1, default=default_interval),
+    ]
+    seen = {s.key for s in specs}
+    for spec in TASK_PARAM_SPECS.get(name, ()):
+        if spec.key in seen:
+            continue
+        specs.append(spec)
+        seen.add(spec.key)
+    # 配置里出现、但没在 schema 里登记的标量参数：按值的类型自动补控件
+    for key, value in (cfg or {}).items():
+        if key in seen or any(k.startswith(str(key) + ".") for k in seen):
+            continue
+        if isinstance(value, bool):
+            spec = ParamSpec(key, key, "bool", default=value)
+        elif isinstance(value, int):
+            spec = ParamSpec(key, key, "int", default=value)
+        elif isinstance(value, float):
+            spec = ParamSpec(key, key, "float", default=value)
+        elif isinstance(value, str):
+            spec = ParamSpec(key, key, "text", default=value)
+        else:
+            continue
+        specs.append(spec)
+        seen.add(key)
+    return specs
+
+
+def advanced_param_keys(cfg: Optional[dict], specs: list[ParamSpec]) -> list[str]:
+    """cfg 里没有对应控件的复杂参数（dict / list 等），列出来提醒用户去编辑 YAML。"""
+    known = {s.key for s in specs}
+    out: list[str] = []
+
+    def walk(data: dict, prefix: str = "") -> None:
+        for key, value in data.items():
+            dotted = f"{prefix}{key}"
+            if isinstance(value, dict):
+                if any(k.startswith(dotted + ".") for k in known):
+                    walk(value, dotted + ".")
+                elif dotted not in known:
+                    out.append(dotted)
+            elif dotted not in known:
+                out.append(dotted)
+
+    walk(cfg or {})
+    return out
+
+
+def cfg_get(cfg: dict, dotted: str, default: Any = None) -> Any:
+    cur: Any = cfg
+    for part in str(dotted).split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur
+
+
+def cfg_set(cfg: dict, dotted: str, value: Any) -> dict:
+    parts = str(dotted).split(".")
+    cur = cfg
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+    return cfg
+
+
+def coerce_param(raw: Any, spec: Optional[ParamSpec] = None) -> Any:
+    """把控件里的值转成写回 YAML 的类型；格式不对抛 ValueError（带中文提示）。"""
+    kind = spec.kind if spec is not None else "text"
+    label = (spec.label or spec.key) if spec is not None else "参数"
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        text = str(raw).strip().lower()
+        if text in ("1", "true", "yes", "on", "是", "开", "开启"):
+            return True
+        if text in ("0", "false", "no", "off", "否", "关", "关闭", ""):
+            return False
+        raise ValueError(f"{label} 需要 开启/关闭（true/false），收到 {raw!r}")
+    if kind in ("int", "float"):
+        text = str(raw).strip()
+        try:
+            value: Any = float(text) if kind == "float" else int(round(float(text)))
+        except (TypeError, ValueError):
+            raise ValueError(f"{label} 需要{'整数' if kind == 'int' else '数字'}，收到 {raw!r}") from None
+        if spec is not None:
+            if spec.minimum is not None and value < spec.minimum:
+                raise ValueError(f"{label} 不能小于 {spec.minimum}（收到 {value}）")
+            if spec.maximum is not None and value > spec.maximum:
+                raise ValueError(f"{label} 不能大于 {spec.maximum}（收到 {value}）")
+        return value
+    if kind == "choice":
+        value = str(raw).strip()
+        if spec is not None and spec.choices and value not in spec.choices:
+            raise ValueError(f"{label} 只能是 {list(spec.choices)} 之一，收到 {value!r}")
+        return value
+    if kind == "csv":
+        if isinstance(raw, (list, tuple)):
+            items = [str(x).strip() for x in raw]
+        else:
+            items = [p.strip() for p in re.split(r"[,，]", str(raw))]
+        return [p for p in items if p != ""]
+    if kind == "point":
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            values = list(raw)
+        else:
+            values = [p for p in re.split(r"[,，\s]+", str(raw).strip()) if p]
+        if len(values) != 2:
+            raise ValueError(f"{label} 需要两个数字（x,y），收到 {raw!r}")
+        try:
+            return [float(values[0]), float(values[1])]
+        except (TypeError, ValueError):
+            raise ValueError(f"{label} 需要两个数字（x,y），收到 {raw!r}") from None
+    return str(raw)
+
+
+def param_to_text(value: Any, spec: ParamSpec) -> str:
+    """YAML 里的值 → 控件里显示的文本（bool 用 Checkbutton，不需要文本）。"""
+    if spec.kind == "bool":
+        return ""
+    if spec.kind == "csv":
+        if isinstance(value, (list, tuple)):
+            return ", ".join(str(x) for x in value)
+        return "" if value is None else str(value)
+    if spec.kind == "point":
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            return f"{value[0]}, {value[1]}"
+        return "" if value is None else str(value)
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+# ── 任务 YAML（configs/tasks/<name>.yaml）──────────────────────────────────
+def task_cfg_path(name: str, config_dir: Optional[str] = None) -> str:
+    return os.path.join(config_dir_of(config_dir), "tasks", f"{name}.yaml")
+
+
+def load_task_cfg_for(name: str, config_dir: Optional[str] = None) -> dict:
+    data = _read_yaml(task_cfg_path(name, config_dir), {})
+    return dict(data) if isinstance(data, dict) else {}
+
+
+def save_task_cfg_for(name: str, data: dict, config_dir: Optional[str] = None) -> None:
+    _write_text_atomic(task_cfg_path(name, config_dir), _dump_yaml(data))
+
+
+# ── 一条龙（configs/onedragon.yaml）─────────────────────────────────────────
+def onedragon_path(config_dir: Optional[str] = None) -> str:
+    return os.path.join(config_dir_of(config_dir), "onedragon.yaml")
+
+
+def _task_default_enabled(name: str, config_dir: Optional[str] = None) -> bool:
+    cfg = load_task_cfg_for(name, config_dir)
+    if "enabled" in cfg:
+        try:
+            return bool(cfg["enabled"])
+        except Exception:  # noqa: BLE001
+            pass
+    cls = task_registry().get(name)
+    return bool(getattr(cls, "default_enabled", False)) if cls else False
+
+
+def default_pipeline_order(registry: Optional[dict] = None) -> list[str]:
+    registry = registry if registry is not None else task_registry()
+    order = [n for n in DEFAULT_PIPELINE_ORDER if n in registry]
+    for n in registry:
+        if n not in order and n not in INTERNAL_TASKS:
+            order.append(n)
+    return order
+
+
+def build_default_onedragon(config_dir: Optional[str] = None) -> dict:
+    order = default_pipeline_order()
+    enabled = {n: _task_default_enabled(n, config_dir) for n in order}
+    return {
+        "current": DEFAULT_DRAGON_CONFIG,
+        "configs": {DEFAULT_DRAGON_CONFIG: {"order": order, "enabled": enabled}},
+    }
+
+
+def normalize_onedragon(raw: Any, config_dir: Optional[str] = None) -> dict:
+    """把 onedragon.yaml 的各种旧写法统一成 ``{current, configs:{name:{order,enabled}}}``。"""
+    if not isinstance(raw, dict):
+        return build_default_onedragon(config_dir)
+    configs_raw = raw.get("configs")
+    if not isinstance(configs_raw, dict) or not configs_raw:
+        # 兼容简式：顶层直接写 order / enabled
+        if "order" in raw or "enabled" in raw:
+            configs_raw = {DEFAULT_DRAGON_CONFIG: {"order": raw.get("order"),
+                                                    "enabled": raw.get("enabled")}}
+        else:
+            return build_default_onedragon(config_dir)
+    configs: dict[str, dict] = {}
+    fallback_order: Optional[list[str]] = None
+    for name, spec in configs_raw.items():
+        if not isinstance(spec, dict):
+            continue
+        order_raw = spec.get("order")
+        if isinstance(order_raw, list):
+            order = [str(n) for n in order_raw if isinstance(n, str)]
+        else:
+            if fallback_order is None:
+                fallback_order = default_pipeline_order()
+            order = list(fallback_order)
+        enabled_raw = spec.get("enabled")
+        enabled: dict[str, bool] = {}
+        if isinstance(enabled_raw, dict):
+            enabled = {str(k): bool(v) for k, v in enabled_raw.items()}
+        elif isinstance(enabled_raw, list):
+            enabled = {str(n): True for n in enabled_raw}
+        for n in order:
+            if n not in enabled:
+                enabled[n] = _task_default_enabled(n, config_dir)
+        configs[str(name)] = {"order": order, "enabled": enabled}
+    if not configs:
+        return build_default_onedragon(config_dir)
+    current = str(raw.get("current") or "")
+    if current not in configs:
+        current = (DEFAULT_DRAGON_CONFIG if DEFAULT_DRAGON_CONFIG in configs
+                   else next(iter(configs)))
+    return {"current": current, "configs": configs}
+
+
+def load_onedragon(config_dir: Optional[str] = None) -> dict:
+    path = onedragon_path(config_dir)
+    if not os.path.exists(path):
+        return build_default_onedragon(config_dir)
+    return normalize_onedragon(_read_yaml(path, None), config_dir)
+
+
+def save_onedragon(data: dict, config_dir: Optional[str] = None) -> None:
+    header = (
+        "# 一条龙配置（GUI「一条龙」页维护，也可以手改）\n"
+        "# current: 当前使用的配置名\n"
+        "# configs.<配置名>.order: 任务执行顺序（任务名，来自 bso_gi.tasks.registry）\n"
+        "# configs.<配置名>.enabled: 这套配置里每个任务是否启用\n"
+    )
+    _write_text_atomic(onedragon_path(config_dir), _dump_yaml(data, header))
+
+
+def ensure_onedragon_file(config_dir: Optional[str] = None) -> None:
+    if not os.path.exists(onedragon_path(config_dir)):
+        save_onedragon(build_default_onedragon(config_dir), config_dir)
+
+
+def dragon_new_config(data: dict, name: str, copy_from: Optional[str] = None) -> dict:
+    """新建一套配置（默认复制当前配置的顺序与启用状态）。"""
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("配置名不能为空")
+    configs = data.setdefault("configs", {})
+    if name in configs:
+        raise ValueError(f"配置已存在：{name}")
+    src = configs.get(copy_from or data.get("current")) or {}
+    configs[name] = {"order": list(src.get("order", [])),
+                     "enabled": dict(src.get("enabled", {}))}
+    return data
+
+
+def dragon_rename_config(data: dict, old: str, new: str) -> dict:
+    new = str(new or "").strip()
+    if not new:
+        raise ValueError("配置名不能为空")
+    configs = data.get("configs", {})
+    if old not in configs:
+        raise ValueError(f"配置不存在：{old}")
+    if new == old:
+        return data
+    if new in configs:
+        raise ValueError(f"配置已存在：{new}")
+    data["configs"] = {(new if k == old else k): v for k, v in configs.items()}
+    if data.get("current") == old:
+        data["current"] = new
+    return data
+
+
+def dragon_delete_config(data: dict, name: str) -> dict:
+    configs = data.get("configs", {})
+    if name not in configs:
+        raise ValueError(f"配置不存在：{name}")
+    if len(configs) <= 1:
+        raise ValueError("至少要保留一个配置")
+    del configs[name]
+    if data.get("current") == name:
+        data["current"] = next(iter(configs))
+    return data
+
+
+# ── 实时触发（configs/triggers*.yaml）───────────────────────────────────────
+TRIGGERS_DEFAULT_TEXT = (
+    "# 实时触发配置（GUI「实时触发」页读取 configs/triggers*.yaml）\n"
+    "#\n"
+    "# 写法一：triggers 列表\n"
+    "#   triggers:\n"
+    "#     - name: auto_claim_rewards\n"
+    "#       label: 检测到主界面 → 领取奖励\n"
+    "#       enabled: false\n"
+    "#       when: {state: main_hud}\n"
+    "#       action: {task: claim_rewards}\n"
+    "#       cooldown: 300\n"
+    "# 写法二：triggers 映射（键作为名字）\n"
+    "#   triggers:\n"
+    "#     auto_claim_rewards: {label: 检测到主界面, enabled: false, when: ..., action: ...}\n"
+    "#\n"
+    "# 触发器里的 enabled（也兼容 enable / switch）可以在 GUI 里勾选，会写回这个文件。\n"
+    "triggers: []\n"
+)
+
+
+def trigger_files(config_dir: Optional[str] = None) -> list[str]:
+    import glob
+
+    base = config_dir_of(config_dir)
+    return sorted(glob.glob(os.path.join(base, "triggers*.yaml")))
+
+
+def ensure_triggers_file(config_dir: Optional[str] = None) -> str:
+    """没有任何 triggers*.yaml 时，建一个空结构（triggers: []）。"""
+    files = trigger_files(config_dir)
+    if files:
+        return files[0]
+    path = os.path.join(config_dir_of(config_dir), "triggers.yaml")
+    _write_text_atomic(path, TRIGGERS_DEFAULT_TEXT)
+    return path
+
+
+def _trigger_entry(path: str, item: Any, fmt: str, key: Any, default_name: str) -> Optional[dict]:
+    if not isinstance(item, dict):
+        return None
+    for candidate in ("enabled", "enable", "switch"):
+        if candidate in item:
+            enabled_key = candidate
+            break
+    else:
+        enabled_key = "enabled"
+    name = str(item.get("name") or default_name)
+    label = str(item.get("label") or item.get("title") or item.get("description")
+                or item.get("desc") or name)
+    description = str(item.get("description") or item.get("desc") or "")
+    if description == label:
+        description = ""
+    enabled_raw = item.get(enabled_key, False)
+    return {
+        "file": path,
+        "format": fmt,
+        "key": key,
+        "name": name,
+        "label": label,
+        "description": description,
+        "enabled": bool(enabled_raw),
+        "enabled_key": enabled_key,
+    }
+
+
+def _entries_from_trigger_raw(path: str, raw: Any) -> list[dict]:
+    out: list[dict] = []
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if isinstance(raw, list):
+        for i, item in enumerate(raw):
+            entry = _trigger_entry(path, item, "list", i, f"{stem}#{i + 1}")
+            if entry:
+                out.append(entry)
+        return out
+    if not isinstance(raw, dict):
+        return out
+    trg = raw.get("triggers")
+    if isinstance(trg, list):
+        for i, item in enumerate(trg):
+            entry = _trigger_entry(path, item, "triggers_list", i, f"{stem}#{i + 1}")
+            if entry:
+                out.append(entry)
+    elif isinstance(trg, dict):
+        for name, item in trg.items():
+            entry = _trigger_entry(path, item, "triggers_map", str(name), str(name))
+            if entry:
+                out.append(entry)
+    else:
+        meta = {"version", "enabled", "current", "config", "name"}
+        for name, item in raw.items():
+            if name in meta or not isinstance(item, dict):
+                continue
+            entry = _trigger_entry(path, item, "map", str(name), str(name))
+            if entry:
+                out.append(entry)
+    return out
+
+
+def load_trigger_entries(config_dir: Optional[str] = None) -> list[dict]:
+    entries: list[dict] = []
+    for path in trigger_files(config_dir):
+        raw = _read_yaml(path, None)
+        entries.extend(_entries_from_trigger_raw(path, raw))
+    return entries
+
+
+def set_trigger_enabled(entry: dict, enabled: bool) -> None:
+    """把某个触发器的 enabled 写回它所在的 triggers*.yaml。"""
+    path = entry["file"]
+    fmt = entry["format"]
+    key = entry["key"]
+    raw = _read_yaml(path, None)
+    target: Any = None
+    if fmt == "list":
+        if isinstance(raw, list) and isinstance(key, int) and 0 <= key < len(raw):
+            target = raw[key]
+    elif fmt == "triggers_list":
+        seq = raw.get("triggers") if isinstance(raw, dict) else None
+        if isinstance(seq, list) and isinstance(key, int) and 0 <= key < len(seq):
+            target = seq[key]
+    elif fmt == "triggers_map":
+        seq = raw.get("triggers") if isinstance(raw, dict) else None
+        if isinstance(seq, dict):
+            target = seq.get(key)
+    else:  # map：顶层 name → dict
+        if isinstance(raw, dict):
+            target = raw.get(key)
+    if not isinstance(target, dict):
+        raise ValueError(f"触发器已不存在（文件被改过）：{entry.get('name')}")
+    target[entry.get("enabled_key") or "enabled"] = bool(enabled)
+    _write_text_atomic(path, _dump_yaml(raw))
+
 
 class AppFrame(ttk.Frame):
-    def __init__(self, master: tk.Tk):
+    def __init__(self, master: tk.Tk, config_dir: Optional[str] = None):
         super().__init__(master, padding=0)
         self.pack(fill='both', expand=True)
         self.master.title('BsoGI · 蓝色星原：旅谣 助手')
@@ -29,7 +636,28 @@ class AppFrame(ttk.Frame):
             pass
         self.log_q: queue.Queue[str] = queue.Queue()
         self.worker = None; self.core = None; self.stop_flag = threading.Event()
+        # 配置目录（测试时指到临时目录，不碰真实的 configs/）
+        self.config_dir = config_dir_of(config_dir)
         self._stats = {'runs': 0, 'ok': 0, 'last': '尚未运行'}
+        # 一条龙 / 实时触发的状态先占位，页面构建时再填
+        self._dragon: dict = {"current": DEFAULT_DRAGON_CONFIG, "configs": {}}
+        self._pipeline_cfg = DEFAULT_DRAGON_CONFIG
+        self._pipeline_rows: list[dict] = []
+        self._pipeline_cards: dict[str, dict] = {}
+        self._expanded_cards: set[str] = set()
+        self._drag_name: Optional[str] = None
+        self._trigger_entries: list[dict] = []
+        self._trigger_rows: list[dict] = []
+        self._task_dialog = None
+        self._task_dialog_state: Optional[dict] = None
+        self.pipeline_app = None
+        self._pipeline_thread = None
+        self._pipeline_stop = threading.Event()
+        # 没配置文件就建空的（onedragon.yaml / triggers.yaml）
+        ensure_onedragon_file(self.config_dir)
+        ensure_triggers_file(self.config_dir)
+        self._wheel_canvases: set = set()
+        self.bind_all('<MouseWheel>', self._dispatch_wheel, add='+')
         self._build_nav(); self._build_content(); self._build_pages()
         self._show_page('home')
         self.after(250, self._scan_servers)   # 自动扫描磁盘上的官服 / B服
@@ -277,6 +905,13 @@ class AppFrame(ttk.Frame):
 
     def _stop_manage(self):
         try:
+            self._pipeline_stop.set()
+            app = getattr(self, 'pipeline_app', None)
+            if app is not None:
+                app.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             if self.core:
                 self.core.stop()
         except Exception:  # noqa: BLE001
@@ -434,7 +1069,10 @@ class AppFrame(ttk.Frame):
                 servers = discover_servers()
             except Exception:  # noqa: BLE001
                 servers = []
-            self.master.after(0, lambda: self._apply_servers(servers))
+            try:
+                self.master.after(0, lambda: self._apply_servers(servers))
+            except Exception:  # noqa: BLE001  窗口已销毁
+                pass
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -492,49 +1130,830 @@ class AppFrame(ttk.Frame):
         self._light_label(c, '全局热键  开始 Ctrl+Alt+F9   ·   停止 Ctrl+Alt+F10   ·   暂停 Ctrl+Alt+F11   ·   截图 Ctrl+Alt+F12',
                           9, '#7a8190').pack(side='left', padx=18, pady=12)
 
-    def _build_trigger(self, p):
-        self._simple_page(p, '实时触发', '窗口监听、快捷键和后台触发条件', [
-            ('开始监听', self._start), ('停止托管', self._stop), ('刷新状态', self._refresh_status)])
+    # ══ 通用：可滚动区域 / 参数控件 ══════════════════════════════════════
+    def _scroll_area(self, parent, bg=CARD):
+        """在 parent 里做一块可滚动的区域，返回 (canvas, inner_frame)。"""
+        wrap = tk.Frame(parent, bg=bg)
+        wrap.pack(fill='both', expand=True)
+        canvas = tk.Canvas(wrap, bg=bg, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=canvas.yview)
+        inner = tk.Frame(canvas, bg=bg)
+        win = canvas.create_window((0, 0), window=inner, anchor='nw')
+        inner.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(win, width=e.width))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self._wheel_canvases.add(canvas)
+        return canvas, inner
 
-    def _build_pipeline(self, p):
-        """一条龙：左「任务列表」右「配置」（照 BetterGI 的布局：任务链 + 配置）。"""
-        head = self._section(p, '一条龙', '按顺序运行打开游戏、检测和日常任务', top=18)
-        row = tk.Frame(head, bg=CARD); row.pack(fill='x', padx=18, pady=12)
-        for text, fn in [('运行预检', self._run_doctor), ('启动游戏', self._launch_game), ('开始托管', self._start)]:
-            self._btn(row, text=text, command=fn, padx=10, pady=6).pack(side='left', padx=(0, 6))
-
-        body = tk.Frame(p, bg=BG); body.pack(fill='both', expand=True, padx=24, pady=(0, 10))
-        left = tk.Frame(body, bg=CARD); left.pack(side='left', fill='both', expand=True, padx=(0, 8))
-        right = tk.Frame(body, bg=CARD); right.pack(side='left', fill='both', expand=True, padx=(8, 0))
-
-        tk.Label(left, text='任务列表', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(anchor='w', padx=12, pady=(10, 4))
-        self.txt_pipeline = tk.Text(left, height=14, bg=CARD, fg=TEXT, relief='flat',
-                                    font=('Consolas', 10), wrap='word', padx=10, pady=6)
-        self.txt_pipeline.pack(fill='both', expand=True, padx=8, pady=(0, 10))
+    def _dispatch_wheel(self, event):
+        """全局滚轮分发：按鼠标位置找最近的滚动区（子控件上也能滚）。"""
         try:
-            from bso_gi.tasks.registry import all_tasks
-            tasks = all_tasks()
-            order = [n for n in ('open_game', 'claim_rewards', 'home_base', 'order_board', 'daily_commission', 'combat')
-                     if n in tasks]
-            lines = []
-            for i, name in enumerate(order, 1):
-                cls = tasks[name]
-                lines.append(f'{i}. {cls.label}    {"启用" if cls.default_enabled else "停用"}')
-            self.txt_pipeline.insert('end', '\n'.join(lines))
-        except Exception as e:  # noqa: BLE001
-            self.txt_pipeline.insert('end', f'加载失败: {e}')
+            w = self.master.winfo_containing(event.x_root, event.y_root)
+        except Exception:  # noqa: BLE001
+            return
+        canvas = None
+        while w is not None and w is not self.master:
+            if w in self._wheel_canvases:
+                canvas = w
+                break
+            try:
+                w = w.master
+            except Exception:  # noqa: BLE001
+                break
+        if canvas is not None:
+            try:
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units')
+            except Exception:  # noqa: BLE001
+                pass
 
-        tk.Label(right, text='配置', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(anchor='w', padx=12, pady=(10, 4))
-        tk.Label(right, text='默认配置（按上面任务列表顺序执行）', bg=CARD, fg=DIM,
-                 font=(FONT, 10)).pack(anchor='w', padx=12)
-        self.txt_pipeline_cfg = tk.Text(right, height=14, bg=CARD, fg=TEXT, relief='flat',
-                                        font=('Consolas', 10), wrap='word', padx=10, pady=6)
-        self.txt_pipeline_cfg.pack(fill='both', expand=True, padx=8, pady=(4, 10))
-        self.txt_pipeline_cfg.insert('end',
-            '一条龙 = 按顺序执行已启用的任务：\n'
-            '  1. 启动游戏\n  2. 领取邮件活跃\n  3. 家园收取\n  4. 订单看板\n\n'
-            '要改顺序/开关：到「独立任务」页启用/禁用对应任务。\n'
-            '  （点「开始托管」开始跑，点顶部「■ 停止」停）')
+    def _build_param_rows(self, parent, name, specs, cfg, on_change=None):
+        """把一组参数排成 label + 控件 的表单行，返回 [{'spec','var','widget'}]。"""
+        try:
+            bg = parent.cget('bg')
+        except Exception:  # noqa: BLE001
+            bg = CARD
+        rows = []
+        for i, spec in enumerate(specs):
+            value = cfg_get(cfg or {}, spec.key, spec.default)
+            tk.Label(parent, text=spec.label or spec.key, bg=bg, fg=TEXT,
+                     font=(FONT, 10), anchor='w').grid(
+                row=i, column=0, sticky='w', padx=(10, 8), pady=3)
+            if spec.kind == 'bool':
+                var = tk.BooleanVar(value=bool(value))
+                widget = tk.Checkbutton(parent, text='开启', variable=var, bg=bg, fg=TEXT,
+                                        activebackground=bg, selectcolor=bg, font=(FONT, 9))
+                widget.grid(row=i, column=1, sticky='w', padx=4, pady=3)
+            elif spec.kind == 'choice':
+                var = tk.StringVar(value='' if value is None else str(value))
+                widget = ttk.Combobox(parent, textvariable=var, values=list(spec.choices),
+                                      state='readonly', width=20)
+                widget.grid(row=i, column=1, sticky='w', padx=4, pady=3)
+            elif spec.kind in ('int', 'float') and spec.minimum is not None and spec.maximum is not None:
+                var = tk.StringVar(value=param_to_text(value, spec))
+                widget = ttk.Spinbox(parent, textvariable=var, from_=spec.minimum,
+                                     to=spec.maximum, width=16,
+                                     increment=1 if spec.kind == 'int' else 0.05)
+                widget.grid(row=i, column=1, sticky='w', padx=4, pady=3)
+            else:
+                var = tk.StringVar(value=param_to_text(value, spec))
+                widget = ttk.Entry(parent, textvariable=var, width=32)
+                widget.grid(row=i, column=1, sticky='ew', padx=4, pady=3)
+            tk.Label(parent, text=spec.hint or '', bg=bg, fg=DIM, font=(FONT, 8),
+                     anchor='w').grid(row=i, column=2, sticky='w', padx=(6, 8), pady=3)
+            if on_change is not None:
+                if spec.kind == 'bool':
+                    widget.configure(command=lambda s=spec, v=var: on_change(s, v))
+                elif spec.kind == 'choice':
+                    widget.bind('<<ComboboxSelected>>',
+                                lambda e, s=spec, v=var: on_change(s, v))
+                else:
+                    widget.bind('<FocusOut>', lambda e, s=spec, v=var: on_change(s, v))
+                    widget.bind('<Return>', lambda e, s=spec, v=var: on_change(s, v))
+            rows.append({'spec': spec, 'var': var, 'widget': widget})
+        return rows
+
+    @staticmethod
+    def _collect_param_rows(rows):
+        out = {}
+        for row in rows:
+            spec = row['spec']
+            out[spec.key] = coerce_param(row['var'].get(), spec)
+        return out
+
+    def _on_param_change(self, name, spec, var):
+        """卡片里的控件改了 → 写回 configs/tasks/<name>.yaml。"""
+        try:
+            self._apply_task_params(name, {spec.key: var.get()}, rebuild=False)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'参数保存失败 {name}.{spec.key}: {e}')
+            try:
+                messagebox.showerror('参数格式不对', str(e), parent=self.master)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        return True
+
+    def _apply_task_params(self, name, updates, rebuild=False):
+        """校验并写回任务参数。返回写回后的完整配置 dict。"""
+        cfg = load_task_cfg_for(name, self.config_dir)
+        specs = {s.key: s for s in param_specs_for(name, cfg)}
+        coerced = {}
+        for key, raw in updates.items():
+            spec = specs.get(key)
+            coerced[key] = coerce_param(raw, spec) if spec is not None else raw
+        for key, value in coerced.items():
+            cfg_set(cfg, key, value)
+        save_task_cfg_for(name, cfg, self.config_dir)
+        shown = ', '.join(f'{k}={v}' for k, v in coerced.items())
+        self._log(f'已保存 {name}: {shown[:180]}')
+        if 'enabled' in coerced and hasattr(self, 'tree'):
+            try:
+                vals = list(self.tree.item(name, 'values'))
+                if len(vals) > 1:
+                    vals[1] = '是' if coerced['enabled'] else '否'
+                    self.tree.item(name, values=vals)
+            except Exception:  # noqa: BLE001  树里可能没有这个任务
+                pass
+        if rebuild and hasattr(self, '_pipeline_cards_frame'):
+            try:
+                self._rebuild_pipeline_cards()
+            except Exception:  # noqa: BLE001
+                pass
+        return cfg
+
+    # ══ 实时触发 ══════════════════════════════════════════════════════════
+    def _build_trigger(self, p):
+        """实时触发：列出 configs/triggers*.yaml 里的触发器，可勾选启用（写回 enabled）。"""
+        head = tk.Frame(p, bg=BG); head.pack(fill='x', padx=24, pady=(18, 4))
+        self._label(head, '实时触发', 16, TEXT, bold=True).pack(anchor='w')
+        self._label(head, '触发器定义在 configs/triggers*.yaml（状态 / 热键 / 窗口条件）；'
+                           '勾选启用会写回对应文件', 10, DIM).pack(anchor='w', pady=(3, 0))
+        card = tk.Frame(p, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        card.pack(fill='both', expand=True, padx=24, pady=(8, 10))
+        top = tk.Frame(card, bg=CARD); top.pack(fill='x', padx=12, pady=(10, 6))
+        tk.Label(top, text='触发器列表', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(side='left')
+        self.lbl_trigger_count = tk.Label(top, text='', bg=CARD, fg=DIM, font=(FONT, 9))
+        self.lbl_trigger_count.pack(side='left', padx=(10, 0))
+        self._btn(top, text='刷新', command=self._refresh_triggers, bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=12, pady=5).pack(side='right')
+        self._btn(top, text='打开配置目录', command=lambda: _open(self.config_dir), bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=12, pady=5).pack(side='right', padx=(0, 6))
+        self._trigger_canvas, self._trigger_frame = self._scroll_area(card)
+        self._refresh_triggers()
+
+    def _refresh_triggers(self):
+        if not hasattr(self, '_trigger_frame'):
+            return
+        for w in self._trigger_frame.winfo_children():
+            w.destroy()
+        self._trigger_rows = []
+        try:
+            ensure_triggers_file(self.config_dir)
+            entries = load_trigger_entries(self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            entries = []
+            self._log(f'读取触发器配置失败: {e}')
+        self._trigger_entries = entries
+        try:
+            self.lbl_trigger_count.configure(text=f'共 {len(entries)} 个 · configs/triggers*.yaml')
+        except Exception:  # noqa: BLE001
+            pass
+        if not entries:
+            tk.Label(self._trigger_frame,
+                     text='还没有触发器。\n在 configs/triggers.yaml 里按文件开头的说明添加 triggers 条目，\n'
+                          '再点「刷新」即可在这里开关。',
+                     bg=CARD, fg=DIM, font=(FONT, 9), justify='left').pack(anchor='w', padx=14, pady=16)
+            return
+        for entry in entries:
+            row = tk.Frame(self._trigger_frame, bg=CARD, highlightbackground=BORDER,
+                           highlightthickness=1)
+            row.pack(fill='x', padx=8, pady=4)
+            var = tk.BooleanVar(value=bool(entry.get('enabled')))
+            chk = tk.Checkbutton(row, variable=var, bg=CARD, fg=TEXT, activebackground=CARD,
+                                 selectcolor=CARD,
+                                 command=lambda e=entry, v=var: self._set_trigger_enabled(e, v.get()))
+            chk.pack(side='left', padx=(8, 4), pady=7)
+            text_col = tk.Frame(row, bg=CARD)
+            text_col.pack(side='left', fill='x', expand=True, pady=5)
+            tk.Label(text_col, text=entry.get('label') or entry.get('name') or '触发器',
+                     bg=CARD, fg=TEXT, font=(FONT, 10), anchor='w').pack(anchor='w')
+            src = ''
+            try:
+                src = os.path.relpath(entry.get('file', ''), ROOT) if entry.get('file') else ''
+            except Exception:  # noqa: BLE001
+                src = str(entry.get('file', ''))
+            sub_line = ' · '.join(x for x in (entry.get('description') or '', src) if x)
+            if sub_line:
+                tk.Label(text_col, text=sub_line, bg=CARD, fg=DIM, font=(FONT, 8),
+                         anchor='w').pack(anchor='w')
+            tk.Label(row, text=str(entry.get('name') or ''), bg=CARD, fg=DIM,
+                     font=(FONT, 8)).pack(side='right', padx=8)
+            self._trigger_rows.append({'entry': entry, 'var': var, 'frame': row, 'check': chk})
+
+    def _set_trigger_enabled(self, entry, enabled):
+        try:
+            set_trigger_enabled(entry, bool(enabled))
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存触发器失败: {e}')
+            return False
+        entry['enabled'] = bool(enabled)
+        self._log(f"触发器 {entry.get('name')}：{'启用' if enabled else '停用'}")
+        return True
+
+    # ══ 一条龙 ════════════════════════════════════════════════════════════
+    def _build_pipeline(self, p):
+        """一条龙：左「任务列表」右「配置」（任务链 + 可展开配置卡片的布局）。"""
+        head = tk.Frame(p, bg=BG); head.pack(fill='x', padx=24, pady=(18, 4))
+        self._label(head, '一条龙', 16, TEXT, bold=True).pack(anchor='w')
+        self._label(head, '按顺序执行启用的任务 · 顺序 / 启用保存在 configs/onedragon.yaml · '
+                           '参数写回 configs/tasks/<name>.yaml', 10, DIM).pack(anchor='w', pady=(3, 0))
+
+        body = tk.Frame(p, bg=BG); body.pack(fill='both', expand=True, padx=24, pady=(6, 10))
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=5); body.columnconfigure(1, weight=6)
+        left = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        right = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        right.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
+
+        # 左栏：任务列表（▶ 运行 / ＋ 添加任务）
+        lhead = tk.Frame(left, bg=CARD); lhead.pack(fill='x', padx=12, pady=(10, 6))
+        tk.Label(lhead, text='任务列表', bg=CARD, fg=TEXT,
+                 font=(FONT, 11, 'bold')).pack(side='left')
+        self._btn(lhead, text='＋ 添加任务', command=self._pipeline_add_task_menu,
+                  bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE,
+                  radius=10, padx=10, pady=5).pack(side='right')
+        self.btn_pipeline_run = self._btn(lhead, text='▶ 运行', command=self._run_pipeline,
+                                          bg=BLUE, fg='white', hover='#669dff', active=BLUE,
+                                          radius=10, padx=12, pady=5)
+        self.btn_pipeline_run.pack(side='right', padx=(0, 6))
+        self._pipeline_rows_canvas, self._pipeline_rows_frame = self._scroll_area(left)
+
+        # 右栏：配置下拉 + 新建/重命名/删除 + 参数卡片
+        rhead = tk.Frame(right, bg=CARD); rhead.pack(fill='x', padx=12, pady=(10, 6))
+        tk.Label(rhead, text='配置', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(side='left')
+        self.var_dragon_cfg = tk.StringVar(value=self._pipeline_cfg)
+        self.cb_dragon_cfg = ttk.Combobox(rhead, textvariable=self.var_dragon_cfg,
+                                          state='readonly', width=16)
+        self.cb_dragon_cfg.pack(side='left', padx=(10, 6))
+        self.cb_dragon_cfg.bind('<<ComboboxSelected>>', self._on_dragon_config_change)
+        for text, fn in (('删除', self._dragon_delete_clicked),
+                         ('重命名', self._dragon_rename_clicked),
+                         ('新建', self._dragon_new_clicked)):
+            self._btn(rhead, text=text, command=fn, bg=CARD2, fg=TEXT, hover='#e6e9f0',
+                      active=BLUE, radius=10, padx=9, pady=5).pack(side='right', padx=(4, 0))
+        self._pipeline_cards_canvas, self._pipeline_cards_frame = self._scroll_area(right)
+
+        try:
+            self._dragon = load_onedragon(self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'读取 onedragon.yaml 失败: {e}')
+            self._dragon = build_default_onedragon(self.config_dir)
+        self._pipeline_cfg = self._dragon.get('current') or DEFAULT_DRAGON_CONFIG
+        self._refresh_pipeline_all()
+
+    def _pipe_cfg(self):
+        """当前一条龙配置的字典（order / enabled）。"""
+        configs = self._dragon.setdefault('configs', {})
+        cfg = configs.get(self._pipeline_cfg)
+        if not isinstance(cfg, dict):
+            cfg = {'order': [], 'enabled': {}}
+            configs[self._pipeline_cfg] = cfg
+        cfg.setdefault('order', [])
+        cfg.setdefault('enabled', {})
+        return cfg
+
+    def _save_dragon(self):
+        self._dragon['current'] = self._pipeline_cfg
+        save_onedragon(self._dragon, self.config_dir)
+
+    def _refresh_pipeline_all(self):
+        names = list(self._dragon.get('configs', {}).keys())
+        if names and self._pipeline_cfg not in names:
+            self._pipeline_cfg = names[0]
+        try:
+            self.cb_dragon_cfg.configure(values=names)
+            self.var_dragon_cfg.set(self._pipeline_cfg)
+        except Exception:  # noqa: BLE001
+            pass
+        self._rebuild_pipeline_rows()
+        self._rebuild_pipeline_cards()
+
+    def _rebuild_pipeline_rows(self):
+        if not hasattr(self, '_pipeline_rows_frame'):
+            return
+        for w in self._pipeline_rows_frame.winfo_children():
+            w.destroy()
+        self._pipeline_rows = []
+        try:
+            registry = task_registry()
+        except Exception as e:  # noqa: BLE001
+            registry = {}
+            self._log(f'任务注册表加载失败: {e}')
+        order = [n for n in self._pipe_cfg().get('order', []) if n in registry]
+        enabled = self._pipe_cfg().get('enabled', {}) or {}
+        if not order:
+            tk.Label(self._pipeline_rows_frame,
+                     text='任务列表是空的，点右上角「＋ 添加任务」添加。',
+                     bg=CARD, fg=DIM, font=(FONT, 9)).pack(anchor='w', padx=12, pady=12)
+            return
+        for i, name in enumerate(order, 1):
+            cls = registry[name]
+            row = tk.Frame(self._pipeline_rows_frame, bg=CARD, highlightbackground=BORDER,
+                           highlightthickness=1)
+            row.pack(fill='x', padx=8, pady=4)
+            seq = tk.Label(row, text=str(i), bg=CARD, fg=DIM, width=2,
+                           font=(FONT, 10), anchor='e')
+            seq.pack(side='left', padx=(8, 4), pady=7)
+            handle = tk.Label(row, text='⋮⋮', bg=CARD, fg=DIM, cursor='fleur',
+                              font=(FONT, 11, 'bold'))
+            handle.pack(side='left', padx=(0, 6), pady=6)
+            var = tk.BooleanVar(value=bool(enabled.get(name, False)))
+            chk = tk.Checkbutton(row, variable=var, bg=CARD, fg=TEXT, activebackground=CARD,
+                                 selectcolor=CARD,
+                                 command=lambda n=name, v=var: self._pipeline_set_enabled(n, v.get()))
+            chk.pack(side='left', padx=(0, 4))
+            tk.Label(row, text=cls.label, bg=CARD, fg=TEXT, font=(FONT, 10),
+                     anchor='w').pack(side='left', fill='x', expand=True, pady=7)
+            tk.Label(row, text=name, bg=CARD, fg=DIM, font=(FONT, 8)).pack(side='left', padx=(0, 6))
+            rm = tk.Label(row, text='✕', bg=CARD, fg=DIM, cursor='hand2', font=(FONT, 9))
+            rm.pack(side='right', padx=8)
+            rm.bind('<Button-1>', lambda e, n=name: self._pipeline_remove_task(n))
+            handle.bind('<ButtonPress-1>', lambda e, n=name: self._drag_start(n, e))
+            handle.bind('<B1-Motion>', self._drag_motion)
+            handle.bind('<ButtonRelease-1>', self._drag_end)
+            self._pipeline_rows.append({'name': name, 'frame': row, 'var': var, 'check': chk,
+                                        'seq': seq, 'handle': handle})
+
+    # ── 拖动排序 ──────────────────────────────────────────────────────────
+    def _drag_start(self, name, event=None):
+        self._drag_name = name
+        for r in self._pipeline_rows:
+            if r['name'] == name:
+                try:
+                    r['frame'].configure(highlightbackground=BLUE, highlightthickness=2)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _drag_motion(self, event=None):
+        return None  # 松手时按指针位置一次算完，拖动过程中只做高亮
+
+    def _drag_end(self, event=None):
+        name = self._drag_name
+        self._drag_name = None
+        if not name or event is None or not self._pipeline_rows:
+            self._rebuild_pipeline_rows()
+            return
+        remaining = []
+        for r in self._pipeline_rows:
+            if r['name'] == name:
+                continue
+            try:
+                mid = r['frame'].winfo_rooty() + r['frame'].winfo_height() / 2.0
+            except Exception:  # noqa: BLE001
+                mid = 0
+            remaining.append((r['name'], mid))
+        y = event.y_root
+        new_index = sum(1 for _n, mid in remaining if y > mid)
+        new_order = [n for n, _mid in remaining]
+        new_order.insert(min(max(new_index, 0), len(new_order)), name)
+        self._pipeline_reorder(new_order)
+
+    def _pipeline_reorder(self, new_order):
+        cfg = self._pipe_cfg()
+        old = list(cfg.get('order', []))
+        try:
+            known = set(task_registry())
+        except Exception:  # noqa: BLE001
+            known = set(new_order)
+        order = [n for n in new_order if n in known]
+        if order == old:
+            self._rebuild_pipeline_rows()
+            return False
+        cfg['order'] = order
+        enabled = cfg.setdefault('enabled', {})
+        for n in order:
+            enabled.setdefault(n, True)
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._log('一条龙顺序：' + ' → '.join(order))
+        self._rebuild_pipeline_rows()
+        self._rebuild_pipeline_cards()
+        return True
+
+    def _pipeline_move(self, name, new_index):
+        """把任务移到指定下标（拖动排序的编程入口，测试也用它）。"""
+        order = list(self._pipe_cfg().get('order', []))
+        if name not in order:
+            return False
+        order.remove(name)
+        idx = max(0, min(int(new_index), len(order)))
+        order.insert(idx, name)
+        return self._pipeline_reorder(order)
+
+    def _pipeline_set_enabled(self, name, value):
+        self._pipe_cfg().setdefault('enabled', {})[name] = bool(value)
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+            return False
+        self._log(f'一条龙：{name} {"启用" if value else "停用"}')
+        return True
+
+    def _pipeline_add_task_menu(self):
+        try:
+            registry = task_registry()
+        except Exception:  # noqa: BLE001
+            registry = {}
+        current = set(self._pipe_cfg().get('order', []))
+        avail = [n for n in registry if n not in current]
+        if not avail:
+            self._log('没有可添加的任务了')
+            return
+        menu = tk.Menu(self.master, tearoff=0)
+        for n in avail:
+            menu.add_command(label=f'{registry[n].label}  ({n})',
+                             command=lambda name=n: self._pipeline_add_task(name))
+        try:
+            menu.tk_popup(self.master.winfo_pointerx(), self.master.winfo_pointery())
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _pipeline_add_task(self, name):
+        try:
+            registry = task_registry()
+        except Exception:  # noqa: BLE001
+            registry = {}
+        if name not in registry:
+            self._log(f'未知任务：{name}')
+            return False
+        cfg = self._pipe_cfg()
+        order = cfg.setdefault('order', [])
+        if name in order:
+            self._log(f'任务已经在一条龙列表里：{name}')
+            return False
+        order.append(name)
+        cfg.setdefault('enabled', {})[name] = True
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._rebuild_pipeline_rows()
+        self._rebuild_pipeline_cards()
+        self._log(f'一条龙：已添加任务 {registry[name].label}')
+        return True
+
+    def _pipeline_remove_task(self, name):
+        cfg = self._pipe_cfg()
+        order = cfg.setdefault('order', [])
+        if name not in order:
+            return False
+        order.remove(name)
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._rebuild_pipeline_rows()
+        self._rebuild_pipeline_cards()
+        self._log(f'一条龙：已移除任务 {name}')
+        return True
+
+    # ── 参数卡片 ──────────────────────────────────────────────────────────
+    def _rebuild_pipeline_cards(self):
+        if not hasattr(self, '_pipeline_cards_frame'):
+            return
+        for w in self._pipeline_cards_frame.winfo_children():
+            w.destroy()
+        self._pipeline_cards = {}
+        try:
+            registry = task_registry()
+        except Exception:  # noqa: BLE001
+            registry = {}
+        order = [n for n in self._pipe_cfg().get('order', []) if n in registry]
+        if not order:
+            tk.Label(self._pipeline_cards_frame, text='没有任务配置可显示。', bg=CARD,
+                     fg=DIM, font=(FONT, 9)).pack(anchor='w', padx=12, pady=12)
+            return
+        for name in order:
+            self._build_pipeline_card(name, registry[name])
+
+    def _build_pipeline_card(self, name, cls):
+        card = tk.Frame(self._pipeline_cards_frame, bg=CARD, highlightbackground=BORDER,
+                        highlightthickness=1)
+        card.pack(fill='x', padx=8, pady=5)
+        hdr = tk.Frame(card, bg=CARD); hdr.pack(fill='x')
+        top = tk.Frame(hdr, bg=CARD); top.pack(fill='x', padx=8, pady=(7, 0))
+        arrow = tk.Label(top, text='▾' if name in self._expanded_cards else '▸',
+                         bg=CARD, fg=DIM, font=(FONT, 10, 'bold'))
+        arrow.pack(side='left')
+        icon = tk.Label(top, text=TASK_GLYPHS.get(name, '◆'), bg=CARD, fg=BLUE,
+                        font=(FONT, 11, 'bold'))
+        icon.pack(side='left', padx=(6, 4))
+        title = tk.Label(top, text=cls.label, bg=CARD, fg=TEXT, font=(FONT, 10, 'bold'))
+        title.pack(side='left')
+        tk.Label(top, text=name, bg=CARD, fg=DIM, font=(FONT, 8)).pack(side='left', padx=(6, 0))
+        desc = tk.Label(hdr, text=cls.description, bg=CARD, fg=DIM, font=(FONT, 9),
+                        anchor='w', justify='left', wraplength=520)
+        desc.pack(fill='x', padx=(30, 8), pady=(2, 5))
+        for w in (hdr, top, arrow, icon, title, desc):
+            w.bind('<Button-1>', lambda e, n=name: self._toggle_pipeline_card(n))
+
+        try:
+            cfg = load_task_cfg_for(name, self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            cfg = {}
+            self._log(f'读取任务配置失败 {name}: {e}')
+        specs = param_specs_for(name, cfg)
+        body = tk.Frame(card, bg=CARD)
+        body.columnconfigure(1, weight=1)
+        rows = self._build_param_rows(
+            body, name, specs, cfg,
+            on_change=lambda spec, var, n=name: self._on_param_change(n, spec, var))
+        advanced = advanced_param_keys(cfg, specs)
+        if advanced:
+            tk.Label(body, text='高级参数（直接编辑 YAML）：' + ', '.join(advanced),
+                     bg=CARD, fg=DIM, font=(FONT, 8), anchor='w', justify='left',
+                     wraplength=520).grid(row=len(specs), column=0, columnspan=3,
+                                          sticky='w', padx=10, pady=(4, 8))
+        open_now = name in self._expanded_cards
+        if open_now:
+            body.pack(fill='x', pady=(0, 6))
+        self._pipeline_cards[name] = {
+            'card': card, 'header': hdr, 'body': body, 'arrow': arrow,
+            'rows': rows, 'open': open_now, 'advanced': advanced,
+        }
+
+    def _toggle_pipeline_card(self, name):
+        info = self._pipeline_cards.get(name)
+        if not info:
+            return
+        info['open'] = not info['open']
+        if info['open']:
+            self._expanded_cards.add(name)
+            info['body'].pack(fill='x', pady=(0, 6))
+            info['arrow'].configure(text='▾')
+        else:
+            self._expanded_cards.discard(name)
+            info['body'].pack_forget()
+            info['arrow'].configure(text='▸')
+
+    # ── 一条龙配置：新建 / 重命名 / 删除 / 切换 ───────────────────────────
+    def _dragon_new_clicked(self):
+        suggested = f'配置{len(self._dragon.get("configs", {})) + 1}'
+        name = simpledialog.askstring('新建配置', '配置名：', initialvalue=suggested,
+                                      parent=self.master)
+        if not name:
+            return
+        self._dragon_new(name)
+
+    def _dragon_new(self, name):
+        try:
+            dragon_new_config(self._dragon, name, copy_from=self._pipeline_cfg)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'新建配置失败：{e}')
+            return False
+        self._pipeline_cfg = str(name).strip()
+        self._dragon['current'] = self._pipeline_cfg
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._expanded_cards.clear()
+        self._refresh_pipeline_all()
+        self._log(f'一条龙：已新建配置「{self._pipeline_cfg}」')
+        return True
+
+    def _dragon_rename_clicked(self):
+        new = simpledialog.askstring('重命名配置', '新名字：', initialvalue=self._pipeline_cfg,
+                                     parent=self.master)
+        if not new:
+            return
+        self._dragon_rename(new)
+
+    def _dragon_rename(self, new):
+        old = self._pipeline_cfg
+        try:
+            dragon_rename_config(self._dragon, old, new)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'重命名失败：{e}')
+            return False
+        self._pipeline_cfg = str(new).strip()
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._refresh_pipeline_all()
+        self._log(f'一条龙：配置「{old}」改名为「{self._pipeline_cfg}」')
+        return True
+
+    def _dragon_delete_clicked(self):
+        if len(self._dragon.get('configs', {})) <= 1:
+            self._log('一条龙：至少要保留一个配置')
+            return
+        if not messagebox.askyesno('删除配置', f'删除一条龙配置「{self._pipeline_cfg}」？',
+                                   parent=self.master):
+            return
+        self._dragon_delete()
+
+    def _dragon_delete(self):
+        old = self._pipeline_cfg
+        try:
+            dragon_delete_config(self._dragon, old)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'删除配置失败：{e}')
+            return False
+        self._pipeline_cfg = self._dragon.get('current') or next(iter(self._dragon['configs']))
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._expanded_cards.clear()
+        self._refresh_pipeline_all()
+        self._log(f'一条龙：已删除配置「{old}」')
+        return True
+
+    def _on_dragon_config_change(self, _event=None):
+        name = self.var_dragon_cfg.get()
+        if name == self._pipeline_cfg or name not in self._dragon.get('configs', {}):
+            return
+        self._pipeline_cfg = name
+        self._dragon['current'] = name
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._expanded_cards.clear()
+        self._rebuild_pipeline_rows()
+        self._rebuild_pipeline_cards()
+        self._log(f'一条龙：切换到配置「{name}」')
+
+    # ── ▶ 运行：按顺序把启用任务各跑一次 ─────────────────────────────────
+    def _pipeline_enabled_names(self):
+        cfg = self._pipe_cfg()
+        enabled = cfg.get('enabled', {}) or {}
+        try:
+            known = set(task_registry())
+        except Exception:  # noqa: BLE001
+            known = set()
+        return [n for n in cfg.get('order', []) if n in known and bool(enabled.get(n, False))]
+
+    def _run_pipeline(self):
+        """▶ 运行：按当前配置的顺序，把启用的任务各跑一次（一次性调度）。"""
+        names = self._pipeline_enabled_names()
+        if not names:
+            self._log('一条龙：当前配置里没有启用的任务')
+            return False
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+        self._log('一条龙开始：' + ' → '.join(names))
+        if self.core:
+            self._log('一条龙：先停掉当前托管')
+            self._stop_manage()
+        if getattr(self, 'btn_start', None) is not None:
+            try:
+                self.btn_start.set_enabled(False)
+                self.btn_stop.set_enabled(True)
+            except Exception:  # noqa: BLE001
+                pass
+        self._pipeline_stop = threading.Event()
+
+        def work():
+            app = None
+            try:
+                from bso_gi.app import App
+                from bso_gi.config import load_task_config
+                from bso_gi.tasks.registry import all_tasks
+
+                chosen = list(names)
+
+                class _PipelineApp(App):
+                    """只装一条龙里启用的任务；顺序就是 chosen 的顺序。"""
+
+                    def _build_tasks(self):
+                        reg = all_tasks()
+                        tasks = []
+                        for n in chosen:
+                            cls = reg.get(n)
+                            if cls is None:
+                                continue
+                            task = cls(load_task_config(n))
+                            task.enabled = True  # 一条龙里启用 = 这次要跑
+                            tasks.append(task)
+                        return tasks
+
+                def on_event(ev):
+                    if ev.kind in ('start', 'finish', 'error', 'gate'):
+                        self._log(f'一条龙[{ev.task or "系统"}] {ev.message}')
+
+                app = _PipelineApp(only_tasks=list(names), on_event=on_event)
+                self.pipeline_app = app
+                app.start(run_once=True)
+                sched = getattr(app, 'scheduler', None)
+                while (sched is not None and sched.is_running
+                       and not self._pipeline_stop.is_set()):
+                    time.sleep(0.5)
+                try:
+                    app.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._log('一条龙结束')
+            except Exception as e:  # noqa: BLE001
+                self._log(f'一条龙失败: {e}')
+            finally:
+                self.pipeline_app = None
+                try:
+                    self.master.after(0, self._pipeline_done)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self._pipeline_thread = threading.Thread(target=work, daemon=True,
+                                                 name='BsoGI-onedragon')
+        self._pipeline_thread.start()
+        return True
+
+    def _pipeline_done(self):
+        if self.core is None:
+            try:
+                self.btn_start.set_enabled(True)
+                self.btn_stop.set_enabled(False)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ══ 独立任务：每任务「配置」弹窗 ═══════════════════════════════════════
+    def _open_task_config_dialog(self, name=None):
+        """打开某个任务的参数配置弹窗（独立任务页「配置」按钮 / 列表双击）。"""
+        if name is None:
+            sel = self.tree.selection() if hasattr(self, 'tree') else ()
+            if not sel:
+                self._log('先在任务列表里选一个任务，再点「配置」')
+                return None
+            name = sel[0]
+        try:
+            registry = task_registry()
+        except Exception:  # noqa: BLE001
+            registry = {}
+        cls = registry.get(name)
+        if cls is None:
+            self._log(f'未知任务：{name}')
+            return None
+        old = getattr(self, '_task_dialog', None)
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        dlg = tk.Toplevel(self.master)
+        dlg.title(f'{cls.label} · 参数配置（{name}）')
+        dlg.configure(bg=BG)
+        dlg.geometry('640x600')
+        try:
+            dlg.transient(self.master)
+        except Exception:  # noqa: BLE001
+            pass
+        self._task_dialog = dlg
+        tk.Label(dlg, text=f'{cls.label}  ({name})', bg=BG, fg=TEXT,
+                 font=(FONT, 13, 'bold')).pack(anchor='w', padx=16, pady=(14, 2))
+        tk.Label(dlg, text=cls.description, bg=BG, fg=DIM, font=(FONT, 9),
+                 wraplength=580, justify='left').pack(anchor='w', padx=16, pady=(0, 8))
+        try:
+            cfg = load_task_cfg_for(name, self.config_dir)
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        specs = param_specs_for(name, cfg)
+        mid = tk.Frame(dlg, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        mid.pack(fill='both', expand=True, padx=16, pady=(0, 8))
+        body = tk.Frame(mid, bg=CARD)
+        body.pack(fill='both', expand=True, padx=4, pady=6)
+        body.columnconfigure(1, weight=1)
+        rows = self._build_param_rows(body, name, specs, cfg, on_change=None)
+        advanced = advanced_param_keys(cfg, specs)
+        if advanced:
+            tk.Label(body, text='高级参数（直接编辑 YAML）：' + ', '.join(advanced),
+                     bg=CARD, fg=DIM, font=(FONT, 8), anchor='w', justify='left',
+                     wraplength=560).grid(row=len(specs), column=0, columnspan=3,
+                                          sticky='w', padx=10, pady=(4, 8))
+        foot = tk.Frame(dlg, bg=BG); foot.pack(fill='x', padx=16, pady=(0, 12))
+        self._btn(foot, text='保存', command=self._save_task_dialog, bg=BLUE, fg='white',
+                  hover='#669dff', active=BLUE, radius=10, padx=18, pady=7).pack(side='right')
+        self._btn(foot, text='关闭', command=dlg.destroy, bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=14, pady=7).pack(
+            side='right', padx=(0, 8))
+        try:
+            shown = os.path.relpath(task_cfg_path(name, self.config_dir), ROOT)
+        except Exception:  # noqa: BLE001
+            shown = task_cfg_path(name, self.config_dir)
+        tk.Label(foot, text=f'写回 {shown}', bg=BG, fg=DIM, font=(FONT, 8)).pack(side='left')
+        self._task_dialog_state = {'name': name, 'rows': rows, 'window': dlg,
+                                   'specs': specs, 'advanced': advanced}
+        return dlg
+
+    def _save_task_dialog(self):
+        state = getattr(self, '_task_dialog_state', None)
+        if not state:
+            return False
+        name = state['name']
+        try:
+            values = self._collect_param_rows(state['rows'])
+            self._apply_task_params(name, values, rebuild=True)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存任务配置失败 {name}: {e}')
+            try:
+                messagebox.showerror('参数格式不对', str(e),
+                                     parent=self._task_dialog or self.master)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        return True
 
     def _build_settings(self, p):
         head = self._section(p, '界面', '白色主题')
@@ -717,9 +2136,16 @@ class AppFrame(ttk.Frame):
         self.txt_hist = self._text(hist, height=8); hs = ttk.Scrollbar(hist, orient='vertical', command=self.txt_hist.yview)
         self.txt_hist.configure(yscrollcommand=hs.set); self.txt_hist.pack(side='left', fill='both', expand=True); hs.pack(side='right', fill='y')
         row = tk.Frame(parent, bg=BG); row.pack(fill='x', padx=24, pady=10)
-        for text, fn in [('启用/禁用', self._toggle_task), ('立即跑一次', self._run_task_now), ('刷新', self._reload_tasks),
+        for text, fn in [('启用/禁用', self._toggle_task), ('立即跑一次', self._run_task_now),
+                         ('配置', self._open_task_config_dialog),
+                         ('刷新', self._reload_tasks),
                          ('刷新记录', self._refresh_history), ('生成桌面快捷方式', self._make_shortcut)]:
             self._btn(row, text=text, command=fn, padx=11, pady=6).pack(side='left', padx=(0, 6))
+        # 双击任务也能打开参数配置
+        try:
+            self.tree.bind('<Double-1>', lambda e: self._open_task_config_dialog())
+        except Exception:  # noqa: BLE001
+            pass
         # 启动时就把任务列表填上（之前只有点「刷新」才填，所以页面是空的）
         try:
             self._reload_tasks()
@@ -783,13 +2209,33 @@ class AppFrame(ttk.Frame):
 
     def _refresh_status(self):
         def work():
-            from bso_gi.win32.window import AZUR_PROMILIA, find_game_window, list_candidate_windows
-            wins = list_candidate_windows(AZUR_PROMILIA); game = find_game_window(AZUR_PROMILIA)
-            lines = [f'已锁定: {game.exe_name}  {game.client_size[0]}x{game.client_size[1]}  pid={game.pid}  得分={game.score:.0f}' if game else f'未找到游戏窗口（候选 {len(wins)} 个）', '', '候选窗口:']
-            for w in wins[:6]: lines.append(f'  [{w.score:5.1f}] {w.exe_name:<22} {w.client_size[0]}x{w.client_size[1]:<5} {w.title[:44]}')
+            try:
+                from bso_gi.win32.window import AZUR_PROMILIA, find_game_window, list_candidate_windows
+                wins = list_candidate_windows(AZUR_PROMILIA); game = find_game_window(AZUR_PROMILIA)
+                lines = [f'已锁定: {game.exe_name}  {game.client_size[0]}x{game.client_size[1]}  pid={game.pid}  得分={game.score:.0f}' if game else f'未找到游戏窗口（候选 {len(wins)} 个）', '', '候选窗口:']
+                for w in wins[:6]: lines.append(f'  [{w.score:5.1f}] {w.exe_name:<22} {w.client_size[0]}x{w.client_size[1]:<5} {w.title[:44]}')
+            except Exception as e:  # noqa: BLE001
+                lines = [f'状态检测失败: {e}']
             head = lines[0]
-            self.lbl_window.configure(text=head); self._set_status('\n'.join(lines))
-        threading.Thread(target=work, daemon=True).start(); self._reload_tasks()
+
+            def apply():
+                # Tk 只能在主线程里改控件
+                try:
+                    self.lbl_window.configure(text=head)
+                    self._set_status('\n'.join(lines))
+                except Exception:  # noqa: BLE001
+                    pass
+
+            try:
+                self.master.after(0, apply)
+            except Exception:  # noqa: BLE001  窗口已销毁
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            self._reload_tasks()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _set_status(self, text):
         self.txt_status.configure(state='normal'); self.txt_status.delete('1.0', 'end'); self.txt_status.insert('1.0', text); self.txt_status.configure(state='disabled')
@@ -818,7 +2264,11 @@ class AppFrame(ttk.Frame):
                                      stderr=subprocess.STDOUT, text=True,
                                      encoding='utf-8', errors='replace',
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                for line in p.stdout: self.master.after(0, lambda line=line: (self.txt_tool.insert('end', line), self.txt_tool.see('end')))
+                for line in p.stdout:
+                    try:
+                        self.master.after(0, lambda line=line: (self.txt_tool.insert('end', line), self.txt_tool.see('end')))
+                    except Exception:  # noqa: BLE001  窗口已销毁
+                        break
                 p.wait(); self._log(f'{script} 结束 code={p.returncode}')
             except Exception as e: self._log(f'{script} 失败: {e}')
         threading.Thread(target=work, daemon=True).start()
@@ -843,12 +2293,13 @@ class AppFrame(ttk.Frame):
         if not sel: return
         iid = sel[0]; cur = list(self.tree.item(iid, 'values')); cur[1] = '否' if cur[1] == '是' else '是'; self.tree.item(iid, values=cur)
         try:
-            import yaml
-            p = os.path.join(ROOT, 'configs', 'tasks', str(iid) + '.yaml')
-            d = yaml.safe_load(open(p, encoding='utf-8')) or {}
+            d = load_task_cfg_for(str(iid), self.config_dir)
             d['enabled'] = (cur[1] == '是')
-            yaml.safe_dump(d, open(p, 'w', encoding='utf-8'), allow_unicode=True, sort_keys=False)
+            save_task_cfg_for(str(iid), d, self.config_dir)
             self._log(f'{cur[0]} → {"启用" if cur[1] == "是" else "停用"}')
+            # 一条龙右栏的参数卡片也同步显示 enabled
+            if hasattr(self, '_pipeline_cards_frame'):
+                self._rebuild_pipeline_cards()
         except Exception as e:
             self._log(f'写配置失败: {e}')
     def _run_task_now(self):

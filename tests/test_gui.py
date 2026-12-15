@@ -92,6 +92,255 @@ root.update_idletasks()
 check("状态刷新不抛异常", True)
 
 root.destroy()
+
+# ══ 一条龙配置界面 / 独立任务配置弹窗 / 实时触发（临时 configs，不碰真实配置）══
+print("\n配置界面（临时 configs）")
+import shutil
+import tempfile
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
+
+tmp_cfg = tempfile.mkdtemp(prefix="bso_gui_cfg_")
+tmp_empty = tempfile.mkdtemp(prefix="bso_gui_empty_")
+os.makedirs(os.path.join(tmp_cfg, "tasks"))
+real_tasks_dir = os.path.join(ROOT, "configs", "tasks")
+for _fn in os.listdir(real_tasks_dir):
+    if _fn.endswith(".yaml"):
+        shutil.copy(os.path.join(real_tasks_dir, _fn), os.path.join(tmp_cfg, "tasks", _fn))
+with open(os.path.join(tmp_cfg, "triggers.yaml"), "w", encoding="utf-8") as _f:
+    _f.write("triggers:\n"
+             "  - name: test_claim_rewards\n"
+             "    label: 测试自动领取\n"
+             "    description: 看到主界面就领\n"
+             "    enabled: false\n"
+             "  - name: test_auto_home\n"
+             "    label: 测试自动家园\n"
+             "    enable: true\n")
+with open(os.path.join(tmp_cfg, "triggers_hotkey.yaml"), "w", encoding="utf-8") as _f:
+    _f.write("triggers:\n  test_hotkey_claim:\n    label: 测试热键领取\n    switch: false\n")
+
+root2 = tk.Tk()
+root2.withdraw()
+app2 = gui_tk.AppFrame(root2, config_dir=tmp_cfg)
+root2.update_idletasks()
+
+# 页面能切过去
+_ok_switch = True
+try:
+    for _key in ("pipeline", "trigger", "tasks"):
+        app2._show_page(_key)
+        root2.update_idletasks()
+except Exception as _e:  # noqa: BLE001
+    _ok_switch = False
+    print(f"        切换异常: {_e}")
+check("新页面切换不抛异常", _ok_switch)
+
+# ── 一条龙：左栏任务列表 ─────────────────────────────────────────────
+order = list(app2._pipe_cfg().get("order", []))
+names = [r["name"] for r in app2._pipeline_rows]
+check("一条龙左栏任务行 = onedragon.yaml 的 order", names == order, f"{names} vs {order}")
+check("一条龙任务行有 序号 / 拖动把手 / 启用开关",
+      bool(app2._pipeline_rows) and all(
+          r.get("seq") is not None and r.get("handle") is not None and r.get("check") is not None
+          for r in app2._pipeline_rows))
+check("一条龙顶部有 ▶ 运行 与 + 添加任务",
+      hasattr(app2, "btn_pipeline_run") and hasattr(app2, "cb_dragon_cfg"))
+check("配置下拉默认是「默认配置」",
+      app2.var_dragon_cfg.get() == "默认配置"
+      and "默认配置" in tuple(app2.cb_dragon_cfg.cget("values")),
+      app2.var_dragon_cfg.get())
+
+# ── 一条龙：右栏配置卡片 ─────────────────────────────────────────────
+cards = app2._pipeline_cards
+check("配置卡片按任务分组", list(cards.keys()) == order, str(list(cards.keys())))
+_kinds = set()
+for _c in cards.values():
+    for _row in _c["rows"]:
+        _kinds.add(_row["spec"].kind)
+check("参数控件类型含 开关 / 数字 / 下拉", {"bool", "int", "choice"} <= _kinds, str(_kinds))
+_hb_keys = [r["spec"].key for r in cards["home_base"]["rows"]]
+check("home_base 卡片含 feed_enabled / feed_golden",
+      "feed_enabled" in _hb_keys and "feed_golden" in _hb_keys, str(_hb_keys))
+_ob_keys = [r["spec"].key for r in cards["order_board"]["rows"]]
+check("order_board 卡片含 produce / refresh_enabled / max_orders / icon_dy",
+      all(k in _ob_keys for k in ("produce", "refresh_enabled", "max_orders", "icon_dy")),
+      str(_ob_keys))
+app2._toggle_pipeline_card("home_base")
+root2.update_idletasks()
+check("参数卡片可以展开",
+      cards["home_base"]["open"] and cards["home_base"]["body"].winfo_manager() == "pack")
+app2._toggle_pipeline_card("home_base")
+root2.update_idletasks()
+check("参数卡片可以收起",
+      not cards["home_base"]["open"] and cards["home_base"]["body"].winfo_manager() == "")
+
+# ── 一条龙：顺序 / 启用写回 onedragon.yaml ────────────────────────────
+_dragon_file = os.path.join(tmp_cfg, "onedragon.yaml")
+app2._pipeline_set_enabled("daily_commission", True)
+_d = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("启用开关写回 onedragon.yaml",
+      _d["configs"]["默认配置"]["enabled"].get("daily_commission") is True)
+
+app2._pipeline_move("order_board", 0)
+_d = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("调整顺序（拖动/移动）写回 onedragon.yaml",
+      _d["configs"]["默认配置"]["order"][0] == "order_board",
+      str(_d["configs"]["默认配置"]["order"][:3]))
+check("调整顺序后左栏行跟着变",
+      [r["name"] for r in app2._pipeline_rows][0] == "order_board")
+
+_ok_add = app2._pipeline_add_task("example")
+_ok_rm = app2._pipeline_remove_task("example")
+_d = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("+ 添加任务 / 移除任务写回 onedragon.yaml",
+      _ok_add and _ok_rm and "example" not in _d["configs"]["默认配置"]["order"])
+check("未知任务加不进去", app2._pipeline_add_task("no_such_task") is False)
+
+# ── 一条龙：配置的新建 / 重命名 / 删除 ────────────────────────────────
+_ok_new = app2._dragon_new("测试配置")
+check("新建配置",
+      _ok_new and app2._pipeline_cfg == "测试配置"
+      and "测试配置" in tuple(app2.cb_dragon_cfg.cget("values")),
+      app2._pipeline_cfg)
+_ok_ren = app2._dragon_rename("改名配置")
+_d = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("重命名配置写回 onedragon.yaml",
+      _ok_ren and "改名配置" in _d["configs"] and "测试配置" not in _d["configs"]
+      and _d.get("current") == "改名配置", str(list(_d["configs"])))
+_ok_del = app2._dragon_delete()
+_d = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("删除配置写回 onedragon.yaml",
+      _ok_del and "改名配置" not in _d["configs"] and _d.get("current") == "默认配置",
+      f"{_ok_del} {list(_d['configs'])}")
+
+# ── 任务参数写回 configs/tasks/<name>.yaml ────────────────────────────
+app2._apply_task_params("home_base", {"feed_enabled": True, "load_timeout": 90})
+_hb = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "home_base.yaml"), encoding="utf-8"))
+check("home_base 参数写回 YAML",
+      _hb.get("feed_enabled") is True and _hb.get("load_timeout") == 90, str(_hb))
+
+app2._apply_task_params("order_board", {"produce": False, "refresh_enabled": False,
+                                        "max_orders": 2, "icon_dy": -130})
+_ob = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "order_board.yaml"), encoding="utf-8"))
+check("order_board 参数写回 YAML",
+      _ob.get("produce") is False and _ob.get("refresh_enabled") is False
+      and _ob.get("max_orders") == 2 and _ob.get("icon_dy") == -130,
+      str({k: _ob.get(k) for k in ("produce", "refresh_enabled", "max_orders", "icon_dy")}))
+
+_bad_range = _bad_type = False
+try:
+    app2._apply_task_params("order_board", {"max_orders": 9})
+except ValueError:
+    _bad_range = True
+try:
+    app2._apply_task_params("order_board", {"icon_dy": "abc"})
+except ValueError:
+    _bad_type = True
+_ob2 = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "order_board.yaml"), encoding="utf-8"))
+check("越界 / 非数字被拒绝且不写坏 YAML",
+      _bad_range and _bad_type and _ob2.get("max_orders") == 2 and _ob2.get("icon_dy") == -130,
+      f"range={_bad_range} type={_bad_type} now={_ob2.get('max_orders')},{_ob2.get('icon_dy')}")
+
+app2._apply_task_params("self_check", {"probe_point": "0.4, 0.3",
+                                       "anchors": "hud_minimap, hud_skillbar"})
+_sc = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "self_check.yaml"), encoding="utf-8"))
+check("point / csv 参数类型正确",
+      _sc.get("probe_point") == [0.4, 0.3]
+      and _sc.get("anchors") == ["hud_minimap", "hud_skillbar"],
+      f"{_sc.get('probe_point')} / {_sc.get('anchors')}")
+
+app2._apply_task_params("daily_commission", {"ocr.min_stamina": 30, "ocr.enabled": True})
+_dc = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "daily_commission.yaml"), encoding="utf-8"))
+check("嵌套参数（ocr.min_stamina / ocr.enabled）写回",
+      isinstance(_dc.get("ocr"), dict) and _dc["ocr"].get("min_stamina") == 30
+      and _dc["ocr"].get("enabled") is True, str(_dc.get("ocr")))
+
+# ── 独立任务页：每任务「配置」弹窗 ────────────────────────────────────
+app2._reload_tasks()
+root2.update_idletasks()
+if "order_board" in app2.tree.get_children():
+    app2.tree.selection_set("order_board")
+    _dlg = app2._open_task_config_dialog()
+    root2.update_idletasks()
+    _state = app2._task_dialog_state or {}
+    _keys = [r["spec"].key for r in _state.get("rows", [])]
+    check("独立任务「配置」按钮打开参数弹窗",
+          _dlg is not None and _state.get("name") == "order_board", str(_state.get("name")))
+    check("弹窗里的参数与 YAML 一致（produce=False）",
+          "produce" in _keys and any(r["spec"].key == "produce" and r["var"].get() is False
+                                      for r in _state.get("rows", [])), str(_keys))
+    for _r in _state.get("rows", []):
+        if _r["spec"].key == "refresh_max_per_run":
+            _r["var"].set("3")
+    _ok_save = app2._save_task_dialog()
+    _ob3 = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "order_board.yaml"), encoding="utf-8"))
+    check("弹窗保存写回 YAML", _ok_save and _ob3.get("refresh_max_per_run") == 3,
+          str(_ob3.get("refresh_max_per_run")))
+    if _dlg is not None:
+        _dlg.destroy()
+else:
+    check("独立任务列表有 order_board", False, str(app2.tree.get_children()))
+
+# ── 实时触发页 ────────────────────────────────────────────────────────
+_entries = app2._trigger_entries
+check("实时触发页列出现有触发器（两种文件 / 列表与映射写法）",
+      len(_entries) == 3
+      and {e["format"] for e in _entries} == {"triggers_list", "triggers_map"},
+      str([(e["name"], e["format"]) for e in _entries]))
+check("触发器启用状态读的是 enabled / enable / switch",
+      [(e["name"], e["enabled"]) for e in _entries]
+      == [("test_claim_rewards", False), ("test_auto_home", True), ("test_hotkey_claim", False)],
+      str([(e["name"], e["enabled"]) for e in _entries]))
+_ok_t0 = app2._set_trigger_enabled(_entries[0], True)
+_tr = yaml.safe_load(open(os.path.join(tmp_cfg, "triggers.yaml"), encoding="utf-8"))
+check("勾选触发器写回 enabled",
+      _ok_t0 and _tr["triggers"][0].get("enabled") is True, str(_tr))
+_ok_t2 = app2._set_trigger_enabled(_entries[2], True)
+_tr2 = yaml.safe_load(open(os.path.join(tmp_cfg, "triggers_hotkey.yaml"), encoding="utf-8"))
+check("映射写法的触发器写回原键（switch）",
+      _ok_t2 and _tr2["triggers"]["test_hotkey_claim"].get("switch") is True, str(_tr2))
+app2._refresh_triggers()
+root2.update_idletasks()
+check("刷新后触发器状态跟着变",
+      any(e["name"] == "test_claim_rewards" and e["enabled"] for e in app2._trigger_entries))
+root2.destroy()
+
+# ── 空配置目录：自动建 onedragon.yaml / triggers.yaml ─────────────────
+root3 = tk.Tk()
+root3.withdraw()
+app3 = gui_tk.AppFrame(root3, config_dir=tmp_empty)
+root3.update_idletasks()
+check("空配置目录自动建 onedragon.yaml / triggers.yaml",
+      os.path.exists(os.path.join(tmp_empty, "onedragon.yaml"))
+      and os.path.exists(os.path.join(tmp_empty, "triggers.yaml")))
+_tr_empty = yaml.safe_load(open(os.path.join(tmp_empty, "triggers.yaml"), encoding="utf-8"))
+check("空 triggers.yaml 是空结构（triggers: []）",
+      isinstance(_tr_empty, dict) and _tr_empty.get("triggers") == [], str(_tr_empty))
+check("空目录也能建出默认一条龙任务列表", len(app3._pipeline_rows) >= 6,
+      str(len(app3._pipeline_rows)))
+for _n in list(app3._pipe_cfg().get("enabled", {})):
+    app3._pipe_cfg()["enabled"][_n] = False
+check("没有启用任务时 ▶ 运行 直接返回 False 不启动线程",
+      app3._run_pipeline() is False and app3._pipeline_thread is None)
+root3.destroy()
+
+# ── 只读保护：测试没往真实 configs 写东西 ─────────────────────────────
+_real_dragon = os.path.join(ROOT, "configs", "onedragon.yaml")
+_rd = yaml.safe_load(open(_real_dragon, encoding="utf-8")) if os.path.exists(_real_dragon) else {}
+check("测试没往真实 onedragon.yaml 写测试配置",
+      "测试配置" not in (_rd.get("configs") or {})
+      and "改名配置" not in (_rd.get("configs") or {}))
+_real_trig = os.path.join(ROOT, "configs", "triggers.yaml")
+_txt = open(_real_trig, encoding="utf-8").read() if os.path.exists(_real_trig) else ""
+check("测试没往真实 triggers.yaml 写测试触发器", "test_claim_rewards" not in _txt
+      and "test_hotkey_claim" not in _txt)
+
+shutil.rmtree(tmp_cfg, ignore_errors=True)
+shutil.rmtree(tmp_empty, ignore_errors=True)
+
 print("-" * 50)
 print("全部通过" if fails == 0 else f"{fails} 个失败")
 sys.exit(0 if fails == 0 else 1)
