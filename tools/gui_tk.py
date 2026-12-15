@@ -885,23 +885,29 @@ class AppFrame(ttk.Frame):
         return os.path.exists(out_path)
 
     def _start_manage(self, run_task: str = ""):
-        if self.core:
+        # 只有 core 且 scheduler 可用时才复用；否则（例如 GUI 启动时游戏还没开、start 失败）
+        # 重建 core，等 start 成功后再触发 run_task_now。
+        if self.core is not None and getattr(self.core, "scheduler", None) is not None:
             if run_task:
                 self.core.scheduler.run_task_now(run_task)
             return
+        self.core = None
         from bso_gi.app import App
 
-        self.core = App()
+        core = App()
+        self.core = core
 
         def work():
             try:
-                self.core.start(run_once=False)
+                core.start(run_once=False)
+                self._log("托管已启动")
+                if run_task:
+                    core.scheduler.run_task_now(run_task)
             except Exception as e:  # noqa: BLE001
                 self._log(f"托管失败: {e}")
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
-        self._log("托管已启动")
 
     def _stop_manage(self):
         try:
