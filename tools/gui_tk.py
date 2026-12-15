@@ -2086,8 +2086,10 @@ class AppFrame(ttk.Frame):
             from gui_overlay import Overlay
             lines = [
                 'BsoGI · 就绪',
+                '拾取   剧情   邀约   钓鱼   传送',
+                f'INF  BsoGI 助手 v1.0 · Beta',
+                f'INF  遮罩窗口已启动，游戏大小 {w.client_size[0]}x{w.client_size[1]}，素材缩放 1.00',
                 '热键  开始 Ctrl+Alt+F9  /  停止 Ctrl+Alt+F10',
-                f'窗口 {w.client_size[0]}x{w.client_size[1]}  ·  素材缩放1.00',
             ]
             self._overlay = Overlay(self.master, w.hwnd, lines)
             self._log(f'叠加层已挂到游戏窗口 0x{w.hwnd:X}')
