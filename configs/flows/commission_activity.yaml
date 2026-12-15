@@ -1,0 +1,75 @@
+# 活跃一条线（危机讨伐 + 奇波对决 [+ 活跃领取]）—— Flow 流程
+#
+# 页面级步骤由 YAML 声明（识别 → call 回调 → expect 确认下一步画面）；阶段内部是复杂状态机，
+# 保留在 bso_gi/tasks/builtin/commission_activity.py 的 call 回调里。回调内部每个点击都用
+# 模板/OCR 命中，点后等待并确认下一画面；已删除全部坐标兜底（MENU/TAB/CRISIS/DIFFICULTY/
+# SINGLE/START/SETTLE/STATS/AUTO_TOGGLE/PVP_*）。
+name: commission_activity
+description: 危机讨伐（不领取结算 → 确认框 → 战斗统计 → 返回）→ 奇波对决（练习赛 → 匹配 → 放弃对决 → 退出）→ 可选活跃领取
+done_message: 活跃流程完成
+fail_prefix: 委托/对决流程未完成：
+defer_seconds: 1800
+defaults:
+  timeout: 4.0
+  poll_interval: 0.4
+  retry: 0
+
+steps:
+  - id: open_hub
+    recognize: {type: always}
+    action: {type: call, name: open_hub}
+    expect:
+      type: any
+      of:
+        - {type: template, name: commission_page, threshold: 0.86, region: [0, 0, 320, 90]}
+        - {type: ocr_text, keywords: ["委托"], region: [0, 0, 320, 90], min_conf: 0.4,
+           exclude: ["危机讨伐", "星协"]}
+    timeout: 4.0
+
+  - id: crisis_phase
+    recognize:
+      type: any
+      of:
+        - {type: template, name: commission_page, threshold: 0.86, region: [0, 0, 320, 90]}
+        - {type: ocr_text, keywords: ["委托"], region: [0, 0, 320, 90], min_conf: 0.4,
+           exclude: ["危机讨伐", "星协"]}
+    action: {type: call, name: crisis_phase}
+    expect:
+      type: any
+      of:
+        - {type: template, name: hud_minimap, threshold: 0.80, region: [0, 0, 280, 220]}
+        - {type: ocr_text, keywords: ["家园中枢", "离开家园"], region: [1500, 650, 420, 220],
+           min_conf: 0.4}
+    timeout: 4.0
+
+  - id: pvp_center
+    recognize:
+      type: any
+      of:
+        - {type: template, name: hud_minimap, threshold: 0.80, region: [0, 0, 280, 220]}
+        - {type: ocr_text, keywords: ["家园中枢", "离开家园"], region: [1500, 650, 420, 220],
+           min_conf: 0.4}
+    action: {type: call, name: pvp_center}
+    expect:
+      type: any
+      of:
+        - {type: template, name: pvp_center_card, threshold: 0.88, region: [1100, 150, 800, 500]}
+        - {type: ocr_text, keywords: ["多人对决", "地区挑战"], region: [1000, 120, 700, 140],
+           min_conf: 0.4}
+    timeout: 4.0
+
+  - id: pvp_phase
+    recognize:
+      type: any
+      of:
+        - {type: template, name: pvp_center_card, threshold: 0.88, region: [1100, 150, 800, 500]}
+        - {type: ocr_text, keywords: ["多人对决", "地区挑战"], region: [1000, 120, 700, 140],
+           min_conf: 0.4}
+    action: {type: call, name: pvp_phase}
+    expect:
+      type: any
+      of:
+        - {type: template, name: hud_minimap, threshold: 0.80, region: [0, 0, 280, 220]}
+        - {type: ocr_text, keywords: ["家园中枢", "离开家园"], region: [1500, 650, 420, 220],
+           min_conf: 0.4}
+    timeout: 4.0

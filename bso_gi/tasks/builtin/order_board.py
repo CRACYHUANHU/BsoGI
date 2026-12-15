@@ -25,9 +25,10 @@ from . import get_actions
 # 键位不再写死：ESC = 动作 "escape"，Ctrl+A = 动作 "select_all"，都在
 # configs/actions.yaml 的动作表里。
 
-# 工作室页数量控件 / 按钮（1920x1080 实测）
-QTY_FIELD = (1460, 828)      # 数量数字
-BTN_START = (1576, 903)      # 开始生产
+# 工作室页数量控件 / 开始生产 / 队列小篮子 / 刷新图标：全部走模板或 OCR（无固定点击坐标）
+QTY_BAR_REGION = (1200, 760, 520, 110)      # 数量条（MIN/- ... +/MAX）
+WORKSHOP_START_REGION = (1450, 840, 330, 130)
+CLAIM_ROW_REGION = (60, 460, 520, 560)
 #: 订单看板右下角「总刷新次数：N」区域（含文字）
 REFRESH_NUM_REGION = (1650, 995, 270, 50)
 
@@ -51,7 +52,7 @@ class OrderBoardTask(Task):
 
     # ── 小工具 ────────────────────────────────────────────────────────
     def _submit_orders(self, ctx: TaskContext) -> int:
-        """材料已满（按钮变成「提交订单」）→ 直接点提交。"""
+        """材料已满（按钮变成「提交订单」）→ 点 OCR 命中的按钮中心并确认按钮消失。"""
         n = 0
         for _ in range(4):
             try:
@@ -67,7 +68,16 @@ class OrderBoardTask(Task):
             ctx.click(b[0] + b[2] // 2, b[1] + b[3] // 2)
             ctx.sleep(2.0)
             ctx.invalidate()
+            try:
+                again = [t for t in ctx.read_text((0, 480, 1920, 200), min_conf=0.4)
+                         if "提交订单" in getattr(t, "text", "")]
+            except Exception:  # noqa: BLE001
+                again = []
+            if again:
+                ctx.log.warn("[未确认] 点「提交订单」后按钮仍在，重试")
+                continue
             n += 1
+            ctx.log.info("[确认] 点「提交订单」→ 按钮消失（提交 %d 次）", n)
         return n
 
     def _material_ok(self, ctx: TaskContext, need: int):
@@ -146,23 +156,77 @@ class OrderBoardTask(Task):
         return True
 
     # ── 主流程 ────────────────────────────────────────────────────────
-    def run(self, ctx: TaskContext) -> TaskResult:
-        details: dict[str, str] = {}
-
-        # 可能已经从货品出售页左下角 (93,1038) 直接进入订单看板：已看板就不再按 ESC 乱退
-        if not ctx.has("order_board_title", threshold=0.82):
-            if not self._goto_hub(ctx):
-                return TaskResult.defer(120, "不在家园中枢（先进入家园）")
-
-            if not ctx.has("order_board_title", threshold=0.82):
-                if not click_if_found(ctx, "home_hub_orders", threshold=0.82):
-                    if not self._click_hub_orders_ocr(ctx):
-                        return TaskResult.defer(120, "找不到订单看板按钮")
-                ctx.sleep(1.5)
+    # ── Flow 回调 ─────────────────────────────────────────────────────
+    def _wait_for(self, ctx: TaskContext, check, timeout: float = 3.0,
+                  interval: float = 0.4) -> bool:
+        import time
+        deadline = time.time() + max(0.1, float(timeout))
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            if hasattr(ctx, "invalidate"):
                 ctx.invalidate()
-        if not ctx.has("order_board_title", threshold=0.82):
-            return TaskResult.defer(120, "没进入订单看板页面")
+            try:
+                if check():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            ctx.sleep(interval)
+        if ctx.should_stop():
+            return False
+        try:
+            return bool(check())
+        except Exception:  # noqa: BLE001
+            return False
 
+    @staticmethod
+    def _flow_path() -> str:
+        try:
+            from ...config import CONFIG_DIR
+            from ...paths import BUNDLE_DIR
+        except Exception:  # noqa: BLE001
+            return ""
+        for p in (os.path.join(CONFIG_DIR, "flows", "order_board.yaml"),
+                  os.path.join(BUNDLE_DIR, "configs", "flows", "order_board.yaml")):
+            if os.path.exists(p):
+                return p
+        return ""
+
+    def _cb_ensure_board(self, ctx: TaskContext, step) -> dict:
+        if ctx.has("order_board_title", threshold=0.82):
+            return {"ok": True, "message": "已在订单看板"}
+        if not self._goto_hub(ctx):
+            return {"ok": False, "message": "不在家园中枢（先进入家园）"}
+        if not ctx.has("order_board_title", threshold=0.82):
+            clicked = False
+            try:
+                clicked = bool(click_if_found(ctx, "home_hub_orders", threshold=0.82))
+            except Exception:  # noqa: BLE001
+                clicked = False
+            if not clicked:
+                clicked = self._click_hub_orders_ocr(ctx)
+            if not clicked:
+                return {"ok": False, "message": "找不到订单看板按钮（模板/OCR 都不命中）"}
+            ctx.sleep(1.0)
+            if not self._wait_for(ctx, lambda: ctx.has("order_board_title", threshold=0.82), 3.0):
+                return {"ok": False, "message": "没进入订单看板页面（未确认到 order_board_title）"}
+            ctx.log.info("[确认] 点订单看板 → 看到 order_board_title")
+        return {"ok": True, "message": "已进入订单看板"}
+
+    def _cb_process_orders(self, ctx: TaskContext, step) -> dict:
+        try:
+            msg = self._process_orders(ctx)
+        except Exception as e:  # noqa: BLE001
+            ctx.log.warn("[订单看板] 处理异常: %s", e)
+            return {"ok": False, "message": f"处理订单异常: {e}"}
+        if msg is None:
+            return {"ok": False, "message": self._process_message or "订单处理未完成"}
+        self._process_message = msg
+        return {"ok": True, "value": msg, "message": msg}
+
+    def _process_orders(self, ctx: TaskContext):
+        """订单看板页内循环：提交 → 缺料图标 → 详情跳转/生产/采集 → 刷新。返回最终文案或 None。"""
+        details: dict[str, str] = {}
         submitted = self._submit_orders(ctx)   # 材料已满的订单：直接提交
         texts = self._read_all(ctx)
         shorts = [t for t in texts if "材料不足" in getattr(t, "text", "")]
@@ -175,7 +239,7 @@ class OrderBoardTask(Task):
                 if b:
                     counts.append((b[0], b[1], b[2], b[3], int(m.group(1)), int(m.group(2))))
         if not shorts:
-            return TaskResult.done("订单看板没有「材料不足」的订单", **details)
+            return "订单看板没有「材料不足」的订单"
 
         produced = 0
         refresh_candidates: list[int] = []   # 没材料、产不了 → 只刷这些卡（能提交的绝不刷）
@@ -189,6 +253,9 @@ class OrderBoardTask(Task):
             cy = box[1] + box[3] // 2
             need = self._need_for(getattr(sh, "text", ""), counts, cx)
             key = f"订单{i}"
+            # 材料图标：以 OCR 命中的「材料不足」文字框为锚点，按配置的 icon_dy 偏移点图标
+            ctx.log.action("点订单%d材料图标（OCR「材料不足」锚点 %d,%d，icon_dy=%d）",
+                           i, cx, cy, self.icon_dy)
             ctx.click(cx, cy + self.icon_dy)
             ctx.sleep(1.5)
             ctx.invalidate()
@@ -198,6 +265,7 @@ class OrderBoardTask(Task):
                      if ("家园" in getattr(t, "text", "") and "-" in getattr(t, "text", ""))
                      or "工作室" in getattr(t, "text", "")]
             if not links:
+                ctx.log.warn("[未确认] 点订单%d材料图标后没出现「家园-」跳转链接", i)
                 details[key] = "材料图标点了，但没找到跳转链接"
                 get_actions().press(ctx, "escape")
                 ctx.sleep(1.0)
@@ -212,11 +280,21 @@ class OrderBoardTask(Task):
                 ctx.invalidate()
                 continue
 
+            ctx.log.action("点详情跳转链接「%s」(%d,%d)", getattr(lk, "text", ""),
+                           lb[0] + lb[2] // 2, lb[1] + lb[3] // 2)
             ctx.click(lb[0] + lb[2] // 2, lb[1] + lb[3] // 2)
             ctx.sleep(2.0)
             ctx.invalidate()
             # 工作室 / 纺织铺 都是生产页（右下有「开始生产」+ 数量控件）；林果园是采集页（「收取」）
             prod_page = ctx.has_text((1480, 850, 420, 120), ("开始生产",), min_conf=0.4)
+            collect_btn = None
+            try:
+                collect_btn = ctx.find("home_collect_resource", threshold=0.85)
+            except Exception:  # noqa: BLE001
+                collect_btn = None
+            if not prod_page and collect_btn is None:
+                ctx.log.warn("[未确认] 点「%s」后既没看到「开始生产」也没看到「收取」按钮",
+                             getattr(lk, "text", ""))
             tag = getattr(lk, "text", "")
             if prod_page and self.do_produce and need is not None and need > 0:
                 claimed = self._claim_finished(ctx)   # 先把已做完的产出领掉（点队列行右侧小篮子）
@@ -256,11 +334,13 @@ class OrderBoardTask(Task):
             get_actions().press(ctx, "escape")
             ctx.sleep(1.2)
             ctx.invalidate()
+            if not self._wait_for(ctx, lambda: ctx.has("order_board_title", threshold=0.82), 2.0):
+                ctx.log.warn("[未确认] 从「%s」ESC 后没回到订单看板", tag)
 
         # ── 领完产出 / 生产后：再试一次提交 ─────────────────────────────
         submitted += self._submit_orders(ctx)
 
-        # ── 仍「材料不足」→ 点该卡右上角刷新图标（每天共 6 次）─────────
+        # ── 仍「材料不足」→ 点该卡右上角刷新图标（模板 order_refresh_icon）─────────
         refreshed = 0
         if self.refresh_enabled and refresh_candidates:
             for card_cx in refresh_candidates[: self.refresh_max_per_run]:
@@ -270,19 +350,68 @@ class OrderBoardTask(Task):
                 if left <= 0:
                     details["刷新"] = "今日刷新次数已用完（或读不到次数，不冒险刷）"
                     break
-                # 刷新图标 = 该卡右上角（相对卡片中心 +93, y≈218）
-                ctx.click(int(card_cx) + 93, 218)
+                before = left
+                m = None
+                for _attempt in range(3):
+                    try:
+                        m = ctx.find("order_refresh_icon", threshold=0.85,
+                                     region=(int(card_cx) + 10, 140, 190, 180))
+                    except Exception:  # noqa: BLE001
+                        m = None
+                    if m is not None:
+                        break
+                    ctx.log.warn("[没找到] 刷新图标 order_refresh_icon（卡片 cx=%d），等待重试", card_cx)
+                    ctx.sleep(self.click_delay)
+                    ctx.invalidate()
+                if m is None:
+                    details["刷新"] = "找不到刷新图标（模板未命中，不盲点）"
+                    break
+                ctx.log.action("点刷新图标（模板 %.2f）", float(getattr(m, "score", 0.0) or 0.0))
+                ctx.click_match(m)
                 ctx.sleep(1.5)
                 ctx.invalidate()
-                refreshed += 1
-                details["刷新"] = f"已刷新（剩余 {self._refresh_left(ctx)} 次）"
+                after = self._refresh_left(ctx)
+                if before is not None and after >= 0 and before >= 0 and after < before:
+                    refreshed += 1
+                    details["刷新"] = f"已刷新（剩余 {after} 次）"
+                    ctx.log.info("[确认] 点刷新 → 总刷新次数 %d → %d", before, after)
+                else:
+                    ctx.log.warn("[未确认] 点刷新后总刷新次数未减少（%s → %s）", before, after)
+                    details["刷新"] = "刷新未确认（次数未减少）"
+                    break
         elif self.refresh_enabled:
             details["刷新"] = "没有需要刷新的订单（能提交/能生产的都保留）"
 
         msg = f"订单看板：提交 {submitted} 单，跳转 {len(shorts)} 张，生产 {produced} 张"
         if refreshed:
             msg += f"，刷新 {refreshed} 次"
-        return TaskResult.done(msg, **details)
+        self._details = details
+        return msg
+
+    # ── 主流程（Flow 引擎）────────────────────────────────────────────
+    def run(self, ctx: TaskContext) -> TaskResult:
+        self._process_message = ""
+        self._details = {}
+        path = self._flow_path()
+        if not path:
+            return TaskResult.defer(600, "找不到流程定义 configs/flows/order_board.yaml")
+        try:
+            from ...flow import load_flow, run_flow
+            flow = load_flow(path)
+        except Exception as e:  # noqa: BLE001
+            return TaskResult.defer(600, f"加载订单看板流程失败: {e}")
+        res = run_flow(ctx, flow, callbacks={
+            "ensure_board": self._cb_ensure_board,
+            "process_orders": self._cb_process_orders,
+        })
+        if res.verb.value != "done":
+            if ctx.should_stop():
+                res.message = "被中断"
+            return res
+        res.message = self._process_message or res.message
+        res.stats.update(self._details)
+        return res
+
 
     def _queue_busy(self, ctx: TaskContext) -> bool:
         try:
@@ -297,7 +426,7 @@ class OrderBoardTask(Task):
         return False
 
     def _claim_finished(self, ctx: TaskContext) -> int:
-        """把左侧队列里「制作完成」的产出领掉（点该行右侧的小篮子图标，x≈443）。"""
+        """把左侧队列里「制作完成」的产出领掉：点该行右侧小篮子模板（无固定坐标）。"""
         n = 0
         for _ in range(6):
             try:
@@ -308,17 +437,47 @@ class OrderBoardTask(Task):
             if not rows:
                 break
             b = getattr(rows[0], "box", None)
-            if not b:
+            cy = int(b[1] + b[3] // 2) if b else 0
+            m = None
+            try:
+                m = ctx.find("workshop_claim_basket", threshold=0.85,
+                             region=(360, max(0, cy - 70), 180, 140))
+            except Exception:  # noqa: BLE001
+                m = None
+            if m is None:
+                ctx.log.warn("[没找到] 队列行右侧小篮子模板 workshop_claim_basket（y=%d），不盲点", cy)
                 break
-            ctx.click(443, b[1] + b[3] // 2 - 38)
+            ctx.log.action("点队列行右侧小篮子（模板 %.2f）",
+                           float(getattr(m, "score", 0.0) or 0.0))
+            ctx.click_match(m)
             ctx.sleep(1.2)
             ctx.invalidate()
             n += 1
         return n
 
     def _produce(self, ctx: TaskContext, need: int) -> bool:
-        """工作室：数量设 need（不 MAX）→ 开始生产。"""
-        ctx.click(QTY_FIELD[0], QTY_FIELD[1])
+        """工作室：数量设 need（不 MAX）→ 开始生产；数量条与开始按钮都由模板/OCR 命中才点。"""
+        # 数量输入框 = 数量条上 MIN/- 与 +/MAX 两个模板命中点的中点（不写死坐标）
+        m_minus = m_plus = None
+        for _ in range(3):
+            if ctx.should_stop():
+                return False
+            try:
+                m_minus = ctx.find("workshop_qty_minus", threshold=0.85, region=QTY_BAR_REGION)
+                m_plus = ctx.find("workshop_qty_plus", threshold=0.85, region=QTY_BAR_REGION)
+            except Exception:  # noqa: BLE001
+                m_minus = m_plus = None
+            if m_minus is not None and m_plus is not None:
+                break
+            ctx.log.warn("[没找到] 工作室数量条模板（workshop_qty_minus/plus），等待重试")
+            ctx.sleep(0.4)
+            ctx.invalidate()
+        if m_minus is None or m_plus is None:
+            return False
+        qx = (int(m_minus.center[0]) + int(m_plus.center[0])) // 2
+        qy = (int(m_minus.center[1]) + int(m_plus.center[1])) // 2
+        ctx.log.action("点数量输入框（数量条模板中点）(%d,%d)", qx, qy)
+        ctx.click(qx, qy)
         ctx.sleep(0.4)
         try:
             get_actions().press(ctx, "select_all")
@@ -327,7 +486,30 @@ class OrderBoardTask(Task):
         except Exception:  # noqa: BLE001
             return False
         ctx.sleep(0.5)
-        ctx.click(BTN_START[0], BTN_START[1])
+        # 开始生产：优先模板 workshop_start_btn；模板没命中则 OCR「开始生产」
+        m = None
+        try:
+            m = ctx.find("workshop_start_btn", threshold=0.85, region=WORKSHOP_START_REGION)
+        except Exception:  # noqa: BLE001
+            m = None
+        if m is not None:
+            ctx.log.action("点「开始生产」（模板 %.2f）", float(getattr(m, "score", 0.0) or 0.0))
+            ctx.click_match(m)
+        else:
+            from .activity_daily import box_center, pick_text_box
+            box = None
+            try:
+                items = list(ctx.read_text(WORKSHOP_START_REGION, min_conf=0.4) or [])
+                box = pick_text_box(items, ("开始生产",))
+            except Exception:  # noqa: BLE001
+                box = None
+            if box is not None:
+                cx, cy = box_center(box)
+                ctx.log.action("点「开始生产」（OCR %d,%d）", cx, cy)
+                ctx.click(cx, cy)
+            else:
+                ctx.log.warn("[没找到] 「开始生产」按钮（模板/OCR 都不命中），不盲点")
+                return False
         ctx.sleep(1.5)
         ctx.invalidate()
         return True

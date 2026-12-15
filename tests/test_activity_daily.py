@@ -41,7 +41,7 @@ from bso_gi.actions import Actions  # noqa: E402
 from bso_gi.tasks.base import Verb  # noqa: E402
 from bso_gi.tasks.builtin import set_actions  # noqa: E402
 from bso_gi.tasks.builtin.activity_daily import (  # noqa: E402
-    ACTIVITY_VALUE_REGION, CLAIM_TEXT_REGION, MILESTONE_BOX_CENTERS, MILESTONE_OFFSET_Y,
+    ACTIVITY_VALUE_REGION, CLAIM_TEXT_REGION, MILESTONE_OFFSET_Y,
     MILESTONE_REGION, REWARD_REGION, TAB_REGION, TEMPLATE_THRESHOLDS,
     ActivityDailyTask, box_center, claimed_row_ys, milestone_box_lit,
     milestone_click_points, near_claimed_y, pick_claim_match, pick_text_box,
@@ -152,6 +152,11 @@ def _has_log(ctx, level_kw, text_kw):
 
 
 # ── 活跃页状态机 ─────────────────────────────────────────────────────────
+# 测试用几何布局（真实布局来自 screenshots；任务本身不再用固定坐标兜底点击）
+MILESTONE_BOX_CENTERS = {"20": (800, 1015), "40": (1016, 1015), "60": (1234, 1015),
+                         "80": (1439, 1015), "100": (1637, 1015)}
+
+
 class ActivityCtx:
     def __init__(self, *, page_open=False, daily_claims=3, weekly_claims=2,
                  ocr_available=True, tab_ocr=True, allow_open=True,
@@ -231,7 +236,8 @@ class ActivityCtx:
         if not self.page_open:
             return
         if self.popup:
-            if abs(x - 960) <= 5 and abs(y - 900) <= 5:
+            # 任务现在点 OCR 命中的弹窗提示文字中心（FakeText「获得」框 (800,220,200,50) → 900,245）
+            if abs(x - 900) <= 60 and abs(y - 245) <= 40:
                 self.popup = False
                 self.popup_dismissed += 1
             return
@@ -347,6 +353,9 @@ class ActivityCtx:
 
     def snapshot(self, tag="snap"):
         return tag
+
+    def invalidate(self):
+        pass
 
 
 # ── 危机讨伐 + 奇波对决状态机 ────────────────────────────────────────────
@@ -495,6 +504,10 @@ class CommissionCtx:
             ("pvp_battle", "pvp_pause"): (1865, 45),
             ("pvp_abandon_dialog", "pvp_abandon_btn"): (1253, 674),
         }
+        if name == "commission_difficulty_2" and s == "crisis":
+            return FakeMatch(name, 90, 268, 0.95)
+        if name == "battle_auto_off" and s == "battle" and not self.auto_on:
+            return FakeMatch(name, 1868, 52, 0.95)
         if name == "settlement_decline" and s == "battle" and self.settle_available \
                 and self.use_settle_template and (not self.auto_required or self.auto_on):
             return FakeMatch(name, 1051, 760, 0.96)
@@ -604,6 +617,9 @@ class CommissionCtx:
     def snapshot(self, tag="snap"):
         return tag
 
+    def invalidate(self):
+        pass
+
 
 FAST_CFG = {
     "open_timeout": 0.8, "battle_timeout": 2.0, "return_timeout": 1.5,
@@ -704,14 +720,14 @@ check("near_claimed_y：同行命中 / 不同行不命中",
 # 宝箱 OCR 定位
 nums = [FakeText("20", (780, 1040, 40, 22)), FakeText("100", (1617, 1040, 40, 22))]
 pts = milestone_click_points(nums)
-check("milestone_click_points：顺序 20→40→60→80→100",
-      [p[0] for p in pts] == ["20", "40", "60", "80", "100"], repr(pts))
+check("milestone_click_points：只返回 OCR 命中的档位，顺序 20→100",
+      [p[0] for p in pts] == ["20", "100"], repr(pts))
 check("milestone_click_points：OCR 20 点 = 数字中心上移 36",
       pts[0][:3] == ("20", 800, 1015) and pts[0][3] == "ocr", repr(pts[0]))
 check("milestone_click_points：OCR 100 同理",
-      pts[4][:3] == ("100", 1637, 1015) and pts[4][3] == "ocr", repr(pts[4]))
-check("milestone_click_points：未读到的档位用固定坐标兜底",
-      pts[1][:3] == ("40", 1016, 1015) and pts[1][3] == "fixed", repr(pts[1]))
+      pts[1][:3] == ("100", 1637, 1015) and pts[1][3] == "ocr", repr(pts[1]))
+check("milestone_click_points：未读到的档位不返回（不盲点固定坐标兜底）",
+      all(p[0] != "40" and p[3] == "ocr" for p in pts), repr(pts))
 
 # 宝箱亮/灰判定（合成小图）
 img_white = np.full((270, 480, 3), 255, dtype=np.uint8)
@@ -767,27 +783,24 @@ def _in_screen(xy):
     return 0 <= xy[0] < 1920 and 0 <= xy[1] < 1080
 
 
-for nm, xy in [("WEEKLY_TAB_FALLBACK", (1092, 45)), ("SCROLL_POINT", (1300, 620)),
-               ("REWARD_CLOSE_CLICK", (960, 900))]:
-    check(f"activity_daily.{nm} 在 1920x1080 内", _in_screen(xy), repr(xy))
-for lbl, xy in MILESTONE_BOX_CENTERS.items():
-    check(f"MILESTONE_BOX_CENTERS[{lbl}] 在 1920x1080 内", _in_screen(xy), repr(xy))
-for nm, xy in [("MENU_FALLBACK", ca.MENU_FALLBACK), ("TAB_ASSOC_FALLBACK", ca.TAB_ASSOC_FALLBACK),
-               ("CRISIS_CARD_FALLBACK", ca.CRISIS_CARD_FALLBACK),
-               ("DIFFICULTY_XY", ca.DIFFICULTY_XY),
-               ("SINGLE_FALLBACK", ca.SINGLE_FALLBACK),
-               ("START_FALLBACK", ca.START_FALLBACK),
-               ("SETTLE_FALLBACK", ca.SETTLE_FALLBACK),
-               ("STATS_FALLBACK", ca.STATS_FALLBACK),
-               ("AUTO_TOGGLE_CLICK", ca.AUTO_TOGGLE_CLICK),
-               ("PVP_CENTER_FALLBACK", ca.PVP_CENTER_FALLBACK),
-               ("PVP_MULTI_FALLBACK", ca.PVP_MULTI_FALLBACK),
-               ("PVP_PRACTICE_FALLBACK", ca.PVP_PRACTICE_FALLBACK),
-               ("PVP_START_FALLBACK", ca.PVP_START_FALLBACK),
-               ("PVP_PAUSE_FALLBACK", ca.PVP_PAUSE_FALLBACK),
-               ("PVP_ABANDON_FALLBACK", ca.PVP_ABANDON_FALLBACK),
-               ("PVP_EXIT_FALLBACK", ca.PVP_EXIT_FALLBACK)]:
-    check(f"commission_activity.{nm} 在 1920x1080 内", _in_screen(xy), repr(xy))
+check("activity_daily.SCROLL_POINT 在 1920x1080 内（只是滚轮落点，不是点击目标）",
+      _in_screen((1300, 620)))
+check("activity_daily 已删除写死点击兜底：REWARD_CLOSE_CLICK / WEEKLY_TAB_FALLBACK / MILESTONE_BOX_CENTERS",
+      not hasattr(__import__('bso_gi.tasks.builtin.activity_daily', fromlist=['x']), 'REWARD_CLOSE_CLICK')
+      and not hasattr(__import__('bso_gi.tasks.builtin.activity_daily', fromlist=['x']), 'WEEKLY_TAB_FALLBACK')
+      and not hasattr(__import__('bso_gi.tasks.builtin.activity_daily', fromlist=['x']), 'MILESTONE_BOX_CENTERS'))
+check("commission_activity 已删除全部坐标兜底常量（MENU/TAB/CRISIS/DIFFICULTY/SINGLE/START/"
+      "SETTLE/STATS/AUTO_TOGGLE/PVP_*）",
+      not any(hasattr(ca, nm) for nm in (
+          "MENU_FALLBACK", "TAB_ASSOC_FALLBACK", "CRISIS_CARD_FALLBACK", "DIFFICULTY_XY",
+          "SINGLE_FALLBACK", "START_FALLBACK", "SETTLE_FALLBACK", "STATS_FALLBACK",
+          "AUTO_TOGGLE_CLICK", "PVP_CENTER_FALLBACK", "PVP_MULTI_FALLBACK",
+          "PVP_PRACTICE_FALLBACK", "PVP_START_FALLBACK", "PVP_PAUSE_FALLBACK",
+          "PVP_ABANDON_FALLBACK", "PVP_EXIT_FALLBACK")),
+      "旧坐标兜底常量仍存在")
+check("commission_difficulty_2 模板已裁出并登记 anchors",
+      os.path.exists(os.path.join(TPL_DIR, "commission_difficulty_2.png"))
+      and (ANCHORS.get("commission_difficulty_2") or {}).get("have") is True)
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -808,7 +821,7 @@ check("3 日常 + 2 周常 共领 5 项", ctx.claimed == 5,
 check("宝箱只点亮「20」→ 每 tab 点一次，共 2 次；没有连点 40/60/80/100",
       ctx.box_clicks == ["20", "20"] and ctx.box_attempts == ["20", "20"],
       f"clicks={ctx.box_clicks} attempts={ctx.box_attempts}")
-check("每次领取/宝箱后点空白 (960,900) 关「获得」：5+2=7 次",
+check("每次领取/宝箱后点 OCR 命中的弹窗文字中心关「获得」：5+2=7 次",
       ctx.popup_dismissed == 7 and not ctx.popup,
       f"popup_dismissed={ctx.popup_dismissed} popup={ctx.popup}")
 check("切到周常 tab 点了 1 次", ctx.weekly_tab_clicks == 1, str(ctx.weekly_tab_clicks))
@@ -906,12 +919,15 @@ check("已领取 3 项（2 日常 + 1 周常）+ 宝箱 2 个",
       f"claimed={ctx.claimed} presses={ctx.input.presses} boxes={ctx.box_clicks}")
 
 print()
-print("activity_daily：周常 tab OCR 缺失 → 坐标兜底 (1092,45)")
+print("activity_daily：周常 tab OCR/模板缺失 → 不盲点坐标 → defer 写明步骤")
 ctx = ActivityCtx(page_open=True, daily_claims=1, weekly_claims=1, tab_ocr=False)
-res = ActivityDailyTask({}).run(ctx)
-check("仍然切到周常并领完", res.verb == Verb.DONE and ctx.claimed == 2 and ctx.weekly_tab_clicks == 1,
-      f"verb={res.verb} claimed={ctx.claimed} tab_clicks={ctx.weekly_tab_clicks}")
-check("兜底坐标 (1092,45) 被点击", (1092, 45) in ctx.clicks, str(ctx.clicks))
+res = ActivityDailyTask({"open_timeout": 0.2}).run(ctx)
+check("不盲点 (1092,45)：周常 tab 识别不到 → defer 写明步骤",
+      res.verb == Verb.DEFER and "weekly_tab" in res.message and "周常活跃" in res.message
+      and (1092, 45) not in ctx.clicks and ctx.weekly_tab_clicks == 0,
+      f"verb={res.verb} msg={res.message} clicks={ctx.clicks}")
+check("日常仍只领了 1 项，没进周常", res.stats.get("daily") == 1
+      and any(("[没找到]" in t) for _, t in ctx.log.lines), str(res.stats))
 
 print()
 print("activity_daily：没有可领奖励")
@@ -1117,10 +1133,11 @@ print()
 print("commission_activity：没有 OCR → 不盲点条目，defer")
 ctx = CommissionCtx(state="hub", auto_on=True, ocr_available=False)
 res = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.12)).run(ctx)
-check("结果 DEFER 且提示需要 OCR 找条目",
-      res.verb == Verb.DEFER and "需要 OCR" in res.message,
+check("结果 DEFER（没有 OCR 时连星协集会 tab 都不盲点）",
+      res.verb == Verb.DEFER and "进不去危机讨伐" in res.message,
       f"verb={res.verb} msg={res.message}")
-check("没有点 (326,208)", (326, 208) not in ctx.clicks and ctx.bad_clicks == [],
+check("没有任何盲点（含 (326,208)），bad_clicks 为空",
+      ctx.clicks == [] and (326, 208) not in ctx.clicks and ctx.bad_clicks == [],
       f"clicks={ctx.clicks} bad={ctx.bad_clicks}")
 
 print()
@@ -1156,9 +1173,8 @@ ctx = CommissionCtx(state="world", dead=True)
 res = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.12)).run(ctx)
 check("结果 DEFER 且提示打不开委托页", res.verb == Verb.DEFER and "打不开委托页" in res.message,
       f"verb={res.verb} msg={res.message}")
-check("ESC 按了至少 1 次、仍停在大世界、只点过委托兜底坐标",
-      ctx.input.presses.count(27) >= 1 and ctx.state == "world"
-      and ctx.clicks and all(c == ca.MENU_FALLBACK for c in ctx.clicks),
+check("ESC 按了至少 1 次、仍停在大世界、没有盲点任何坐标",
+      ctx.input.presses.count(27) >= 1 and ctx.state == "world" and ctx.clicks == [],
       f"presses={ctx.input.presses} state={ctx.state} clicks={ctx.clicks}")
 
 print("--------------------------------------------------------------")

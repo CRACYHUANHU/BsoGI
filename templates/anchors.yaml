@@ -517,3 +517,53 @@ home_seed_add:
   - 0.9
   - 1.0
   - 1.1
+activity_weekly_tab:
+  have: true
+  desc: F5 活跃页「周常活跃」tab（未选中态，logs/b_f5.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.96
+  - 0.98
+  - 1.0
+  - 1.02
+  - 1.04
+commission_difficulty_2:
+  have: true
+  desc: 危机讨伐难度 II 徽章（logs/rec/v3/f_27.png 裁出）
+  threshold: 0.82
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+workshop_qty_minus:
+  have: true
+  desc: 工作室数量控件「MIN/-」按钮（logs/r2_workshop.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+workshop_qty_plus:
+  have: true
+  desc: 工作室数量控件「+/MAX」按钮（logs/r2_workshop.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+workshop_start_btn:
+  have: true
+  desc: 工作室「开始生产」按钮（logs/r2_workshop.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+workshop_claim_basket:
+  have: true
+  desc: 工作室队列「制作完成」行右侧小篮子（logs/r2_workshop.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1

@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Iterable, Optional
 
@@ -30,23 +31,13 @@ CLAIM_REGION = (1540, 120, 360, 820)
 #: 奖励弹窗中心区域（OCR 找「获得」）
 REWARD_REGION = (420, 160, 1100, 520)
 REWARD_TEXTS = ("获得", "点击下方空白处关闭", "恭喜获得")
-#: 关弹窗：点下方空白处（沿用 claim_rewards 的实机做法）
-REWARD_CLOSE_CLICK = (960, 900)
-#: 「周常活跃」tab 中心（OCR 没读到时兜底）
-WEEKLY_TAB_FALLBACK = (1092, 45)
-#: 列表区滚动点 & 每页滚动格数（clicks < 0 = 向下滚）
+#: 列表区滚动点 & 每页滚动格数（clicks < 0 = 向下滚；只是滚轮落点，不是点击目标）
 SCROLL_POINT = (1300, 620)
 SCROLL_CLICKS = 3
-#: 底部活跃度里程碑盒子（20/40/60/80/100）：数字 OCR 区域 / 盒子图标固定兜底中心 / 数字→盒子 y 偏移
+#: 底部活跃度里程碑盒子（20/40/60/80/100）：数字 OCR 区域 / 数字→盒子 y 偏移。
+#: 只认 OCR 命中的数字（数字中心正上方 offset_y 即盒子）；OCR 没读到的档位**不盲点**。
 MILESTONE_NUMBERS = ("20", "40", "60", "80", "100")
 MILESTONE_REGION = (650, 975, 1220, 105)
-MILESTONE_BOX_CENTERS = {
-    "20": (800, 1015),
-    "40": (1016, 1015),
-    "60": (1234, 1015),
-    "80": (1439, 1015),
-    "100": (1637, 1015),
-}
 MILESTONE_OFFSET_Y = 36
 #: 盒子亮起（可领）判定：ROI 内高饱和像素占比（录屏实测亮起的 20 号盒 302–480 像素；灰盒 0）
 MILESTONE_LIT_MIN_RATIO = 0.02
@@ -68,6 +59,7 @@ TEMPLATE_THRESHOLDS = {
     "activity_claim": 0.86,
     "activity_page": 0.88,
     "activity_close": 0.88,
+    "activity_weekly_tab": 0.85,
     "menu_btn_commission": 0.85,
     "commission_page": 0.86,
     "commission_crisis": 0.82,
@@ -162,8 +154,8 @@ def milestone_click_points(items: Iterable[Any], *,
                            offset_y: int = MILESTONE_OFFSET_Y) -> list[tuple[str, int, int, str]]:
     """底部 20/40/60/80/100 盒子的点击点。
 
-    优先用 OCR 数字的框中心往上减 ``offset_y``（数字在盒子正下方）；OCR 没读到的档位
-    用固定坐标兜底（录屏量取）。返回 ``[(数字, x, y, 来源)]``，顺序从左到右 20→100。
+    只用 OCR 数字的框中心往上减 ``offset_y``（数字在盒子正下方）；OCR 没读到的档位
+    **不返回、不盲点**（等待/重试或跳过）。返回 ``[(数字, x, y, "ocr")]``，顺序 20→100。
     """
     by_num: dict[str, tuple[int, int]] = {}
     for item in items or []:
@@ -178,9 +170,6 @@ def milestone_click_points(items: Iterable[Any], *,
         if num in by_num:
             nx, ny = by_num[num]
             out.append((num, int(nx), max(0, int(ny) - int(offset_y)), "ocr"))
-        else:
-            fx, fy = MILESTONE_BOX_CENTERS[num]
-            out.append((num, int(fx), int(fy), "fixed"))
     return out
 
 
@@ -350,20 +339,32 @@ class ActivityDailyTask(Task):
         return self._is_activity_page(ctx)
 
     def _dismiss_reward_popup(self, ctx: TaskContext, max_rounds: int = 3) -> int:
-        """关「获得」奖励弹窗：OCR 命中后点下方空白处（960,900）。返回关了几个。"""
+        """关「获得」奖励弹窗：OCR 命中提示文字后点文字框中心（绝不点固定坐标）。
+
+        每次点击后重新 OCR 确认弹窗文字消失；仍看到就重试，最多 max_rounds 次。
+        """
         closed = 0
         for _ in range(max(1, int(max_rounds))):
-            hit = None
-            try:
-                hit = ctx.has_text(REWARD_REGION, REWARD_TEXTS, min_conf=0.4)
-            except Exception:  # noqa: BLE001
-                hit = None
-            if not hit:
+            items = self._read_text(ctx, REWARD_REGION)
+            # 优先点「点击下方空白处关闭」提示文字；没有再看「获得 / 恭喜获得」
+            box = pick_text_box(items, ("点击下方空白处关闭",))
+            text = "点击下方空白处关闭"
+            if box is None:
+                box = pick_text_box(items, REWARD_TEXTS)
+                text = next((str(getattr(x, "text", "") or "") for x in items
+                             if str(getattr(x, "text", "") or "") in REWARD_TEXTS), "获得")
+            if box is None:
                 break
-            ctx.log.info("发现奖励弹窗（%s），点下方空白关闭", hit)
-            ctx.click(*REWARD_CLOSE_CLICK)
+            cx, cy = box_center(box)
+            ctx.log.action("发现奖励弹窗（%s），点提示文字 (%d,%d) 关闭", text, cx, cy)
+            ctx.click(cx, cy)
             ctx.sleep(self.popup_wait)
+            ctx.invalidate()
             closed += 1
+        if closed > 0:
+            still = pick_text_box(self._read_text(ctx, REWARD_REGION), REWARD_TEXTS)
+            if still is not None:
+                ctx.log.warn("[未确认] 奖励弹窗点了 %d 次仍在；OCR 仍看到提示文字", closed)
         return closed
 
     def _scroll_list(self, ctx: TaskContext, *, up: bool, pages: int = 1) -> bool:
@@ -493,8 +494,18 @@ class ActivityDailyTask(Task):
         关「获得」弹窗 → 再截图确认盒子由亮变灰；没变就重试（最多 claim_retries 次），
         仍不行跳过并记日志。返回确认领取成功的盒子数。
         """
-        items = self._read_text(ctx, MILESTONE_REGION)
-        points = milestone_click_points(items)
+        points: list[tuple[str, int, int, str]] = []
+        for _attempt in range(3):
+            if ctx.should_stop():
+                break
+            points = milestone_click_points(self._read_text(ctx, MILESTONE_REGION))
+            if points:
+                break
+            ctx.sleep(self.poll_interval)
+            ctx.invalidate()
+        if not points:
+            ctx.log.warn("[没找到] 活跃度宝箱数字 OCR（区域 %s），本轮不点宝箱（不盲点）",
+                         MILESTONE_REGION)
         confirmed = 0
         for num, x, y, source in points:
             if ctx.should_stop():
@@ -536,74 +547,158 @@ class ActivityDailyTask(Task):
         return confirmed
 
     def _switch_weekly(self, ctx: TaskContext) -> bool:
-        """切到「周常活跃」tab：OCR 找文字点中心；没 OCR 用固定坐标（tab 位置固定）。"""
-        items = []
-        try:
-            items = ctx.read_text(TAB_REGION, min_conf=0.4) or []
-        except Exception:  # noqa: BLE001
-            items = []
-        box = pick_text_box(items, ("周常活跃",))
-        if box is not None:
-            cx, cy = box_center(box)
-            ctx.log.action("切到周常活跃 tab（OCR 坐标 %d,%d）", cx, cy)
-            ctx.click(cx, cy)
-        else:
-            ctx.log.action("切到周常活跃 tab（坐标兜底 %d,%d）", *WEEKLY_TAB_FALLBACK)
-            ctx.click(*WEEKLY_TAB_FALLBACK)
-        ctx.sleep(1.0)
-        return True
+        """切到「周常活跃」tab：模板/OCR 命中才点；点后确认日常 tab 不再选中，失败等待重试。
+
+        没有命中就等待重试（最多约 3s），仍不行返回 False（调用方 defer），绝不盲点坐标。
+        """
+        for _attempt in range(4):
+            if ctx.should_stop():
+                return False
+            m = None
+            try:
+                m = ctx.find("activity_weekly_tab",
+                             threshold=float(self.thresholds.get("activity_weekly_tab", 0.85)),
+                             region=TAB_REGION, scales=self.scales)
+            except Exception:  # noqa: BLE001
+                m = None
+            if m is not None:
+                ctx.log.action("切到周常活跃 tab（模板 %.2f）",
+                               float(getattr(m, "score", 0.0) or 0.0))
+                ctx.click_match(m)
+            else:
+                items = self._read_text(ctx, TAB_REGION)
+                box = pick_text_box(items, ("周常活跃",), exclude=("日常活跃",))
+                if box is not None:
+                    cx, cy = box_center(box)
+                    ctx.log.action("切到周常活跃 tab（OCR %d,%d）", cx, cy)
+                    ctx.click(cx, cy)
+                else:
+                    ctx.log.warn("[没找到] 周常活跃 tab（模板/OCR 都没命中），等待重试")
+                    ctx.sleep(self.poll_interval)
+                    ctx.invalidate()
+                    continue
+            ctx.sleep(1.0)
+            ctx.invalidate()
+            # 确认：日常活跃选中态模板（activity_page）已消失；仍命中 = 还没切过去 → 重试
+            still_daily = bool(self._find_all(ctx, "activity_page", region=TAB_REGION))
+            if not still_daily:
+                return True
+            ctx.log.warn("[未确认] 点周常活跃后日常 tab 仍选中，等待重试")
+            ctx.sleep(self.poll_interval)
+            ctx.invalidate()
+        ctx.log.warn("[未确认] 切不到周常活跃 tab（日常 tab 仍选中 / 没找到入口）")
+        return False
 
     def _close_page(self, ctx: TaskContext) -> bool:
-        """关活跃页：优先右上角 X 模板 activity_close；找不到就 ESC。"""
-        try:
-            m = ctx.find("activity_close",
-                         threshold=float(self.thresholds.get("activity_close", self.threshold)),
-                         region=(1760, 0, 160, 110), scales=self.scales)
-        except Exception:  # noqa: BLE001
-            m = None
-        if m is not None:
-            ctx.log.action("关闭活跃页（右上角 X）")
-            ctx.click_match(m)
+        """关活跃页：只点模板 activity_close；没有模板才 ESC（两个都确认页面已关）。"""
+        for attempt in range(3):
+            if ctx.should_stop():
+                return False
+            try:
+                m = ctx.find("activity_close",
+                             threshold=float(self.thresholds.get("activity_close", self.threshold)),
+                             region=(1760, 0, 160, 110), scales=self.scales)
+            except Exception:  # noqa: BLE001
+                m = None
+            if m is not None:
+                ctx.log.action("关闭活跃页（右上角 X）")
+                ctx.click_match(m)
+            else:
+                ctx.log.info("没找到活跃页关闭 X，按 ESC 关闭")
+                try:
+                    get_actions().press(ctx, "escape")
+                except Exception:  # noqa: BLE001
+                    pass
             ctx.sleep(0.8)
-            return True
-        ctx.log.info("没找到活跃页关闭 X，按 ESC 关闭")
+            ctx.invalidate()
+            if not self._is_activity_page(ctx):
+                return True
+            ctx.log.warn("[未确认] 关活跃页后仍在活跃页，重试第 %d 次", attempt + 1)
+        ctx.log.warn("[未确认] 关活跃页失败（仍在活跃页）")
+        return False
+
+    # ── Flow 回调 / 主流程 ────────────────────────────────────────────
+    def _cb_open(self, ctx: TaskContext, step) -> dict:
+        ok = self._open_activity(ctx)
+        if not ok:
+            try:
+                ctx.snapshot("activity-open-fail")
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": ok, "message": "已打开 F5 活跃页" if ok else "打不开 F5 活跃页"}
+
+    def _cb_daily(self, ctx: TaskContext, step) -> dict:
+        n = self._claim_tab(ctx, "daily")
+        return {"ok": True, "value": n, "message": f"日常领取 {n} 项"}
+
+    def _cb_daily_boxes(self, ctx: TaskContext, step) -> dict:
+        n = self._claim_milestones(ctx, "daily")
+        return {"ok": True, "value": n, "message": f"日常宝箱 {n} 个"}
+
+    def _cb_weekly_tab(self, ctx: TaskContext, step) -> dict:
+        ok = self._switch_weekly(ctx)
+        return {"ok": ok, "message": "已切到周常活跃" if ok else "切不到周常活跃 tab"}
+
+    def _cb_weekly(self, ctx: TaskContext, step) -> dict:
+        n = self._claim_tab(ctx, "weekly")
+        return {"ok": True, "value": n, "message": f"周常领取 {n} 项"}
+
+    def _cb_weekly_boxes(self, ctx: TaskContext, step) -> dict:
+        n = self._claim_milestones(ctx, "weekly")
+        return {"ok": True, "value": n, "message": f"周常宝箱 {n} 个"}
+
+    def _cb_close(self, ctx: TaskContext, step) -> dict:
+        ok = self._close_page(ctx)
+        return {"ok": ok, "message": "活跃页已关闭" if ok else "活跃页没关掉"}
+
+    @staticmethod
+    def _flow_path() -> str:
         try:
-            get_actions().press(ctx, "escape")
+            from ...config import CONFIG_DIR
+            from ...paths import BUNDLE_DIR
         except Exception:  # noqa: BLE001
-            pass
-        ctx.sleep(0.8)
-        return True
+            return ""
+        for p in (os.path.join(CONFIG_DIR, "flows", "activity_daily.yaml"),
+                  os.path.join(BUNDLE_DIR, "configs", "flows", "activity_daily.yaml")):
+            if os.path.exists(p):
+                return p
+        return ""
 
-    # ── 主流程 ────────────────────────────────────────────────────────
     def run(self, ctx: TaskContext) -> TaskResult:
-        if not self._open_activity(ctx):
-            snap = ctx.snapshot("activity-open-fail")
-            return TaskResult.defer(1800, f"打不开 F5 活跃页（截图 {snap}）")
-
-        daily = self._claim_tab(ctx, "daily")
-        if ctx.should_stop():
-            return TaskResult.defer(60, "被中断", daily=daily, weekly=0,
-                                    daily_boxes=0, weekly_boxes=0)
-        daily_boxes = self._claim_milestones(ctx, "daily")
-        if ctx.should_stop():
-            return TaskResult.defer(60, "被中断", daily=daily, weekly=0,
-                                    daily_boxes=daily_boxes, weekly_boxes=0)
-
-        self._switch_weekly(ctx)
-        weekly = self._claim_tab(ctx, "weekly")
-        weekly_boxes = 0
-        if not ctx.should_stop():
-            weekly_boxes = self._claim_milestones(ctx, "weekly")
-        if ctx.should_stop():
-            return TaskResult.defer(60, "被中断", daily=daily, weekly=weekly,
-                                    daily_boxes=daily_boxes, weekly_boxes=weekly_boxes)
-
-        self._close_page(ctx)
+        path = self._flow_path()
+        if not path:
+            return TaskResult.defer(600, "找不到流程定义 configs/flows/activity_daily.yaml")
+        try:
+            from ...flow import load_flow, run_flow
+            flow = load_flow(path)
+        except Exception as e:  # noqa: BLE001
+            return TaskResult.defer(600, f"加载活跃流程失败: {e}")
+        # open 步骤的 expect 等待沿用 open_timeout（便于测试/配置）
+        for s in flow.steps:
+            if s.id == "open_activity":
+                s.timeout = max(0.05, float(self.open_timeout))
+        res = run_flow(ctx, flow, callbacks={
+            "open_activity": self._cb_open,
+            "claim_daily": self._cb_daily,
+            "claim_daily_boxes": self._cb_daily_boxes,
+            "switch_weekly": self._cb_weekly_tab,
+            "claim_weekly": self._cb_weekly,
+            "claim_weekly_boxes": self._cb_weekly_boxes,
+            "close_page": self._cb_close,
+        })
+        if res.verb.value != "done":
+            if ctx.should_stop():
+                res.message = "被中断"
+                res.reason = "cancelled"
+            return res
+        daily = int(res.stats.get("daily") or 0)
+        weekly = int(res.stats.get("weekly") or 0)
+        daily_boxes = int(res.stats.get("daily_boxes") or 0)
+        weekly_boxes = int(res.stats.get("weekly_boxes") or 0)
         total = daily + weekly + daily_boxes + weekly_boxes
         if total == 0:
-            msg = "没有可领取的活跃奖励（可能已领完）"
+            res.message = "没有可领取的活跃奖励（可能已领完）"
         else:
-            msg = (f"活跃领取完成：日常 {daily} 项 + 宝箱 {daily_boxes} 个 / "
-                   f"周常 {weekly} 项 + 宝箱 {weekly_boxes} 个")
-        return TaskResult.done(msg, daily=daily, weekly=weekly,
-                               daily_boxes=daily_boxes, weekly_boxes=weekly_boxes)
+            res.message = (f"活跃领取完成：日常 {daily} 项 + 宝箱 {daily_boxes} 个 / "
+                           f"周常 {weekly} 项 + 宝箱 {weekly_boxes} 个")
+        return res

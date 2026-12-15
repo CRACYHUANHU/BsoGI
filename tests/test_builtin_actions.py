@@ -39,7 +39,7 @@ from bso_gi.tasks.builtin import get_actions, set_actions  # noqa: E402
 from bso_gi.tasks.builtin.claim_rewards import ClaimRewardsTask  # noqa: E402
 from bso_gi.tasks.builtin.home_base import HomeBaseTask  # noqa: E402
 from bso_gi.tasks.builtin.menu_roundtrip import MenuRoundTripTask  # noqa: E402
-from bso_gi.tasks.builtin.order_board import BTN_START, QTY_FIELD, OrderBoardTask  # noqa: E402
+from bso_gi.tasks.builtin.order_board import OrderBoardTask  # noqa: E402
 from bso_gi.tasks.builtin.self_check import SelfCheckTask  # noqa: E402
 from bso_gi.tasks.common.ui import back_to_main  # noqa: E402
 
@@ -323,14 +323,32 @@ check("claim_rewards._ensure_menu：菜单已开时不按键", ok is True and pr
 
 ctx = FakeCtx()
 res = ClaimRewardsTask({}).run(ctx)
-check("claim_rewards.run：两条分支各按 2 次 ESC → 4 次 escape（VK 27）",
-      presses(ctx) == [("press", 27, 0.03)] * 4, str(presses(ctx)))
-check("claim_rewards.run：没有 hotkey 直调、结果文案不变",
+check("claim_rewards.run（Flow）：打不开 ESC 菜单 → defer，不假 done；按 2 次 escape（VK 27）",
+      presses(ctx) == [("press", 27, 0.03)] * 2
+      and res.verb.value == "defer" and "无法打开 ESC 菜单" in res.message,
+      f"presses={presses(ctx)} verb={res.verb} msg={res.message}")
+check("claim_rewards.run：没有 hotkey 直调、失败步骤统计为 ×",
       all(e[0] != "hotkey" for e in ctx.input.events)
-      and res.verb.value == "done" and res.message == "没有可领取的奖励（或入口模板未采集）"
-      and res.stats.get("邮件") == "无法打开 ESC 菜单"
-      and res.stats.get("活跃") == "无法打开 ESC 菜单",
+      and res.stats.get("邮件") == "×" and res.stats.get("活跃") == "×",
       str(res.stats))
+
+# 奖励弹窗：只点 OCR 命中的提示文字中心（不再点固定 (960,900)），并确认弹窗消失
+from types import SimpleNamespace as _NS  # noqa: E402
+_popup = [_NS(text="点击下方空白处关闭", box=(820, 560, 240, 30), confidence=0.99)]
+ctx = FakeCtx(texts=_popup)
+_claim = ClaimRewardsTask({})
+ctx.read_text = lambda region, **kw: (list(_popup) if region == (520, 220, 880, 260) else [])
+# 点一次后弹窗消失
+def _click_dismiss(x, y, *a, **k):
+    ctx.clicked.append((int(x), int(y)))
+    if abs(x - 940) <= 10 and abs(y - 575) <= 10:
+        ctx.read_text = lambda region, **kw: []
+ctx.click = _click_dismiss
+closed_n = _claim._dismiss_reward_popup(ctx)
+check("claim_rewards 关奖励弹窗：点 OCR 文字框中心 (940,575)，不点旧坐标 (960,900)",
+      closed_n == 1 and (940, 575) in ctx.clicked and (960, 900) not in ctx.clicked
+      and any("[确认]" in t or "奖励弹窗" in t for _, t in ctx.log.lines),
+      f"closed={closed_n} clicks={ctx.clicked}")
 
 # ════════════════════════════════════════════════════════════════════════
 print()
@@ -392,27 +410,49 @@ ok = OrderBoardTask({})._goto_hub(ctx)
 check("order_board._goto_hub：按 2 次 escape 后看到中枢 → 返回 True",
       ok is True and presses(ctx) == [("press", 27, 0.03)] * 2, str(presses(ctx)))
 
-ctx = FakeCtx()
+class TplCtx(FakeCtx):
+    """带模板匹配的假 ctx：用于 order_board._produce（数量条/开始按钮都由模板命中）。"""
+
+    def __init__(self, matches=None, **kw):
+        super().__init__(**kw)
+        self.matches = matches or {}
+
+    def find(self, name, **kw):
+        return self.matches.get(name)
+
+
+_TPL = {
+    "workshop_qty_minus": SimpleNamespace(score=0.95, center=(1280, 833), name="workshop_qty_minus"),
+    "workshop_qty_plus": SimpleNamespace(score=0.95, center=(1628, 833), name="workshop_qty_plus"),
+    "workshop_start_btn": SimpleNamespace(score=0.95, center=(1585, 900), name="workshop_start_btn"),
+}
+ctx = TplCtx(matches=dict(_TPL))
 ok = OrderBoardTask({})._produce(ctx, 38)
-check("order_board._produce：返回 True",
-      ok is True)
-check("order_board._produce：点数量框 → select_all（Ctrl+A 组合键 17/65）→ 输入数量 → 点开始生产",
+check("order_board._produce：返回 True（数量条/开始按钮模板都命中）",
+      ok is True, str(ctx.input.events))
+check("order_board._produce：点模板中点数量框 (1454,833) → select_all（Ctrl+A 17/65）→ 输入数量 → 点开始生产模板 (1585,900)",
       ctx.input.events == [
-          ("click", QTY_FIELD[0], QTY_FIELD[1]),
+          ("click", 1454, 833),
           ("down", 17), ("down", 65), ("up", 65), ("up", 17),
           ("type", "38"),
-          ("click", BTN_START[0], BTN_START[1]),
+          ("click", 1585, 900),
       ], str(ctx.input.events))
 check("order_board._produce：没有直接调 ctx.input.hotkey",
       all(e[0] != "hotkey" for e in ctx.input.events))
 check("order_board._produce：时序（点框后 0.4 / combo_gap+hold / 0.1 / 0.5 / 1.5）",
       ctx.sleeps == [0.4, 0.015, 0.03, 0.1, 0.5, 1.5], str(ctx.sleeps))
 
-ctx = FakeCtx(input_=PressOnlyInput())
+ctx = TplCtx(matches=dict(_TPL), input_=PressOnlyInput())
 ok = OrderBoardTask({})._produce(ctx, 38)
 check("order_board._produce：组合键发不出去（后端不支持 key_down）→ 仍返回 False、不输入数量",
-      ok is False and ctx.input.events == [("click", QTY_FIELD[0], QTY_FIELD[1])],
+      ok is False and ctx.input.events == [("click", 1454, 833)],
       str(ctx.input.events))
+
+ctx = TplCtx(matches={})     # 模板全不命中 → 不盲点坐标
+ok = OrderBoardTask({})._produce(ctx, 38)
+check("order_board._produce：数量条模板没命中 → 不盲点，返回 False",
+      ok is False and ctx.input.events == [] and any("[没找到]" in t for _, t in ctx.log.lines),
+      f"events={ctx.input.events} logs={ctx.log.lines[:3]}")
 
 # ════════════════════════════════════════════════════════════════════════
 print()
@@ -460,7 +500,7 @@ MenuRoundTripTask({}).run(ctx)
 check("escape 改成 VK 99 后：menu_roundtrip 按 99",
       presses(ctx) == [("press", 99, 0.03)] * 2, str(presses(ctx)))
 
-ctx = FakeCtx()
+ctx = TplCtx(matches=dict(_TPL))
 OrderBoardTask({})._produce(ctx, 7)
 combo = [e for e in ctx.input.events if e[0] in ("down", "up")]
 check("select_all 改成 [17, 66] 后：order_board 按 Ctrl+B",

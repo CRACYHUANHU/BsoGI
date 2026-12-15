@@ -459,6 +459,14 @@ all_flows = load_flows_dir(flows_dir)
 check("configs/flows/home_base.yaml 可加载并登记在目录里",
       sample.name == "home_base" and "home_base" in all_flows and len(sample.steps) >= 10,
       f"{sample.name} {len(sample.steps)}")
+for _fn, _name in (("activity_daily.yaml", "activity_daily"),
+                   ("commission_activity.yaml", "commission_activity"),
+                   ("claim_rewards.yaml", "claim_rewards"),
+                   ("order_board.yaml", "order_board")):
+    _fl = all_flows.get(_name)
+    check(f"configs/flows/{_fn} 可加载（步骤识别/动作齐全）",
+          _fl is not None and all(s.recognize and s.action for s in _fl.steps),
+          f"{_name}: {None if _fl is None else len(_fl.steps)}")
 check("home_base YAML 每步有 recognize/action，关键点击步有 expect 确认",
       all(s.recognize and s.action for s in sample.steps)
       and all(s.expect is not None for s in sample.steps if s.id in (

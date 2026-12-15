@@ -36,6 +36,7 @@
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Optional
 
@@ -56,24 +57,19 @@ from .activity_daily import (
 # ══════════════════════════════════════════════════════════════════════════
 HUB_TITLE_REGION = (0, 0, 320, 90)
 MENU_REGION = (1400, 760, 520, 200)
-MENU_FALLBACK = (1692, 882)
 BOTTOM_TAB_REGION = (600, 990, 700, 90)
-TAB_ASSOC_FALLBACK = (1097, 1058)
 CRISIS_CARD_REGION = (1050, 650, 720, 320)
-CRISIS_CARD_FALLBACK = (1266, 805)
 CRISIS_TITLE_REGION = (0, 0, 320, 90)
-DIFFICULTY_XY = (90, 268)
+DIFFICULTY_REGION = (20, 170, 170, 230)
+DIFFICULTY_TEMPLATE = "commission_difficulty_2"
 ROW_REGION = (170, 160, 650, 240)
 SINGLE_REGION = (1350, 840, 360, 130)
-SINGLE_FALLBACK = (1507, 903)
 SINGLE_TITLE_REGION = (10, 10, 320, 82)
 START_REGION = (1350, 895, 470, 140)
-START_FALLBACK = (1576, 964)
-#: 「打开宝箱」弹窗：固定点「不领取结算」
+#: 「打开宝箱」弹窗：只认「不领取结算」模板或 OCR（不点固定坐标）
 SETTLE_REGION = (930, 690, 340, 150)
 SETTLE_TEXT_REGION = (960, 690, 270, 140)
 SETTLE_TEXTS = ("不领取结算",)
-SETTLE_FALLBACK = (1051, 760)
 #: 点「不领取结算」后的二次确认框：标题「提示」，正文「是否放弃领取奖励并结算？」，
 #: 按钮「取消」/「确认」（确认在右，绿色勾）。位置按用户手机拍照估算（确认按钮约
 #: (930..1010, 490..510)），用 OCR 定位不写死；区域放宽 + 全屏 OCR 兜底。
@@ -87,18 +83,15 @@ GIVEUP_CONFIRM_TEXTS = ("确认", "确定")
 GIVEUP_CONFIRM_EXCLUDE = ("取消",)
 #: 区域 OCR 没命中时的全屏兜底（限频调用）
 GIVEUP_FULLSCREEN_REGION = (0, 0, 1920, 1080)
-#: MVP/结算页右上角「战斗统计」& 右下角「返回」
+#: MVP/结算页右上角「战斗统计」& 右下角「返回」（只认模板/OCR，无坐标兜底）
 STATS_BTN_REGION = (1650, 110, 260, 110)
 STATS_TEXT_REGION = (1650, 110, 260, 110)
-STATS_FALLBACK = (1772, 157)
 RETURN_REGION = (1450, 880, 450, 140)
 RETURN_TEXT_REGION = (1480, 880, 380, 130)
 
 # ── 自动战斗开关（战斗界面右上角）────────────────────────────────────────
 #: 开关图标 ROI（客户区 1920x1080；实际图按 w/1920、h/1080 比例换算）
 AUTO_TOGGLE_ROI = (1834, 18, 70, 68)
-#: 开关图标中心（客户区；录屏帧 (1866,51)）
-AUTO_TOGGLE_CLICK = (1868, 52)
 #: 亮绿像素占 ROI 比例阈值（录屏 ON 约 3.2–4.3%，OFF 0–0.16%）
 AUTO_GREEN_RATIO = 0.015
 AUTO_OFF_SCORE = 0.82
@@ -113,23 +106,16 @@ AUTO_BANNER_REGION = (650, 840, 650, 130)
 # 阶段二：奇波对决（录屏 v4，1918x1040 → 客户区 y×1080/1040≈×1.03846）
 # ══════════════════════════════════════════════════════════════════════════
 PVP_CENTER_REGION = (1100, 150, 800, 500)
-PVP_CENTER_FALLBACK = (1356, 279)
 PVP_TABS_REGION = (1000, 120, 700, 140)
-PVP_MULTI_FALLBACK = (1610, 188)
 PVP_DUEL_REGION = (1500, 700, 400, 300)
-PVP_PRACTICE_FALLBACK = (1737, 837)
 PVP_TEAM_REGION = (700, 930, 500, 100)
-PVP_START_FALLBACK = (971, 1041)
 PVP_MATCH_REGION = (600, 890, 800, 150)
 PVP_BATTLE_HUD_REGION = (1500, 650, 418, 250)
 PVP_BATTLE_START_REGION = (0, 380, 1920, 240)
 PVP_PAUSE_REGION = (1760, 0, 160, 120)
-PVP_PAUSE_FALLBACK = (1865, 45)
 PVP_ABANDON_DIALOG_REGION = (300, 300, 1320, 520)
 PVP_ABANDON_CONFIRM_REGION = (1000, 620, 500, 150)
-PVP_ABANDON_FALLBACK = (1253, 674)
 PVP_EXIT_REGION = (650, 740, 400, 120)
-PVP_EXIT_FALLBACK = (799, 821)
 #: 大世界右下角快捷键提示（离开家园 / 家园中枢）
 WORLD_REGION = (1500, 650, 420, 220)
 
@@ -183,8 +169,6 @@ class CommissionActivityTask(Task):
         super().__init__(config)
         self.target = str(self.config.get("target", "被阻截的路线"))
         self.difficulty = str(self.config.get("difficulty", "II"))
-        dx, dy = self.config.get("difficulty_xy", DIFFICULTY_XY) or DIFFICULTY_XY
-        self.difficulty_xy = (int(dx), int(dy))
         self.threshold = float(self.config.get("threshold", DEFAULT_THRESHOLD))
         self.thresholds = dict(TEMPLATE_THRESHOLDS)
         self.thresholds["menu_btn_commission"] = float(
@@ -199,8 +183,6 @@ class CommissionActivityTask(Task):
         # 自动战斗开关
         self.max_auto_clicks = int(self.config.get("max_auto_clicks", 4))
         self.auto_wait = float(self.config.get("auto_wait", 1.0))
-        at = self.config.get("auto_toggle_click", AUTO_TOGGLE_CLICK) or AUTO_TOGGLE_CLICK
-        self.auto_toggle_click = (int(at[0]), int(at[1]))
         self.auto_window = float(self.config.get("auto_window", 30.0))
         # 战斗统计
         self.stats_enabled = bool(self.config.get("stats_enabled", True))
@@ -218,13 +200,11 @@ class CommissionActivityTask(Task):
         self.pvp_end_timeout = float(self.config.get("pvp_end_timeout", 30.0))
         self.world_timeout = float(self.config.get("world_timeout", 30.0))
         self.abandon_pvp = bool(self.config.get("abandon_pvp", True))
-        pz = self.config.get("pvp_pause_click", PVP_PAUSE_FALLBACK) or PVP_PAUSE_FALLBACK
-        self.pvp_pause_click = (int(pz[0]), int(pz[1]))
-        ab = self.config.get("pvp_abandon_click", PVP_ABANDON_FALLBACK) or PVP_ABANDON_FALLBACK
-        self.pvp_abandon_click = (int(ab[0]), int(ab[1]))
         # 合并：奇波对决回到大世界后直接接 F5 活跃领取（activity_daily 作为阶段被调用）
         self.with_activity = bool(self.config.get("with_activity", True))
         self._battle_started_at = 0.0
+        self._phase_state = {"crisis": False, "pvp": False}
+        self._last_activity = None
 
     # ── 识别小工具 ────────────────────────────────────────────────────
     @staticmethod
@@ -268,9 +248,8 @@ class CommissionActivityTask(Task):
         return None
 
     def _click_text_or_template(self, ctx: TaskContext, *, template: Optional[str] = None,
-                                region=None, texts=(), exclude=(),
-                                fallback=None) -> bool:
-        """点击优先级：模板 → OCR 文字中心 → 坐标兜底。返回是否点了（兜底也算 True）。"""
+                                region=None, texts=(), exclude=()) -> bool:
+        """点击优先级：模板 → OCR 文字中心。**没有坐标兜底**；没命中打 [没找到] 返回 False。"""
         if template:
             m = self._find_template(ctx, template, region)
             if m is not None:
@@ -288,12 +267,9 @@ class CommissionActivityTask(Task):
                 ctx.click(cx, cy)
                 ctx.sleep(self.click_delay)
                 return True
-        if fallback is not None:
-            ctx.log.info("模板/OCR 没命中（%s），坐标兜底 %s",
-                         template or "/".join(texts) or "?", fallback)
-            ctx.click(int(fallback[0]), int(fallback[1]))
-            ctx.sleep(self.click_delay)
-            return True
+        ctx.log.warn("[没找到] %s%s，等待重试",
+                     f"模板 {template}" if template else "",
+                     f" / OCR {'/'.join(texts)}" if texts else "")
         return False
 
     def _click_hit(self, ctx: TaskContext, hit) -> None:
@@ -349,55 +325,89 @@ class CommissionActivityTask(Task):
 
     # ── 阶段一：委托 → 危机讨伐 ─────────────────────────────────────
     def _open_hub(self, ctx: TaskContext) -> bool:
-        """ESC 菜单 → 点「委托」→ 委托首页。已在该页则直接返回 True。"""
+        """ESC 菜单 → 点「委托」→ 委托首页（模板/OCR 命中才点；点后确认首页出现）。"""
         if self._at_hub(ctx):
             return True
         actions = get_actions()
-        for attempt in range(2):
+        for attempt in range(3):
             if ctx.should_stop():
                 return False
             ctx.log.action("按 ESC 打开菜单")
             actions.press(ctx, "escape")
             ctx.sleep(0.9)
-            self._click_text_or_template(
+            clicked = self._click_text_or_template(
                 ctx, template="menu_btn_commission", region=MENU_REGION,
-                texts=("委托",), exclude=("商城",), fallback=MENU_FALLBACK)
-            ctx.sleep(1.2)
-            if self._wait_until(ctx, lambda: self._at_hub(ctx), self.open_timeout):
-                return True
+                texts=("委托",), exclude=("商城",))
+            if clicked:
+                ctx.sleep(1.2)
+                if self._wait_until(ctx, lambda: self._at_hub(ctx), self.open_timeout):
+                    return True
+                ctx.log.warn("[未确认] 点「委托」后没进入委托首页（第%d次），ESC 重试", attempt + 1)
+            else:
+                ctx.sleep(0.4)
             if ctx.should_stop():
                 return False
-            # 兜底：可能菜单没开/点歪了 → 关掉当前层重试一次
-            ctx.log.info("没进入委托首页，ESC 关掉当前层后重试")
             actions.press(ctx, "escape")
             ctx.sleep(0.6)
         return self._at_hub(ctx)
 
     def _go_region_cards(self, ctx: TaskContext) -> bool:
-        """委托首页 → 底部「星协集会」tab → 星协集会卡片页。"""
+        """委托首页 → 底部「星协集会」tab → 星协集会卡片页（OCR 命中才点，等待+确认）。"""
         if self._at_region_list(ctx):
             return True
-        self._click_text_or_template(
-            ctx, region=BOTTOM_TAB_REGION, texts=("星协集会",),
-            exclude=("地区委托",), fallback=TAB_ASSOC_FALLBACK)
-        ctx.sleep(1.0)
+        for attempt in range(3):
+            if ctx.should_stop():
+                return False
+            clicked = self._click_text_or_template(
+                ctx, region=BOTTOM_TAB_REGION, texts=("星协集会",),
+                exclude=("地区委托",))
+            if clicked:
+                ctx.sleep(1.0)
+                if self._wait_until(ctx, lambda: self._at_region_list(ctx), self.open_timeout):
+                    return True
+                ctx.log.warn("[未确认] 点「星协集会」后没进入卡片页（第%d次）", attempt + 1)
+            else:
+                ctx.sleep(self.poll_interval)
         return self._wait_until(ctx, lambda: self._at_region_list(ctx), self.open_timeout)
 
     def _enter_crisis(self, ctx: TaskContext) -> bool:
-        """星协集会卡片页 → 点「危机讨伐」卡片 → 危机讨伐列表。"""
+        """星协集会卡片页 → 点「危机讨伐」卡片（模板/OCR）→ 确认危机讨伐列表出现。"""
         if not self._go_region_cards(ctx):
-            ctx.log.warn("没看到「危机讨伐」卡片")
+            ctx.log.warn("[没找到] 星协集会「危机讨伐」卡片")
             return False
-        self._click_text_or_template(
-            ctx, template="commission_crisis", region=CRISIS_CARD_REGION,
-            texts=("危机讨伐",), fallback=CRISIS_CARD_FALLBACK)
-        ctx.sleep(1.0)
+        for attempt in range(3):
+            if ctx.should_stop():
+                return False
+            clicked = self._click_text_or_template(
+                ctx, template="commission_crisis", region=CRISIS_CARD_REGION,
+                texts=("危机讨伐",))
+            if clicked:
+                ctx.sleep(1.0)
+                if self._wait_until(ctx, lambda: self._at_crisis_list(ctx), self.open_timeout):
+                    return True
+                ctx.log.warn("[未确认] 点「危机讨伐」后没进入列表（第%d次）", attempt + 1)
+            else:
+                ctx.sleep(self.poll_interval)
         return self._wait_until(ctx, lambda: self._at_crisis_list(ctx), self.open_timeout)
 
     def _select_stage(self, ctx: TaskContext) -> bool:
-        """选难度 II → OCR 找到「被阻截的路线」所在行并点它（不按固定坐标盲点）。"""
-        ctx.log.action("选难度 %s（%d,%d）", self.difficulty, *self.difficulty_xy)
-        ctx.click(*self.difficulty_xy)
+        """选难度 II（模板）→ OCR 找到目标条目 → 点条目 → 确认单人挑战页出现。"""
+        m = None
+        for attempt in range(3):
+            if ctx.should_stop():
+                return False
+            m = self._find_template(ctx, DIFFICULTY_TEMPLATE, DIFFICULTY_REGION)
+            if m is not None:
+                break
+            ctx.log.warn("[没找到] 难度 %s 按钮（模板 %s），等待重试", self.difficulty,
+                         DIFFICULTY_TEMPLATE)
+            ctx.sleep(self.poll_interval)
+        if m is None:
+            ctx.log.warn("[没找到] 难度 %s 按钮，取消选择（不盲点）", self.difficulty)
+            return False
+        ctx.log.action("选难度 %s（模板 %.2f）", self.difficulty,
+                       float(getattr(m, "score", 0.0) or 0.0))
+        ctx.click_match(m)
         ctx.sleep(self.click_delay)
         if not self._ocr_available(ctx):
             ctx.log.warn("没有 OCR，无法定位条目「%s」；按用户要求不盲点固定坐标", self.target)
@@ -409,13 +419,20 @@ class CommissionActivityTask(Task):
         # 有 OCR 时必须真的看到目标条目才点；同级的「管管奇波，救救草药」不选
         box = self._has_text_box(ctx, ROW_REGION, (self.target,))
         if box is None:
-            ctx.log.warn("危机讨伐列表里没找到条目「%s」，不盲点", self.target)
+            ctx.log.warn("[没找到] 危机讨伐条目「%s」，不盲点", self.target)
             return False
         cx, cy = box_center(box)
         ctx.log.action("点危机讨伐条目「%s」(%d,%d)", self.target, cx, cy)
         ctx.click(cx, cy)
         ctx.sleep(self.click_delay)
         ctx.sleep(0.8)
+        # 确认：点完条目后详情页出现「单人挑战」模板
+        ok = self._wait_until(
+            ctx, lambda: self._find_template(ctx, "commission_single", SINGLE_REGION) is not None,
+            self.open_timeout)
+        if not ok:
+            ctx.log.warn("[未确认] 点条目「%s」后没看到单人挑战按钮", self.target)
+            return False
         return not ctx.should_stop()
 
     # ── 自动战斗开关 ──────────────────────────────────────────────────
@@ -532,10 +549,16 @@ class CommissionActivityTask(Task):
                     ctx.log.info("自动战斗已开启，不点开关")
                     auto_logged_on = True
             elif state == "off" and auto_clicks < self.max_auto_clicks:
-                ctx.log.action("自动战斗未开启，点开开关 (%d,%d)", *self.auto_toggle_click)
-                ctx.click(*self.auto_toggle_click)
-                auto_clicks += 1
-                ctx.sleep(self.auto_wait)
+                m = self._find_template(ctx, "battle_auto_off", AUTO_TOGGLE_ROI)
+                if m is not None:
+                    ctx.log.action("自动战斗未开启，点开开关（模板 %.2f）",
+                                   float(getattr(m, "score", 0.0) or 0.0))
+                    ctx.click_match(m)
+                    auto_clicks += 1
+                    ctx.sleep(self.auto_wait)
+                    continue
+                ctx.log.warn("[没找到] 自动战斗开关模板 battle_auto_off，等待重试")
+                ctx.sleep(self.poll_interval)
                 continue
             # 开始委托没点中 → 还在单人挑战页（commission_go 只在那一页出现）：重试
             if start_retries < 2:
@@ -777,7 +800,7 @@ class CommissionActivityTask(Task):
             return False
         self._click_text_or_template(
             ctx, template="pvp_center_card", region=PVP_CENTER_REGION,
-            texts=("奇波对决中心",), fallback=PVP_CENTER_FALLBACK)
+            texts=("奇波对决中心",))
         ctx.sleep(1.0)
         return self._wait_until(ctx, lambda: self._at_pvp_center(ctx), self.open_timeout)
 
@@ -820,8 +843,9 @@ class CommissionActivityTask(Task):
                         ctx.log.action("放弃对决：点确认「放弃对决」（模板）")
                         ctx.click_match(m)
                     else:
-                        ctx.log.info("放弃对决：确认按钮坐标兜底 %s", self.pvp_abandon_click)
-                        ctx.click(*self.pvp_abandon_click)
+                        ctx.log.warn("[没找到] 放弃对决确认按钮（OCR/模板都不命中），等待重试")
+                        ctx.sleep(self.poll_interval)
+                        continue
                 ctx.sleep(self.click_delay)
                 clicked_confirm = True
                 break
@@ -840,12 +864,12 @@ class CommissionActivityTask(Task):
                 if m is not None:
                     ctx.log.action("点暂停，打开放弃对决菜单")
                     ctx.click_match(m)
+                    pause_clicks += 1
+                    last_pause = now
+                    ctx.sleep(0.8)
                 else:
-                    ctx.log.info("点暂停（坐标兜底）%s", self.pvp_pause_click)
-                    ctx.click(*self.pvp_pause_click)
-                pause_clicks += 1
-                last_pause = now
-                ctx.sleep(0.8)
+                    ctx.log.warn("[没找到] 暂停按钮模板 pvp_pause，等待重试")
+                    ctx.sleep(self.poll_interval)
                 continue
             ctx.sleep(self.poll_interval)
         if clicked_confirm:
@@ -857,8 +881,7 @@ class CommissionActivityTask(Task):
         """多人对决 → 练习赛 → 开始匹配 → 进 PvP → 放弃对决 → 退出挑战 → 回大世界。"""
         # 1) 顶部「多人对决」tab
         self._click_text_or_template(
-            ctx, region=PVP_TABS_REGION, texts=("多人对决", "多人对"),
-            fallback=PVP_MULTI_FALLBACK)
+            ctx, region=PVP_TABS_REGION, texts=("多人对决", "多人对"))
         ctx.sleep(1.0)
         if not self._wait_until(ctx, lambda: self._at_pvp_duel(ctx), self.open_timeout):
             ctx.log.warn("没进入「多人对决」页")
@@ -866,7 +889,7 @@ class CommissionActivityTask(Task):
         # 2) 练习赛
         self._click_text_or_template(
             ctx, template="pvp_practice", region=PVP_DUEL_REGION,
-            texts=("练习赛",), fallback=PVP_PRACTICE_FALLBACK)
+            texts=("练习赛",))
         ctx.sleep(1.0)
         if not self._wait_until(ctx, lambda: self._at_pvp_team(ctx), self.open_timeout):
             ctx.log.warn("没进入奇波对决队伍页（开始匹配）")
@@ -874,7 +897,7 @@ class CommissionActivityTask(Task):
         # 3) 开始匹配
         self._click_text_or_template(
             ctx, template="pvp_start_match", region=PVP_TEAM_REGION,
-            texts=("开始匹配",), fallback=PVP_START_FALLBACK)
+            texts=("开始匹配",))
         ctx.sleep(1.0)
         # 4) 等匹配成功
         deadline = time.time() + max(0.1, self.match_timeout)
@@ -910,7 +933,7 @@ class CommissionActivityTask(Task):
             ctx.log.warn("没等到「退出挑战」界面")
             return False
         self._click_text_or_template(
-            ctx, region=PVP_EXIT_REGION, texts=("退出挑战",), fallback=PVP_EXIT_FALLBACK)
+            ctx, region=PVP_EXIT_REGION, texts=("退出挑战",))
         ctx.sleep(1.0)
         # 7) 等回大世界
         ok = self._wait_until(ctx, lambda: self._at_world(ctx), self.world_timeout)
@@ -919,96 +942,123 @@ class CommissionActivityTask(Task):
         return ok
 
     # ── 主流程 ────────────────────────────────────────────────────────
-    def run(self, ctx: TaskContext) -> TaskResult:
-        # ── 阶段一：危机讨伐 ──
-        if not self._open_hub(ctx):
-            snap = ctx.snapshot("commission-open-fail")
-            return TaskResult.defer(1800, f"打不开委托页（ESC 菜单 → 委托；截图 {snap}）")
+    # ── Flow 回调 / 主流程 ────────────────────────────────────────────
+    @staticmethod
+    def _flow_path() -> str:
+        try:
+            from ...config import CONFIG_DIR
+            from ...paths import BUNDLE_DIR
+        except Exception:  # noqa: BLE001
+            return ""
+        for p in (os.path.join(CONFIG_DIR, "flows", "commission_activity.yaml"),
+                  os.path.join(BUNDLE_DIR, "configs", "flows", "commission_activity.yaml")):
+            if os.path.exists(p):
+                return p
+        return ""
 
+    def _cb_open_hub(self, ctx: TaskContext, step) -> dict:
+        ok = self._open_hub(ctx)
+        if not ok:
+            try:
+                ctx.snapshot("commission-open-fail")
+            except Exception:  # noqa: BLE001
+                pass
+            return {"ok": False, "message": "打不开委托页（ESC 菜单 → 委托）"}
+        return {"ok": True, "message": "已进入委托首页"}
+
+    def _run_crisis_phase(self, ctx: TaskContext) -> tuple[bool, str]:
         if not self._enter_crisis(ctx):
             self._back_main(ctx)
-            return TaskResult.defer(1800, "进不去危机讨伐（星协集会 → 危机讨伐 卡片）")
-
+            return False, "进不去危机讨伐（星协集会 → 危机讨伐 卡片）"
+        if ctx.should_stop():
+            return False, "被中断"
         if not self._select_stage(ctx):
             if ctx.should_stop():
-                return TaskResult.defer(60, "被中断")
+                return False, "被中断"
             self._back_main(ctx)
-            return TaskResult.defer(1800, f"没选到危机讨伐条目「{self.target}」（需要 OCR 找到该行）")
+            return False, f"没选到危机讨伐条目「{self.target}」（需要 OCR 找到该行）"
         if ctx.should_stop():
-            return TaskResult.defer(60, "被中断")
+            return False, "被中断"
 
         ctx.log.action("点「单人挑战」")
         self._click_text_or_template(
             ctx, template="commission_single", region=SINGLE_REGION,
-            texts=("单人挑战",), fallback=SINGLE_FALLBACK)
+            texts=("单人挑战",))
         ctx.sleep(1.0)
         if self._ocr_available(ctx) and not self._wait_until(
                 ctx,
                 lambda: self._has_text_box(ctx, SINGLE_TITLE_REGION, ("单人挑战",)) is not None,
                 self.open_timeout):
             if ctx.should_stop():
-                return TaskResult.defer(60, "被中断")
+                return False, "被中断"
             self._back_main(ctx)
-            return TaskResult.defer(1800, "点了单人挑战但没进单人挑战页")
+            return False, "点了单人挑战但没进单人挑战页"
         ctx.sleep(0.5)
 
         ctx.log.action("点「开始委托」")
         self._click_text_or_template(
             ctx, template="commission_go", region=START_REGION,
-            texts=("开始委托",), fallback=START_FALLBACK)
+            texts=("开始委托",))
         self._battle_started_at = time.time()
         ctx.sleep(1.5)
         if ctx.should_stop():
-            return TaskResult.defer(60, "被中断")
+            return False, "被中断"
 
         if not self._wait_settle(ctx):
             if ctx.should_stop():
-                return TaskResult.defer(60, "被中断")
+                return False, "被中断"
             self._back_main(ctx)
-            return TaskResult.defer(
-                1800, f"战斗/结算超时：{self.battle_timeout:.0f}s 内没等到「打开宝箱 / 不领取结算」")
+            return False, (f"战斗/结算超时：{self.battle_timeout:.0f}s 内没等到"
+                           "「打开宝箱 / 不领取结算」")
+        if ctx.should_stop():
+            return False, "被中断"
 
         # 点「不领取结算」后会出现二次确认框：是否放弃领取奖励并结算？→ 点「确认」
-        if ctx.should_stop():
-            return TaskResult.defer(60, "被中断")
         self._confirm_giveup_dialog(ctx)
         ctx.sleep(1.5)
         if not self._wait_stats_and_return(ctx):
             if ctx.should_stop():
-                return TaskResult.defer(60, "被中断")
+                return False, "被中断"
             self._back_main(ctx)
-            return TaskResult.defer(
-                1800, f"结算页 {self.return_timeout:.0f}s 内没走完「战斗统计 → 返回」")
+            return False, (f"结算页 {self.return_timeout:.0f}s 内没走完"
+                           "「战斗统计 → 返回」")
         if ctx.should_stop():
-            return TaskResult.defer(60, "被中断", crisis=True, pvp=False)
-
-        # ── 阶段二：回大世界 → 再进一次委托 → 奇波对决 ──
+            return False, "被中断"
         ctx.log.info("危机讨伐结算返回：回大世界后「再进一次委托」走奇波对决")
         self._back_to_world(ctx)
         if ctx.should_stop():
-            return TaskResult.defer(60, "被中断", crisis=True, pvp=False)
+            return False, "被中断"
+        return True, ""
+
+    def _cb_crisis_phase(self, ctx: TaskContext, step) -> dict:
+        ok, msg = self._run_crisis_phase(ctx)
+        if ok:
+            self._phase_state["crisis"] = True
+        return {"ok": ok, "message": msg or "危机讨伐完成"}
+
+    def _cb_pvp_center(self, ctx: TaskContext, step) -> dict:
         if not self._open_hub(ctx):
-            snap = ctx.snapshot("pvp-reenter-fail")
-            return TaskResult.defer(
-                1800, f"危机讨伐结束但再进委托失败（截图 {snap}）", crisis=True, pvp=False)
+            try:
+                ctx.snapshot("pvp-reenter-fail")
+            except Exception:  # noqa: BLE001
+                pass
+            return {"ok": False, "message": "危机讨伐结束但再进委托失败"}
         if not self._pvp_center_env(ctx):
             self._back_main(ctx)
-            return TaskResult.defer(1800, "进不去奇波对决中心（星协集会 → 奇波对决中心）",
-                                    crisis=True, pvp=False)
+            return {"ok": False, "message": "进不去奇波对决中心（星协集会 → 奇波对决中心）"}
+        return {"ok": True, "message": "已进入奇波对决中心"}
+
+    def _cb_pvp_phase(self, ctx: TaskContext, step) -> dict:
         if not self._run_pvp(ctx):
             if ctx.should_stop():
-                return TaskResult.defer(60, "被中断", crisis=True, pvp=False)
+                return {"ok": False, "message": "被中断"}
             self._back_main(ctx)
-            return TaskResult.defer(
-                1800, "奇波对决未完成（多人对决 → 练习赛 → 匹配 → PvP → 退出挑战 某一步超时）",
-                crisis=True, pvp=False)
+            return {"ok": False,
+                    "message": "奇波对决未完成（多人对决 → 练习赛 → 匹配 → PvP → 退出挑战 某一步超时）"}
+        self._phase_state["pvp"] = True
+        return {"ok": True, "message": "奇波对决完成"}
 
-        # ── 阶段三：直接接 F5 活跃领取（activity_daily 作为其中的阶段）──
-        base = f"危机讨伐「{self.target}」(不领取结算) + 奇波对决练习赛 PvP"
-        if not self.with_activity:
-            return TaskResult.done(f"活跃流程完成：{base}", crisis=True, pvp=True)
-
-        # activity_daily 的配置：先取 commission 配置里的同名键，再被 activity 子字典覆盖
+    def _cb_activity(self, ctx: TaskContext, step):
         act_cfg = {k: self.config[k] for k in (
             "threshold", "thresholds", "scales", "max_claims", "max_scroll_pages",
             "scroll", "popup_wait", "poll_interval", "claim_retries", "confirm_wait",
@@ -1019,16 +1069,81 @@ class CommissionActivityTask(Task):
             act_cfg.update(sub)
         ctx.log.info("委托 + 奇波对决完成，直接进 F5 活跃页领取日常/周常")
         act_res = ActivityDailyTask(act_cfg).run(ctx)
-        merged = {"crisis": True, "pvp": True, "activity_ok": act_res.verb == Verb.DONE}
-        for k in ("daily", "weekly", "daily_boxes", "weekly_boxes"):
-            if isinstance(getattr(act_res, "stats", None), dict) and k in act_res.stats:
-                merged[k] = act_res.stats[k]
-        if act_res.verb == Verb.DONE:
-            return TaskResult.done(f"活跃一条线完成：{base} → {act_res.message}", **merged)
-        return TaskResult.defer(
-            float(getattr(act_res, "defer_seconds", 1800.0) or 1800.0),
-            f"委托/对决已完成，但最后 F5 活跃领取未完成：{act_res.message}",
-            reason=getattr(act_res, "reason", "") or "", **merged)
+        self._last_activity = act_res
+        return act_res
+
+    def run(self, ctx: TaskContext) -> TaskResult:
+        self._phase_state = {"crisis": False, "pvp": False}
+        self._last_activity = None
+        path = self._flow_path()
+        if not path:
+            return TaskResult.defer(600, "找不到流程定义 configs/flows/commission_activity.yaml")
+        try:
+            from ...flow import Step, load_flow, run_flow
+            flow = load_flow(path)
+        except Exception as e:  # noqa: BLE001
+            return TaskResult.defer(600, f"加载委托流程失败: {e}")
+        if self.with_activity:
+            flow.steps.append(Step(
+                id="activity",
+                recognize={"type": "always"},
+                action={"type": "call", "name": "activity"},
+            ))
+        callbacks = {
+            "open_hub": self._cb_open_hub,
+            "crisis_phase": self._cb_crisis_phase,
+            "pvp_center": self._cb_pvp_center,
+            "pvp_phase": self._cb_pvp_phase,
+            "activity": self._cb_activity,
+        }
+        res = run_flow(ctx, flow, callbacks=callbacks)
+        base = f"危机讨伐「{self.target}」(不领取结算) + 奇波对决练习赛 PvP"
+        stats = {"crisis": bool(self._phase_state.get("crisis")),
+                 "pvp": bool(self._phase_state.get("pvp"))}
+
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断", **stats)
+
+        if self.with_activity and self._last_activity is not None:
+            ar = self._last_activity
+            merged = dict(stats)
+            merged["activity_ok"] = ar.verb is Verb.DONE
+            for k in ("daily", "weekly", "daily_boxes", "weekly_boxes"):
+                if isinstance(getattr(ar, "stats", None), dict) and k in ar.stats:
+                    merged[k] = ar.stats[k]
+            if res.verb is Verb.DONE and ar.verb is Verb.DONE:
+                res.message = f"活跃一条线完成：{base} → {ar.message}"
+                res.stats.update(merged)
+                return res
+            if ar.verb is not Verb.DONE:
+                return TaskResult.defer(
+                    float(getattr(ar, "defer_seconds", 1800.0) or 1800.0),
+                    f"委托/对决已完成，但最后 F5 活跃领取未完成：{ar.message}",
+                    reason=getattr(ar, "reason", "") or "", **merged)
+
+        if res.verb is Verb.DONE:
+            if not self.with_activity:
+                res.message = f"活跃流程完成：{base}"
+            res.stats.update(stats)
+            if self.with_activity and self._last_activity is not None:
+                res.stats["activity_ok"] = self._last_activity.verb is Verb.DONE
+            return res
+
+        # 阶段失败：保留已经完成的阶段统计（crisis / pvp）
+        if self.with_activity and self._last_activity is not None and self._last_activity.verb is not Verb.DONE:
+            ar = self._last_activity
+            merged = dict(stats)
+            merged["activity_ok"] = False
+            for k in ("daily", "weekly", "daily_boxes", "weekly_boxes"):
+                if isinstance(getattr(ar, "stats", None), dict) and k in ar.stats:
+                    merged[k] = ar.stats[k]
+            return TaskResult.defer(
+                float(getattr(ar, "defer_seconds", 1800.0) or 1800.0),
+                f"委托/对决已完成，但最后 F5 活跃领取未完成：{ar.message}",
+                reason=getattr(ar, "reason", "") or "", **merged)
+        res.stats.update(stats)
+        return res
+
 
     def _back_main(self, ctx: TaskContext) -> bool:
         try:

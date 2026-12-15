@@ -558,7 +558,8 @@ class FlowRunner:
                 exp = self._wait_recognize(ctx, step.expect, timeout, poll, step_id=step.id)
                 if not exp.ok:
                     if exp.desc == "已取消":
-                        return StepOutcome(False, "已取消", cancelled=True)
+                        return StepOutcome(False, "已取消", cancelled=True,
+                                           value=act_out.value)
                     desc = describe(step.expect)
                     last_err = f"点{step.id}后没确认到 {desc}"
                     self._log(ctx, "warn", "[未确认] 点%s后没出现%s，重试%d",
@@ -566,7 +567,7 @@ class FlowRunner:
                     if attempt < attempts:
                         ctx.sleep(poll)
                         continue
-                    return StepOutcome(False, last_err)
+                    return StepOutcome(False, last_err, value=act_out.value)
                 self._log(ctx, "info", "[确认] 点%s → 看到%s", step.id, exp.desc)
             else:
                 self._log(ctx, "info", "[流] 步骤 %s 完成：%s", step.id,
@@ -612,7 +613,13 @@ class FlowRunner:
                     idx = idx + 1 if idx + 1 < len(steps) else None
             else:
                 if step.stats_key:
-                    stats[step.stats_key] = "×"
+                    # call 动作已经产生计数（例如领取了 N 项后恰好被取消）→ 保留计数；
+                    # 其它动作失败一律记 ×。
+                    if str(step.action.get("type") or "").strip().lower() == "call" \
+                            and out.value not in (None, ""):
+                        stats[step.stats_key] = out.value
+                    else:
+                        stats[step.stats_key] = "×"
                 if out.cancelled:
                     msg = f"{flow.fail_prefix}被中断"
                     self._log(ctx, "warn", "[流] 中断：%s", msg)

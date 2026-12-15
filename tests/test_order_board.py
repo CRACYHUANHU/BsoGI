@@ -7,9 +7,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from bso_gi.tasks.builtin.order_board import (  # noqa: E402
-    BTN_START, QTY_FIELD, OrderBoardTask,
-)
+from bso_gi.tasks.builtin.order_board import OrderBoardTask  # noqa: E402
 
 OK = 0
 FAIL = 0
@@ -39,9 +37,22 @@ def main() -> int:
     check("已有超过需要 → 0", f("", [(0, 0, 10, 10, 9, 5)], 2) == 0)
     check("空列表 → None", f("", [], 100) is None)
 
-    # 坐标常量合理（1920x1080 内）
-    check("QTY_FIELD 在屏幕内", 0 < QTY_FIELD[0] < 1920 and 0 < QTY_FIELD[1] < 1080)
-    check("BTN_START 在屏幕内", 0 < BTN_START[0] < 1920 and 0 < BTN_START[1] < 1080)
+    # 旧固定坐标常量已删除；目标改由模板/OCR 命中
+    import bso_gi.tasks.builtin.order_board as _ob
+    check("已删除 QTY_FIELD / BTN_START 固定点击坐标",
+          not hasattr(_ob, "QTY_FIELD") and not hasattr(_ob, "BTN_START"))
+    check("工作室/刷新模板已裁出并登记 anchors",
+          all(os.path.exists(os.path.join(ROOT, "templates", f"{n}.png"))
+              for n in ("workshop_qty_minus", "workshop_qty_plus",
+                        "workshop_start_btn", "workshop_claim_basket",
+                        "order_refresh_icon")))
+    import yaml
+    with open(os.path.join(ROOT, "templates", "anchors.yaml"), encoding="utf-8") as _f:
+        _anchors = yaml.safe_load(_f) or {}
+    check("新模板在 anchors 里 have: true",
+          all((_anchors.get(n) or {}).get("have") is True for n in (
+              "workshop_qty_minus", "workshop_qty_plus",
+              "workshop_start_btn", "workshop_claim_basket")))
 
     t = OrderBoardTask({"max_orders": 2, "produce": False, "refresh_enabled": False})
     check("配置 max_orders 生效", t.max_orders == 2)
