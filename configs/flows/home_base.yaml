@@ -279,6 +279,7 @@ steps:
     - type: ocr_text
       keywords:
       - 订单看板
+      - 行商手记
       min_conf: 0.3
       region:
       - 0
@@ -297,6 +298,7 @@ steps:
     - type: ocr_text
       keywords:
       - 订单看板
+      - 行商手记
       min_conf: 0.3
       region:
       - 0

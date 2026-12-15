@@ -134,9 +134,11 @@ class Overlay:
                 else:
                     rect = wt.RECT()
                     u.GetWindowRect(self.game_hwnd, ctypes.byref(rect))
-                    # 窗口客户区左上
-                    self._win.geometry(
-                        f"+{rect.left + 14}+{rect.bottom - 120}")
+                    # 窗口客户区顶部居中（避开左下的按钮/标签）
+                    w = self._win.winfo_width()
+                    gw = max(1, rect.right - rect.left)
+                    x = rect.left + max(0, (gw - w) // 2)
+                    self._win.geometry(f"+{x}+{rect.top + 8}")
                     self._win.deiconify()
                     u.SetWindowPos(self._hwnd, -1, 0, 0, 0, 0,
                                    SWP_NOZORDER | SWP_NOACTIVATE)
