@@ -1,0 +1,851 @@
+"""危机讨伐 + 奇波对决（活跃）任务：复现两段用户录屏的完整链路。
+
+**阶段一 · 危机讨伐**（录屏 ``logs/rec/v3``，1918x1056）：
+
+    大世界 → ESC 菜单 →「委托」→ 委托首页（地区委托 tab）
+    → 底部「星协集会」tab →「危机讨伐」卡片 → 难度 II（LV.30 列表）
+    → OCR 找到「被阻截的路线」并点它所在行（不按固定坐标盲点；不选「管管奇波，救救草药」）
+    →「单人挑战」→「开始委托」→ 加载/自动战斗
+    → 识别右上角「自动战斗」开关：没开就点开，已经开着不点（亮绿进度弧 = ON）
+    →「打开宝箱」弹窗：固定点「不领取结算」（不点「领取结算」/「消耗 3 倍领取」）
+    → MVP/评分页：点右上角「战斗统计」连点几下直到面板关闭/回结算页
+    → 结算页点「返回」→ 回大世界。
+
+**阶段二 · 奇波对决**（录屏 ``logs/rec/v4``，1918x1040；返回后「再进一次委托」）：
+
+    大世界 → ESC 菜单 →「委托」→ 底部「星协集会」→「奇波对决中心」
+    → 顶部「多人对决」tab →「练习赛」→「开始匹配」→ 等待匹配成功
+    → 进入 PvP →（按录屏：暂停 →「放弃对决」→ 确认「放弃对决」）
+    → DUEL DEFEAT →「退出挑战」→ 回大世界。
+
+最后进 F5 活跃页逐项领取（日常活跃 / 周常活跃）由 ``activity_daily`` 任务负责。
+
+缺口（录屏里看不到，需实机确认，详见 ``docs/research/ACTIVITY.md``）：
+- 「战斗统计」面板本身没被 3s 抽帧拍到：按用户口述「点右上角按钮 → 多点几下直到关掉/回上一页」
+  实现为「点战斗统计 → 连点同一位置（至少 2 次、最多 stats_clicks 次）直到统计按钮与返回按钮
+  同时回到画面 → 再点返回」；若面板关闭按钮不在原位，需要实机再调。
+- 暂停 → 放弃对决 之间的菜单也没拍到（f_81 战斗 → f_84 确认弹窗）：实现成「点暂停后轮询
+  OCR 是否出现『是否放弃对决』确认框或『放弃对决』菜单项；没出现就重试点暂停」。
+- 自动战斗开关：OFF 态是「圆圈 + 循环箭头」（f_57，模板 ``battle_auto_off`` 0.96–1.0），
+  ON 态是「括号 + 星 + 亮绿进度弧」（f_60+，ROI 亮绿像素 139–189；OFF 0–7）。战斗结束后的
+  切镜阶段（f_135/138）开关图标会短暂回到 OFF 样，因此只在「挑战目标」仍为战斗阶段文字时
+  才判定 OFF 并点击；目标变成「打开宝箱，领取任务奖励」后一律不动开关。
+- 录屏里「自动战斗」是玩家在进入战斗后点开的（f_57 前 OFF → f_60 起 ON）；任务在检测到
+  战斗中且 OFF 时点它，已 ON 则不点。若实机自动战斗默认关闭且 300s 内没打完，会 defer。
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Optional
+
+from ..base import Task, TaskContext, TaskResult
+from ..common.ui import back_to_main
+from . import get_actions
+from .activity_daily import (
+    DEFAULT_SCALES,
+    DEFAULT_THRESHOLD,
+    TEMPLATE_THRESHOLDS,
+    box_center,
+    pick_text_box,
+)
+
+# ══════════════════════════════════════════════════════════════════════════
+# 阶段一：危机讨伐（1920x1080 客户区；录屏帧 1918x1056 换算）
+# ══════════════════════════════════════════════════════════════════════════
+HUB_TITLE_REGION = (0, 0, 320, 90)
+MENU_REGION = (1400, 760, 520, 200)
+MENU_FALLBACK = (1692, 882)
+BOTTOM_TAB_REGION = (600, 990, 700, 90)
+TAB_ASSOC_FALLBACK = (1097, 1058)
+CRISIS_CARD_REGION = (1050, 650, 720, 320)
+CRISIS_CARD_FALLBACK = (1266, 805)
+CRISIS_TITLE_REGION = (0, 0, 320, 90)
+DIFFICULTY_XY = (90, 268)
+ROW_REGION = (170, 160, 650, 240)
+SINGLE_REGION = (1350, 840, 360, 130)
+SINGLE_FALLBACK = (1507, 903)
+SINGLE_TITLE_REGION = (10, 10, 320, 82)
+START_REGION = (1350, 895, 470, 140)
+START_FALLBACK = (1576, 964)
+#: 「打开宝箱」弹窗：固定点「不领取结算」
+SETTLE_REGION = (930, 690, 340, 150)
+SETTLE_TEXT_REGION = (960, 690, 270, 140)
+SETTLE_TEXTS = ("不领取结算",)
+SETTLE_FALLBACK = (1051, 760)
+#: MVP/结算页右上角「战斗统计」& 右下角「返回」
+STATS_BTN_REGION = (1650, 110, 260, 110)
+STATS_TEXT_REGION = (1650, 110, 260, 110)
+STATS_FALLBACK = (1772, 157)
+RETURN_REGION = (1450, 880, 450, 140)
+RETURN_TEXT_REGION = (1480, 880, 380, 130)
+
+# ── 自动战斗开关（战斗界面右上角）────────────────────────────────────────
+#: 开关图标 ROI（客户区 1920x1080；实际图按 w/1920、h/1080 比例换算）
+AUTO_TOGGLE_ROI = (1834, 18, 70, 68)
+#: 开关图标中心（客户区；录屏帧 (1866,51)）
+AUTO_TOGGLE_CLICK = (1868, 52)
+#: 亮绿像素占 ROI 比例阈值（录屏 ON 约 3.2–4.3%，OFF 0–0.16%）
+AUTO_GREEN_RATIO = 0.015
+AUTO_OFF_SCORE = 0.82
+#: 战斗 HUD 左上角挑战目标文字区 & 判断关键词
+BATTLE_HUD_TEXT_REGION = (20, 60, 460, 230)
+BATTLE_HUD_ACTIVE_TEXTS = ("挑战目标", "前往调查", "击败当前敌人", "完成委托", "秒内完成挑战")
+BATTLE_CLEARED_TEXTS = ("打开宝箱", "领取任务奖励")
+#: 屏幕中下「自动战斗中」横幅
+AUTO_BANNER_REGION = (650, 840, 650, 130)
+
+# ══════════════════════════════════════════════════════════════════════════
+# 阶段二：奇波对决（录屏 v4，1918x1040 → 客户区 y×1080/1040≈×1.03846）
+# ══════════════════════════════════════════════════════════════════════════
+PVP_CENTER_REGION = (1100, 150, 800, 500)
+PVP_CENTER_FALLBACK = (1356, 279)
+PVP_TABS_REGION = (1000, 120, 700, 140)
+PVP_MULTI_FALLBACK = (1610, 188)
+PVP_DUEL_REGION = (1500, 700, 400, 300)
+PVP_PRACTICE_FALLBACK = (1737, 837)
+PVP_TEAM_REGION = (700, 930, 500, 100)
+PVP_START_FALLBACK = (971, 1041)
+PVP_MATCH_REGION = (600, 890, 800, 150)
+PVP_BATTLE_HUD_REGION = (1500, 650, 418, 250)
+PVP_BATTLE_START_REGION = (0, 380, 1920, 240)
+PVP_PAUSE_REGION = (1760, 0, 160, 120)
+PVP_PAUSE_FALLBACK = (1865, 45)
+PVP_ABANDON_DIALOG_REGION = (300, 300, 1320, 520)
+PVP_ABANDON_CONFIRM_REGION = (1000, 620, 500, 150)
+PVP_ABANDON_FALLBACK = (1253, 674)
+PVP_EXIT_REGION = (650, 740, 400, 120)
+PVP_EXIT_FALLBACK = (799, 821)
+#: 大世界右下角快捷键提示（离开家园 / 家园中枢）
+WORLD_REGION = (1500, 650, 420, 220)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 纯函数（测试直接调）
+# ══════════════════════════════════════════════════════════════════════════
+def battle_auto_green(image: Any) -> str:
+    """看自动战斗开关 ROI 的亮绿弧线判断是否 ON。
+
+    录屏实测（1918x1056 帧 ROI (1834,20,64,62)）：OFF 亮绿像素 0–7；ON 139–189。
+    返回 ``"on"``（亮绿够多）/ ``"no_green"``（不够，需结合战斗 HUD 文本判断 OFF）/
+    ``"unknown"``（无图或图太小）。图像按 1920x1080 客户区比例换算 ROI，适配其它分辨率。
+    """
+    if image is None:
+        return "unknown"
+    try:
+        h, w = image.shape[:2]
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if w < 200 or h < 200:
+        return "unknown"
+    x0 = int(round(AUTO_TOGGLE_ROI[0] * w / 1920.0))
+    y0 = int(round(AUTO_TOGGLE_ROI[1] * h / 1080.0))
+    x1 = int(round((AUTO_TOGGLE_ROI[0] + AUTO_TOGGLE_ROI[2]) * w / 1920.0))
+    y1 = int(round((AUTO_TOGGLE_ROI[1] + AUTO_TOGGLE_ROI[3]) * h / 1080.0))
+    roi = image[y0:y1, x0:x1]
+    try:
+        if roi is None or roi.size == 0:
+            return "unknown"
+        b = roi[:, :, 0].astype(int)
+        g = roi[:, :, 1].astype(int)
+        r = roi[:, :, 2].astype(int)
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    bright = int(((g > 185) & (g - r > 45) & (g - b > 5)).sum())
+    area = int(roi.shape[0]) * int(roi.shape[1])
+    if bright >= max(30, int(area * AUTO_GREEN_RATIO)):
+        return "on"
+    return "no_green"
+
+
+class CommissionActivityTask(Task):
+    name = "commission_activity"
+    label = "委托活跃（危机讨伐+奇波对决）"
+    description = "复现两段录屏：危机讨伐（被阻截的路线/自动战斗/不领取结算/战斗统计/返回）→ 再进委托 → 奇波对决（多人对决/练习赛/匹配/PvP/退出）"
+    default_interval = 6 * 3600
+    default_enabled = True
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.target = str(self.config.get("target", "被阻截的路线"))
+        self.difficulty = str(self.config.get("difficulty", "II"))
+        dx, dy = self.config.get("difficulty_xy", DIFFICULTY_XY) or DIFFICULTY_XY
+        self.difficulty_xy = (int(dx), int(dy))
+        self.threshold = float(self.config.get("threshold", DEFAULT_THRESHOLD))
+        self.thresholds = dict(TEMPLATE_THRESHOLDS)
+        self.thresholds["menu_btn_commission"] = float(
+            self.config.get("menu_threshold", 0.85))
+        self.thresholds.update(self.config.get("thresholds", {}) or {})
+        self.scales = tuple(self.config.get("scales", DEFAULT_SCALES))
+        self.battle_timeout = float(self.config.get("battle_timeout", 300.0))
+        self.return_timeout = float(self.config.get("return_timeout", 45.0))
+        self.open_timeout = float(self.config.get("open_timeout", 6.0))
+        self.click_delay = float(self.config.get("click_delay", 0.9))
+        self.poll_interval = float(self.config.get("poll_interval", 0.8))
+        # 自动战斗开关
+        self.max_auto_clicks = int(self.config.get("max_auto_clicks", 4))
+        self.auto_wait = float(self.config.get("auto_wait", 1.0))
+        at = self.config.get("auto_toggle_click", AUTO_TOGGLE_CLICK) or AUTO_TOGGLE_CLICK
+        self.auto_toggle_click = (int(at[0]), int(at[1]))
+        self.auto_window = float(self.config.get("auto_window", 30.0))
+        # 战斗统计
+        self.stats_enabled = bool(self.config.get("stats_enabled", True))
+        self.stats_clicks = int(self.config.get("stats_clicks", 4))
+        self.min_stats_clicks = int(self.config.get("min_stats_clicks", 2))
+        self.stats_click_delay = float(self.config.get("stats_click_delay", 0.9))
+        self.stats_fallback_wait = float(self.config.get("stats_fallback_wait", 6.0))
+        # 阶段二：奇波对决
+        self.match_timeout = float(self.config.get("match_timeout", 120.0))
+        self.pvp_enter_timeout = float(self.config.get("pvp_enter_timeout", 60.0))
+        self.pvp_abandon_timeout = float(self.config.get("pvp_abandon_timeout", 15.0))
+        self.pvp_end_timeout = float(self.config.get("pvp_end_timeout", 30.0))
+        self.world_timeout = float(self.config.get("world_timeout", 30.0))
+        self.abandon_pvp = bool(self.config.get("abandon_pvp", True))
+        pz = self.config.get("pvp_pause_click", PVP_PAUSE_FALLBACK) or PVP_PAUSE_FALLBACK
+        self.pvp_pause_click = (int(pz[0]), int(pz[1]))
+        ab = self.config.get("pvp_abandon_click", PVP_ABANDON_FALLBACK) or PVP_ABANDON_FALLBACK
+        self.pvp_abandon_click = (int(ab[0]), int(ab[1]))
+        self._battle_started_at = 0.0
+
+    # ── 识别小工具 ────────────────────────────────────────────────────
+    @staticmethod
+    def _ocr_available(ctx: Any) -> bool:
+        try:
+            return bool(ctx.ocr.available)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _find_template(self, ctx: TaskContext, name: str, region=None):
+        thr = float(self.thresholds.get(name, self.threshold))
+        try:
+            return ctx.find(name, threshold=thr, region=region, scales=self.scales)
+        except FileNotFoundError:
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _read_text(self, ctx: TaskContext, region) -> list:
+        try:
+            return list(ctx.read_text(region, min_conf=0.4) or [])
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _text_list(self, ctx: TaskContext, region) -> list[str]:
+        return [str(getattr(x, "text", "") or "") for x in self._read_text(ctx, region)]
+
+    def _has_text_box(self, ctx: TaskContext, region, keywords, *,
+                      exclude=()) -> Optional[tuple[int, int, int, int]]:
+        items = self._read_text(ctx, region)
+        box = pick_text_box(items, keywords, exclude=exclude)
+        if box is not None:
+            return box
+        if not items and not exclude:
+            try:
+                hit = ctx.has_text(region, tuple(keywords), min_conf=0.4)
+                if hit:
+                    return (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
+    def _click_text_or_template(self, ctx: TaskContext, *, template: Optional[str] = None,
+                                region=None, texts=(), exclude=(),
+                                fallback=None) -> bool:
+        """点击优先级：模板 → OCR 文字中心 → 坐标兜底。返回是否点了（兜底也算 True）。"""
+        if template:
+            m = self._find_template(ctx, template, region)
+            if m is not None:
+                ctx.log.action("点击模板 %s (score=%.2f)", template,
+                               float(getattr(m, "score", 0.0) or 0.0))
+                ctx.click_match(m)
+                ctx.sleep(self.click_delay)
+                return True
+        if texts and region is not None:
+            items = self._read_text(ctx, region)
+            box = pick_text_box(items, texts, exclude=exclude)
+            if box is not None:
+                cx, cy = box_center(box)
+                ctx.log.action("点击文字 %s (%d,%d)", "/".join(texts), cx, cy)
+                ctx.click(cx, cy)
+                ctx.sleep(self.click_delay)
+                return True
+        if fallback is not None:
+            ctx.log.info("模板/OCR 没命中（%s），坐标兜底 %s",
+                         template or "/".join(texts) or "?", fallback)
+            ctx.click(int(fallback[0]), int(fallback[1]))
+            ctx.sleep(self.click_delay)
+            return True
+        return False
+
+    def _click_hit(self, ctx: TaskContext, hit) -> None:
+        kind, val = hit
+        if kind == "template":
+            ctx.click_match(val)
+        else:
+            cx, cy = box_center(val)
+            ctx.click(cx, cy)
+        ctx.sleep(self.click_delay)
+
+    def _wait_until(self, ctx: TaskContext, check, timeout: float) -> bool:
+        deadline = time.time() + max(0.05, float(timeout))
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            try:
+                if check():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            ctx.sleep(self.poll_interval)
+        if ctx.should_stop():
+            return False
+        try:
+            return bool(check())
+        except Exception:  # noqa: BLE001
+            return False
+
+    # ── 页面判定 ──────────────────────────────────────────────────────
+    def _at_hub(self, ctx: TaskContext) -> bool:
+        if self._find_template(ctx, "commission_page", HUB_TITLE_REGION) is not None:
+            return True
+        return self._has_text_box(ctx, HUB_TITLE_REGION, ("委托",),
+                                  exclude=("危机讨伐", "星协")) is not None
+
+    def _at_region_list(self, ctx: TaskContext) -> bool:
+        """星协集会卡片页（危机讨伐卡片模板 / OCR「危机讨伐」）。"""
+        if self._find_template(ctx, "commission_crisis", CRISIS_CARD_REGION) is not None:
+            return True
+        return self._has_text_box(ctx, CRISIS_CARD_REGION, ("危机讨伐",)) is not None
+
+    def _at_crisis_list(self, ctx: TaskContext) -> bool:
+        if self._find_template(ctx, "commission_crisis_title", CRISIS_TITLE_REGION) is not None:
+            return True
+        return self._has_text_box(ctx, CRISIS_TITLE_REGION, ("危机讨伐",)) is not None
+
+    def _at_world(self, ctx: TaskContext) -> bool:
+        if self._find_template(ctx, "hud_minimap", (0, 0, 280, 220)) is not None:
+            return True
+        box = self._has_text_box(ctx, WORLD_REGION, ("家园中枢", "离开家园"))
+        return box is not None
+
+    # ── 阶段一：委托 → 危机讨伐 ─────────────────────────────────────
+    def _open_hub(self, ctx: TaskContext) -> bool:
+        """ESC 菜单 → 点「委托」→ 委托首页。已在该页则直接返回 True。"""
+        if self._at_hub(ctx):
+            return True
+        actions = get_actions()
+        for attempt in range(2):
+            if ctx.should_stop():
+                return False
+            ctx.log.action("按 ESC 打开菜单")
+            actions.press(ctx, "escape")
+            ctx.sleep(0.9)
+            self._click_text_or_template(
+                ctx, template="menu_btn_commission", region=MENU_REGION,
+                texts=("委托",), exclude=("商城",), fallback=MENU_FALLBACK)
+            ctx.sleep(1.2)
+            if self._wait_until(ctx, lambda: self._at_hub(ctx), self.open_timeout):
+                return True
+            if ctx.should_stop():
+                return False
+            # 兜底：可能菜单没开/点歪了 → 关掉当前层重试一次
+            ctx.log.info("没进入委托首页，ESC 关掉当前层后重试")
+            actions.press(ctx, "escape")
+            ctx.sleep(0.6)
+        return self._at_hub(ctx)
+
+    def _go_region_cards(self, ctx: TaskContext) -> bool:
+        """委托首页 → 底部「星协集会」tab → 星协集会卡片页。"""
+        if self._at_region_list(ctx):
+            return True
+        self._click_text_or_template(
+            ctx, region=BOTTOM_TAB_REGION, texts=("星协集会",),
+            exclude=("地区委托",), fallback=TAB_ASSOC_FALLBACK)
+        ctx.sleep(1.0)
+        return self._wait_until(ctx, lambda: self._at_region_list(ctx), self.open_timeout)
+
+    def _enter_crisis(self, ctx: TaskContext) -> bool:
+        """星协集会卡片页 → 点「危机讨伐」卡片 → 危机讨伐列表。"""
+        if not self._go_region_cards(ctx):
+            ctx.log.warn("没看到「危机讨伐」卡片")
+            return False
+        self._click_text_or_template(
+            ctx, template="commission_crisis", region=CRISIS_CARD_REGION,
+            texts=("危机讨伐",), fallback=CRISIS_CARD_FALLBACK)
+        ctx.sleep(1.0)
+        return self._wait_until(ctx, lambda: self._at_crisis_list(ctx), self.open_timeout)
+
+    def _select_stage(self, ctx: TaskContext) -> bool:
+        """选难度 II → OCR 找到「被阻截的路线」所在行并点它（不按固定坐标盲点）。"""
+        ctx.log.action("选难度 %s（%d,%d）", self.difficulty, *self.difficulty_xy)
+        ctx.click(*self.difficulty_xy)
+        ctx.sleep(self.click_delay)
+        if not self._ocr_available(ctx):
+            ctx.log.warn("没有 OCR，无法定位条目「%s」；按用户要求不盲点固定坐标", self.target)
+            return False
+        self._wait_until(
+            ctx,
+            lambda: self._has_text_box(ctx, ROW_REGION, (self.target,)) is not None,
+            min(3.0, max(0.1, self.open_timeout)))
+        # 有 OCR 时必须真的看到目标条目才点；同级的「管管奇波，救救草药」不选
+        box = self._has_text_box(ctx, ROW_REGION, (self.target,))
+        if box is None:
+            ctx.log.warn("危机讨伐列表里没找到条目「%s」，不盲点", self.target)
+            return False
+        cx, cy = box_center(box)
+        ctx.log.action("点危机讨伐条目「%s」(%d,%d)", self.target, cx, cy)
+        ctx.click(cx, cy)
+        ctx.sleep(self.click_delay)
+        ctx.sleep(0.8)
+        return not ctx.should_stop()
+
+    # ── 自动战斗开关 ──────────────────────────────────────────────────
+    def _battle_hud_phase(self, ctx: TaskContext) -> str:
+        """fighting / cleared / unknown（依据左上挑战目标 OCR）。"""
+        joined = " ".join(self._text_list(ctx, BATTLE_HUD_TEXT_REGION))
+        if any(k in joined for k in BATTLE_CLEARED_TEXTS):
+            return "cleared"
+        if any(k in joined for k in BATTLE_HUD_ACTIVE_TEXTS):
+            return "fighting"
+        return "unknown"
+
+    def _auto_banner_on(self, ctx: TaskContext) -> bool:
+        joined = " ".join(self._text_list(ctx, AUTO_BANNER_REGION))
+        return "自动战斗" in joined
+
+    def _auto_state(self, ctx: TaskContext) -> str:
+        """自动战斗开关状态：'on' / 'off' / 'unknown'。
+
+        ON 判定：ROI 亮绿弧线（主）+「自动战斗中」横幅 OCR（辅）。
+        OFF 判定：战斗 HUD 仍在（fighting）且没有亮绿/横幅；OCR 不可用/切镜头时用
+        ``battle_auto_off`` 模板（只在开打后的 auto_window 秒内，避免战斗结束切镜误判）。
+        战斗已结束（挑战目标变成「打开宝箱，领取任务奖励」）→ unknown，不动开关。
+        """
+        color = "unknown"
+        frame = None
+        try:
+            frame = ctx.grab_or_none()
+        except Exception:  # noqa: BLE001
+            frame = None
+        if frame is not None:
+            img = getattr(frame, "image", None)
+            if img is None:
+                try:
+                    import numpy as np  # noqa: F401
+
+                    img = frame.image
+                except Exception:  # noqa: BLE001
+                    img = None
+            color = battle_auto_green(img)
+        if color == "on":
+            return "on"
+        if self._auto_banner_on(ctx):
+            return "on"
+        phase = self._battle_hud_phase(ctx)
+        if phase == "fighting":
+            return "off"
+        if phase == "cleared":
+            return "unknown"
+        # OCR 读不到文字（切镜头/加载）或 OCR 不可用：模板兜底，只限开打后短窗口
+        if self._battle_started_at and (time.time() - self._battle_started_at) <= self.auto_window:
+            m = self._find_template(ctx, "battle_auto_off", (1780, 0, 140, 120))
+            if m is not None:
+                return "off"
+        return "unknown"
+
+    # ── 结算 / 战斗统计 / 返回 ────────────────────────────────────────
+    def _settle_button(self, ctx: TaskContext):
+        """「打开宝箱」弹窗：固定「不领取结算」按钮（模板优先，OCR 次之）。
+
+        关键词只认「不领取结算」；「领取结算」不含「不」字，不会被命中。
+        """
+        m = self._find_template(ctx, "settlement_decline", SETTLE_REGION)
+        if m is not None:
+            return ("template", m)
+        items = self._read_text(ctx, SETTLE_TEXT_REGION)
+        box = pick_text_box(items, SETTLE_TEXTS)
+        if box is not None:
+            return ("ocr", box)
+        return None
+
+    def _stats_button(self, ctx: TaskContext):
+        m = self._find_template(ctx, "battle_stats_btn", STATS_BTN_REGION)
+        if m is not None:
+            return ("template", m)
+        items = self._read_text(ctx, STATS_TEXT_REGION)
+        box = pick_text_box(items, ("战斗统计",))
+        if box is not None:
+            return ("ocr", box)
+        return None
+
+    def _return_button(self, ctx: TaskContext):
+        m = self._find_template(ctx, "commission_return", RETURN_REGION)
+        if m is not None:
+            return ("template", m)
+        items = self._read_text(ctx, RETURN_TEXT_REGION)
+        box = pick_text_box(items, ("返回",))
+        if box is not None:
+            return ("ocr", box)
+        return None
+
+    def _wait_settle(self, ctx: TaskContext) -> bool:
+        """等战斗结束弹「打开宝箱」，点「不领取结算」；期间按需开启自动战斗。"""
+        deadline = time.time() + max(0.1, self.battle_timeout)
+        start_retries = 0
+        auto_clicks = 0
+        auto_logged_on = False
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            hit = self._settle_button(ctx)
+            if hit is not None:
+                kind, val = hit
+                if kind == "template":
+                    ctx.log.action("打开宝箱：点「不领取结算」（模板）")
+                else:
+                    ctx.log.action("打开宝箱：点「不领取结算」(%d,%d)", *box_center(val))
+                self._click_hit(ctx, hit)
+                return True
+            # 自动战斗开关：ON 不动；OFF 才点开（点完复核，最多 max_auto_clicks 次）
+            state = self._auto_state(ctx)
+            if state == "on":
+                if not auto_logged_on:
+                    ctx.log.info("自动战斗已开启，不点开关")
+                    auto_logged_on = True
+            elif state == "off" and auto_clicks < self.max_auto_clicks:
+                ctx.log.action("自动战斗未开启，点开开关 (%d,%d)", *self.auto_toggle_click)
+                ctx.click(*self.auto_toggle_click)
+                auto_clicks += 1
+                ctx.sleep(self.auto_wait)
+                continue
+            # 开始委托没点中 → 还在单人挑战页（commission_go 只在那一页出现）：重试
+            if start_retries < 2:
+                m = self._find_template(ctx, "commission_go", START_REGION)
+                if m is not None:
+                    ctx.log.info("还停在单人挑战页，重试点「开始委托」")
+                    ctx.click_match(m)
+                    start_retries += 1
+                    ctx.sleep(self.click_delay)
+                    continue
+            ctx.sleep(self.poll_interval)
+        return False
+
+    def _wait_stats_and_return(self, ctx: TaskContext) -> bool:
+        """结算页：先点「战斗统计」连点几下直到面板关闭/回结算页，再点「返回」。
+
+        录屏只拍到 MVP/结算页右上角「战斗统计」按钮（f_141/f_144/f_147/f_150），面板本身
+        没入镜；按用户口述「点几次直到它关掉/回上一页」做保守实现：点统计按钮 → 统计按钮
+        被面板盖住时继续点同一位置；等统计按钮与返回按钮同时回到画面（面板已关/回结算页）
+        → 点返回。至少点 min_stats_clicks 次、最多 stats_clicks 次。
+        """
+        started = time.time()
+        deadline = started + max(0.1, self.return_timeout)
+        stats_clicked = 0
+        stats_center = None
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            stats = self._stats_button(ctx) if self.stats_enabled else None
+            ret = self._return_button(ctx)
+            if stats is not None:
+                if stats_center is None:
+                    stats_center = (tuple(stats[1].center) if stats[0] == "template"
+                                    else box_center(stats[1]))
+                # 点够最少次数，且统计按钮与返回按钮都回到画面 → 面板已关/回结算页 → 点返回
+                if stats_clicked >= max(1, self.min_stats_clicks) and ret is not None:
+                    ctx.log.action("结算页点「返回」")
+                    self._click_hit(ctx, ret)
+                    return True
+            if self.stats_enabled and stats_clicked < self.stats_clicks:
+                if stats is not None and stats_center is not None:
+                    ctx.log.action("点「战斗统计」(%d,%d) 第 %d 次",
+                                   stats_center[0], stats_center[1], stats_clicked + 1)
+                    ctx.click(*stats_center)
+                    stats_clicked += 1
+                    ctx.sleep(self.stats_click_delay)
+                    continue
+                if stats_clicked > 0 and stats_center is not None:
+                    # 统计面板打开中（按钮被盖住）→ 连点同一位置直到关掉/回上一页
+                    ctx.log.info("战斗统计面板似乎开着，连点同一位置（第 %d 次）", stats_clicked + 1)
+                    ctx.click(*stats_center)
+                    stats_clicked += 1
+                    ctx.sleep(self.stats_click_delay)
+                    continue
+            # 统计按钮一直没出现（或者面板已关）→ 兜底点返回
+            if ret is not None and (stats_clicked > 0 or not self.stats_enabled
+                                    or time.time() - started > self.stats_fallback_wait):
+                ctx.log.action("结算页点「返回」")
+                self._click_hit(ctx, ret)
+                return True
+            ctx.sleep(self.poll_interval)
+        return False
+
+    def _back_to_world(self, ctx: TaskContext) -> bool:
+        """ESC 直到回到大世界（优先 back_to_main 的 hud_minimap 锚点，再用 OCR 复核）。"""
+        try:
+            back_to_main(ctx, esc_times=5, anchor="hud_minimap")
+        except Exception:  # noqa: BLE001
+            pass
+        for _ in range(5):
+            if ctx.should_stop():
+                return False
+            if self._at_world(ctx):
+                return True
+            try:
+                get_actions().press(ctx, "escape")
+            except Exception:  # noqa: BLE001
+                pass
+            ctx.sleep(0.8)
+        return self._at_world(ctx)
+
+    # ── 阶段二：再进一次委托 → 奇波对决 ─────────────────────────────
+    def _at_pvp_center(self, ctx: TaskContext) -> bool:
+        """奇波对决中心页：顶部 tab 地区挑战 / 多人对决。"""
+        items = self._read_text(ctx, PVP_TABS_REGION)
+        return pick_text_box(items, ("多人对决", "多人对", "地区挑战", "地区挑")) is not None
+
+    def _at_pvp_duel(self, ctx: TaskContext) -> bool:
+        items = self._read_text(ctx, PVP_DUEL_REGION)
+        return pick_text_box(items, ("练习赛", "邀请好友")) is not None
+
+    def _at_pvp_team(self, ctx: TaskContext) -> bool:
+        items = self._read_text(ctx, PVP_TEAM_REGION)
+        return pick_text_box(items, ("开始匹配",)) is not None
+
+    def _pvp_center_env(self, ctx: TaskContext) -> bool:
+        """再进一次委托 → 星协集会 → 奇波对决中心。"""
+        if not self._go_region_cards(ctx):
+            ctx.log.warn("再进委托后没看到星协集会卡片")
+            return False
+        self._click_text_or_template(
+            ctx, template="pvp_center_card", region=PVP_CENTER_REGION,
+            texts=("奇波对决中心",), fallback=PVP_CENTER_FALLBACK)
+        ctx.sleep(1.0)
+        return self._wait_until(ctx, lambda: self._at_pvp_center(ctx), self.open_timeout)
+
+    def _pvp_in_battle(self, ctx: TaskContext) -> bool:
+        if self._find_template(ctx, "pvp_pause", PVP_PAUSE_REGION) is not None:
+            return True
+        items = self._read_text(ctx, PVP_BATTLE_HUD_REGION)
+        if pick_text_box(items, ("旋转镜头", "推拉镜头")) is not None:
+            return True
+        items = self._read_text(ctx, PVP_BATTLE_START_REGION)
+        return pick_text_box(items, ("BATTLE",)) is not None
+
+    def _pvp_exit_present(self, ctx: TaskContext) -> bool:
+        items = self._read_text(ctx, PVP_EXIT_REGION)
+        return pick_text_box(items, ("退出挑战", "返回匹配界")) is not None
+
+    def _pvp_abandon(self, ctx: TaskContext) -> bool:
+        """战斗中点暂停 →「放弃对决」→ 确认「放弃对决」（录屏 f_81→f_84）。"""
+        deadline = time.time() + max(0.1, self.pvp_abandon_timeout)
+        pause_clicks = 0
+        last_pause = 0.0
+        clicked_confirm = False
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            if self._pvp_exit_present(ctx):
+                return True
+            dlg_items = self._read_text(ctx, PVP_ABANDON_DIALOG_REGION)
+            # 1) 确认弹窗：「是否放弃对决？」→ 点右按钮「放弃对决」
+            if pick_text_box(dlg_items, ("是否放弃对决",)) is not None:
+                btn_items = self._read_text(ctx, PVP_ABANDON_CONFIRM_REGION)
+                box = pick_text_box(btn_items, ("放弃对决",))
+                if box is not None:
+                    cx, cy = box_center(box)
+                    ctx.log.action("放弃对决：点确认「放弃对决」(%d,%d)", cx, cy)
+                    ctx.click(cx, cy)
+                else:
+                    m = self._find_template(ctx, "pvp_abandon_btn", PVP_ABANDON_CONFIRM_REGION)
+                    if m is not None:
+                        ctx.log.action("放弃对决：点确认「放弃对决」（模板）")
+                        ctx.click_match(m)
+                    else:
+                        ctx.log.info("放弃对决：确认按钮坐标兜底 %s", self.pvp_abandon_click)
+                        ctx.click(*self.pvp_abandon_click)
+                ctx.sleep(self.click_delay)
+                clicked_confirm = True
+                break
+            # 2) 暂停菜单里的「放弃对决」项（还没弹确认框）
+            menu_box = pick_text_box(dlg_items, ("放弃对决",))
+            if menu_box is not None:
+                cx, cy = box_center(menu_box)
+                ctx.log.action("点暂停菜单「放弃对决」(%d,%d)", cx, cy)
+                ctx.click(cx, cy)
+                ctx.sleep(self.click_delay)
+                continue
+            # 3) 还没看到菜单：点暂停（间隔重试，最多 3 次）
+            now = time.time()
+            if pause_clicks < 3 and now - last_pause >= 2.5:
+                m = self._find_template(ctx, "pvp_pause", PVP_PAUSE_REGION)
+                if m is not None:
+                    ctx.log.action("点暂停，打开放弃对决菜单")
+                    ctx.click_match(m)
+                else:
+                    ctx.log.info("点暂停（坐标兜底）%s", self.pvp_pause_click)
+                    ctx.click(*self.pvp_pause_click)
+                pause_clicks += 1
+                last_pause = now
+                ctx.sleep(0.8)
+                continue
+            ctx.sleep(self.poll_interval)
+        if clicked_confirm:
+            return True
+        # 没走放弃确认：可能已经自然打完（退出页出现）也算成功
+        return self._pvp_exit_present(ctx)
+
+    def _run_pvp(self, ctx: TaskContext) -> bool:
+        """多人对决 → 练习赛 → 开始匹配 → 进 PvP → 放弃对决 → 退出挑战 → 回大世界。"""
+        # 1) 顶部「多人对决」tab
+        self._click_text_or_template(
+            ctx, region=PVP_TABS_REGION, texts=("多人对决", "多人对"),
+            fallback=PVP_MULTI_FALLBACK)
+        ctx.sleep(1.0)
+        if not self._wait_until(ctx, lambda: self._at_pvp_duel(ctx), self.open_timeout):
+            ctx.log.warn("没进入「多人对决」页")
+            return False
+        # 2) 练习赛
+        self._click_text_or_template(
+            ctx, template="pvp_practice", region=PVP_DUEL_REGION,
+            texts=("练习赛",), fallback=PVP_PRACTICE_FALLBACK)
+        ctx.sleep(1.0)
+        if not self._wait_until(ctx, lambda: self._at_pvp_team(ctx), self.open_timeout):
+            ctx.log.warn("没进入奇波对决队伍页（开始匹配）")
+            return False
+        # 3) 开始匹配
+        self._click_text_or_template(
+            ctx, template="pvp_start_match", region=PVP_TEAM_REGION,
+            texts=("开始匹配",), fallback=PVP_START_FALLBACK)
+        ctx.sleep(1.0)
+        # 4) 等匹配成功
+        deadline = time.time() + max(0.1, self.match_timeout)
+        matched = False
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            if pick_text_box(self._read_text(ctx, PVP_MATCH_REGION), ("匹配成功",)) is not None:
+                matched = True
+                break
+            ctx.sleep(self.poll_interval)
+        if not matched:
+            ctx.log.warn("匹配超时（%.0fs 没出现「匹配成功」）", self.match_timeout)
+            return False
+        ctx.log.info("匹配成功，等待进入对决")
+        ctx.sleep(1.0)
+        # 5) 等进入对战（旋转镜头/推拉镜头/BATTLE START/暂停按钮）或直接到退出页
+        deadline = time.time() + max(0.1, self.pvp_enter_timeout)
+        in_battle = False
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            if self._pvp_exit_present(ctx):
+                break
+            if self._pvp_in_battle(ctx):
+                in_battle = True
+                break
+            ctx.sleep(self.poll_interval)
+        if in_battle and self.abandon_pvp:
+            self._pvp_abandon(ctx)
+        # 6) 等结算/退出页 → 点「退出挑战」
+        if not self._wait_until(ctx, lambda: self._pvp_exit_present(ctx), self.pvp_end_timeout):
+            ctx.log.warn("没等到「退出挑战」界面")
+            return False
+        self._click_text_or_template(
+            ctx, region=PVP_EXIT_REGION, texts=("退出挑战",), fallback=PVP_EXIT_FALLBACK)
+        ctx.sleep(1.0)
+        # 7) 等回大世界
+        ok = self._wait_until(ctx, lambda: self._at_world(ctx), self.world_timeout)
+        if not ok:
+            ctx.log.warn("点退出挑战后没确认回到大世界（%.0fs）", self.world_timeout)
+        return ok
+
+    # ── 主流程 ────────────────────────────────────────────────────────
+    def run(self, ctx: TaskContext) -> TaskResult:
+        # ── 阶段一：危机讨伐 ──
+        if not self._open_hub(ctx):
+            snap = ctx.snapshot("commission-open-fail")
+            return TaskResult.defer(1800, f"打不开委托页（ESC 菜单 → 委托；截图 {snap}）")
+
+        if not self._enter_crisis(ctx):
+            self._back_main(ctx)
+            return TaskResult.defer(1800, "进不去危机讨伐（星协集会 → 危机讨伐 卡片）")
+
+        if not self._select_stage(ctx):
+            if ctx.should_stop():
+                return TaskResult.defer(60, "被中断")
+            self._back_main(ctx)
+            return TaskResult.defer(1800, f"没选到危机讨伐条目「{self.target}」（需要 OCR 找到该行）")
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断")
+
+        ctx.log.action("点「单人挑战」")
+        self._click_text_or_template(
+            ctx, template="commission_single", region=SINGLE_REGION,
+            texts=("单人挑战",), fallback=SINGLE_FALLBACK)
+        ctx.sleep(1.0)
+        if self._ocr_available(ctx) and not self._wait_until(
+                ctx,
+                lambda: self._has_text_box(ctx, SINGLE_TITLE_REGION, ("单人挑战",)) is not None,
+                self.open_timeout):
+            if ctx.should_stop():
+                return TaskResult.defer(60, "被中断")
+            self._back_main(ctx)
+            return TaskResult.defer(1800, "点了单人挑战但没进单人挑战页")
+        ctx.sleep(0.5)
+
+        ctx.log.action("点「开始委托」")
+        self._click_text_or_template(
+            ctx, template="commission_go", region=START_REGION,
+            texts=("开始委托",), fallback=START_FALLBACK)
+        self._battle_started_at = time.time()
+        ctx.sleep(1.5)
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断")
+
+        if not self._wait_settle(ctx):
+            if ctx.should_stop():
+                return TaskResult.defer(60, "被中断")
+            self._back_main(ctx)
+            return TaskResult.defer(
+                1800, f"战斗/结算超时：{self.battle_timeout:.0f}s 内没等到「打开宝箱 / 不领取结算」")
+
+        ctx.sleep(1.5)
+        if not self._wait_stats_and_return(ctx):
+            if ctx.should_stop():
+                return TaskResult.defer(60, "被中断")
+            self._back_main(ctx)
+            return TaskResult.defer(
+                1800, f"结算页 {self.return_timeout:.0f}s 内没走完「战斗统计 → 返回」")
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断", crisis=True, pvp=False)
+
+        # ── 阶段二：回大世界 → 再进一次委托 → 奇波对决 ──
+        ctx.log.info("危机讨伐结算返回：回大世界后「再进一次委托」走奇波对决")
+        self._back_to_world(ctx)
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断", crisis=True, pvp=False)
+        if not self._open_hub(ctx):
+            snap = ctx.snapshot("pvp-reenter-fail")
+            return TaskResult.defer(
+                1800, f"危机讨伐结束但再进委托失败（截图 {snap}）", crisis=True, pvp=False)
+        if not self._pvp_center_env(ctx):
+            self._back_main(ctx)
+            return TaskResult.defer(1800, "进不去奇波对决中心（星协集会 → 奇波对决中心）",
+                                    crisis=True, pvp=False)
+        if not self._run_pvp(ctx):
+            if ctx.should_stop():
+                return TaskResult.defer(60, "被中断", crisis=True, pvp=False)
+            self._back_main(ctx)
+            return TaskResult.defer(
+                1800, "奇波对决未完成（多人对决 → 练习赛 → 匹配 → PvP → 退出挑战 某一步超时）",
+                crisis=True, pvp=False)
+
+        return TaskResult.done(
+            f"活跃流程完成：危机讨伐「{self.target}」(不领取结算) + 奇波对决练习赛 PvP",
+            crisis=True, pvp=True)
+
+    def _back_main(self, ctx: TaskContext) -> bool:
+        try:
+            return bool(back_to_main(ctx, esc_times=3, anchor="hud_minimap"))
+        except Exception:  # noqa: BLE001
+            return False

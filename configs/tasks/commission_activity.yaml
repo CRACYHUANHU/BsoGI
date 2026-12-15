@@ -1,0 +1,11 @@
+# 委托活跃：危机讨伐（固定「被阻截的路线」）+ 奇波对决（练习赛→匹配 PvP）
+enabled: true
+interval: 14400
+run_timeout: 2400
+
+# 流程见 bso_gi/tasks/builtin/commission_activity.py：
+#   阶段一：ESC 菜单 → 委托 → 星协集会 → 危机讨伐 → 难度 II → OCR 点「被阻截的路线」所在行
+#           → 单人挑战 → 开始委托 → 自动战斗（开就点、不开不动）→ 不领取结算 → 战斗统计连点 → 返回
+#   阶段二：再进一次委托 → 星协集会 → 奇波对决中心 → 多人对决 → 练习赛 → 开始匹配 → PvP
+#           → 暂停 → 放弃对决 → 确认 → DUEL DEFEAT → 退出挑战 → 回大世界
+#   之后接 activity_daily 领 F5 活跃

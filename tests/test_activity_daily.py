@@ -1,0 +1,960 @@
+"""测试：F5 每日/周常活跃领取（含宝箱确认）+ 危机讨伐 + 奇波对决（不碰游戏 / 不真发键）。
+
+用假 ctx / 假 input / 合成图片 模拟录屏里的界面状态机：
+
+1. 纯函数：pick_text_box（排除「不领取结算」）、box_center、pick_claim_match、
+   milestone_click_points（OCR 数字定位 + 固定坐标兜底）、milestone_box_lit（亮/灰）、
+   battle_auto_green（自动战斗亮绿弧线）
+2. 模板/锚点：模板 png 存在 + anchors have: true + 阈值与 TEMPLATE_THRESHOLDS 一致
+3. activity_daily：
+   - F5 打开 → 日常 3 项 + 宝箱 20 → 周常 2 项 + 宝箱 20 → 关闭
+   - 点完每个「领取」重新截图确认按钮消失；点完每个盒子重新截图确认由亮变灰
+   - 没变就重试；仍不行跳过并记日志（不计数、不连点、不卡死）
+   - 绝不点「前往 / 进行中」；周常 tab OCR 缺失 → 坐标兜底；打不开 / 中途被停 → defer
+4. commission_activity：
+   - 阶段一：ESC 菜单 → 委托 → 星协集会 → 危机讨伐 → 难度 II → OCR 点「被阻截的路线」
+     → 单人挑战 → 开始委托 → 自动战斗 OFF 点开 / ON 不点 → 不领取结算 → 战斗统计连点
+     → 返回
+   - 阶段二：返回后回大世界 → 再进委托 → 星协集会 → 奇波对决中心 → 多人对决 → 练习赛
+     → 开始匹配 → 匹配成功 → 暂停 → 放弃对决 → 确认 → 退出挑战 → 回大世界
+   - 战斗统计面板开合（点 2 次回到结算页再点返回）；OCR 路径/模板路径；目标条目必须 OCR
+     看到才点（不盲点坐标）；没 OCR / 条目不存在 / 战斗超时 / 匹配超时 / 中途被停 → defer
+
+用法::
+
+    python tests/test_activity_daily.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+from types import SimpleNamespace
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+import numpy as np  # noqa: E402
+import tempdir as _td  # noqa: E402
+
+from bso_gi.actions import Actions  # noqa: E402
+from bso_gi.tasks.base import Verb  # noqa: E402
+from bso_gi.tasks.builtin import set_actions  # noqa: E402
+from bso_gi.tasks.builtin.activity_daily import (  # noqa: E402
+    ACTIVITY_VALUE_REGION, MILESTONE_BOX_CENTERS, MILESTONE_OFFSET_Y,
+    MILESTONE_REGION, REWARD_REGION, TAB_REGION, TEMPLATE_THRESHOLDS,
+    ActivityDailyTask, box_center, milestone_box_lit, milestone_click_points,
+    pick_claim_match, pick_text_box, same_point,
+)
+from bso_gi.tasks.builtin import commission_activity as ca  # noqa: E402
+from bso_gi.tasks.builtin.commission_activity import (  # noqa: E402
+    CommissionActivityTask, battle_auto_green,
+)
+
+fails = 0
+
+
+def check(name, cond, detail=""):
+    global fails
+    if cond:
+        print(f"  ok    {name}")
+    else:
+        fails += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+tmp = _td.tempdir()
+EMPTY_TPL = os.path.join(tmp, "tpl_empty")
+os.makedirs(EMPTY_TPL, exist_ok=True)
+
+# 全程用内置默认键位表（F5 = activity VK 116；ESC = escape VK 27）
+set_actions(Actions())
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 假对象
+# ════════════════════════════════════════════════════════════════════════
+class FakeInput:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.events = []
+        self.presses = []
+        self.scrolls = []
+
+    def key_press(self, vk, hold=0.03):
+        self.presses.append(int(vk))
+        self.events.append(("key", int(vk)))
+        self.ctx.on_key(int(vk))
+
+    def click(self, x, y, button="left", hold=0.02):
+        self.events.append(("click", int(x), int(y)))
+
+    def scroll(self, clicks, x=None, y=None):
+        self.scrolls.append((int(clicks), x, y))
+        self.events.append(("scroll", int(clicks)))
+
+
+class FakeLog:
+    def __init__(self):
+        self.lines = []
+
+    def _add(self, level, msg, *args):
+        try:
+            text = msg % args if args else str(msg)
+        except Exception:  # noqa: BLE001
+            text = str(msg)
+        self.lines.append((level, text))
+
+    def info(self, msg, *a):
+        self._add("info", msg, *a)
+
+    def action(self, msg, *a):
+        self._add("action", msg, *a)
+
+    def debug(self, msg, *a):
+        self._add("debug", msg, *a)
+
+    def warn(self, msg, *a):
+        self._add("warn", msg, *a)
+
+    warning = warn
+
+
+class FakeText:
+    def __init__(self, text, box, conf=0.95):
+        self.text = text
+        self.confidence = conf
+        self.box = tuple(box)
+        self.x, self.y, self.w, self.h = box
+
+    @property
+    def center(self):
+        return self.x + self.w // 2, self.y + self.h // 2
+
+
+class FakeMatch:
+    def __init__(self, name, cx, cy, score=0.95):
+        self.name = name
+        self.score = score
+        self.center = (int(cx), int(cy))
+
+
+def _near(x, y, cx, cy, tol=40):
+    return abs(int(x) - cx) <= tol and abs(int(y) - cy) <= tol
+
+
+def _has_log(ctx, level_kw, text_kw):
+    for level, text in ctx.log.lines:
+        if level_kw in level and text_kw in text:
+            return True
+    return False
+
+
+# ── 活跃页状态机 ─────────────────────────────────────────────────────────
+class ActivityCtx:
+    def __init__(self, *, page_open=False, daily_claims=3, weekly_claims=2,
+                 ocr_available=True, tab_ocr=True, allow_open=True,
+                 stop_after_claims=None, boxes_lit=None,
+                 stubborn_claim_centers=None, stubborn_boxes=None):
+        self.log = FakeLog()
+        self.input = FakeInput(self)
+        self.template_dir = EMPTY_TPL
+        self.ocr = SimpleNamespace(available=ocr_available, is_real=ocr_available)
+        self.page_open = page_open
+        self.tab = "daily"
+        self.daily_left = [FakeMatch("activity_claim", 1685, 242 + i * 136, 0.95 - i * 0.01)
+                           for i in range(daily_claims)]
+        self.weekly_left = [FakeMatch("activity_claim", 1685, 242 + i * 136, 0.95 - i * 0.01)
+                            for i in range(weekly_claims)]
+        self.allow_open = allow_open
+        self.tab_ocr = tab_ocr
+        self.popup = False
+        self.popup_dismissed = 0
+        self.claimed = 0
+        self.stop_after = stop_after_claims
+        self._stop = False
+        self.clicks = []
+        self.sleeps = []
+        self.bad_clicks = []
+        self.weekly_tab_clicks = 0
+        self.close_clicks = 0
+        self.f5_presses = 0
+        self.esc_presses = 0
+        # 宝箱亮起状态（每个 tab 独立）：默认只有 20 亮（与录屏 20/100 一致）
+        default_lit = {"daily": {"20"}, "weekly": {"20"}}
+        self.lit_boxes = {k: set(v) for k, v in (boxes_lit or default_lit).items()}
+        self.box_attempts = []
+        self.box_clicks = []
+        self.stubborn_claim_centers = dict(stubborn_claim_centers or {})
+        self.stubborn_boxes = dict(stubborn_boxes or {})
+        self._val = 20
+
+    # 合成截图：当前 tab 亮起的盒子画成高饱和色块，其余白底
+    def _build_image(self):
+        img = np.full((270, 480, 3), 255, dtype=np.uint8)
+        sx, sy = 480 / 1920.0, 270 / 1080.0
+        for label in self.lit_boxes.get(self.tab, set()):
+            cx, cy = MILESTONE_BOX_CENTERS[label]
+            x0 = int(round((cx - 24) * sx))
+            x1 = int(round((cx + 24) * sx))
+            y0 = int(round((cy - 24) * sy))
+            y1 = int(round((cy + 24) * sy))
+            img[y0:y1, x0:x1] = (220, 140, 100)  # BGR：max-min=120 > 55
+        return img
+
+    def grab_or_none(self):
+        return SimpleNamespace(image=self._build_image())
+
+    # 输入回调
+    def on_key(self, vk):
+        if vk == 116:  # F5 = actions.activity
+            self.f5_presses += 1
+            if self.allow_open:
+                self.page_open = True
+                self.tab = "daily"
+        elif vk == 27:
+            self.esc_presses += 1
+            if self.page_open:
+                self.page_open = False
+
+    def _left(self):
+        return self.daily_left if self.tab == "daily" else self.weekly_left
+
+    def click(self, x, y, button="left", jitter=True):
+        self.clicks.append((int(x), int(y)))
+        if not self.page_open:
+            return
+        if self.popup:
+            if abs(x - 960) <= 5 and abs(y - 900) <= 5:
+                self.popup = False
+                self.popup_dismissed += 1
+            return
+        # 底部宝箱
+        if y > 950:
+            for label, (bx, by) in MILESTONE_BOX_CENTERS.items():
+                if abs(x - bx) <= 20 and abs(y - by) <= 20:
+                    self.box_attempts.append(label)
+                    left = int(self.stubborn_boxes.get(label, 0))
+                    if left > 0:
+                        self.stubborn_boxes[label] = left - 1
+                        return
+                    if label in self.lit_boxes.get(self.tab, set()):
+                        self.lit_boxes[self.tab].discard(label)
+                        self.popup = True
+                        self.box_clicks.append(label)
+                    else:
+                        self.bad_clicks.append((int(x), int(y)))
+                    return
+        if y < 90 and 1000 <= x <= 1200:
+            self.tab = "weekly"
+            self.weekly_tab_clicks += 1
+            return
+        if y < 90 and 700 <= x <= 950:
+            self.tab = "daily"
+            return
+        if x >= 1700 and y < 110:
+            self.page_open = False
+            self.close_clicks += 1
+            return
+        for m in list(self._left()):
+            if abs(m.center[0] - x) <= 60 and abs(m.center[1] - y) <= 50:
+                key = (m.center[0], m.center[1])
+                left = int(self.stubborn_claim_centers.get(key, 0))
+                if left > 0:
+                    self.stubborn_claim_centers[key] = left - 1
+                    return
+                self._left().remove(m)
+                self.claimed += 1
+                self.popup = True
+                if self.stop_after is not None and self.claimed >= self.stop_after:
+                    self._stop = True
+                return
+        self.bad_clicks.append((int(x), int(y)))
+
+    def click_match(self, m):
+        self.click(*m.center)
+
+    def sleep(self, seconds):
+        self.sleeps.append(round(float(seconds), 6))
+
+    def should_stop(self):
+        return bool(self._stop)
+
+    # 识别
+    def find_all(self, name, threshold=None, region=None, scales=None, limit=16):
+        if name == "activity_claim":
+            if not self.page_open or self.popup:
+                return []
+            return list(self._left())
+        if name == "activity_page":
+            if self.page_open and self.tab == "daily":
+                return [FakeMatch("activity_page", 817, 41, 0.99)]
+            return []
+        return []
+
+    def find(self, name, threshold=None, region=None, scales=None):
+        if name == "activity_close":
+            return FakeMatch("activity_close", 1869, 49, 0.95) if self.page_open else None
+        if name == "activity_page":
+            ms = self.find_all("activity_page")
+            return ms[0] if ms else None
+        if name == "activity_claim":
+            ms = self.find_all("activity_claim")
+            return ms[0] if ms else None
+        return None
+
+    def has(self, name, **kw):
+        return self.find(name, **kw) is not None
+
+    def read_text(self, region, min_conf=0.4):
+        if not self.ocr.available:
+            return []
+        r = tuple(region)
+        if r == TAB_REGION and self.page_open:
+            if not self.tab_ocr:
+                return []
+            return [FakeText("日常活跃", (779, 20, 92, 50)),
+                    FakeText("周常活跃", (1052, 26, 79, 34))]
+        if r == REWARD_REGION and self.popup:
+            return [FakeText("获得", (800, 220, 200, 50))]
+        if r == MILESTONE_REGION and self.page_open:
+            out = []
+            for label in ("20", "40", "60", "80", "100"):
+                bx, by = MILESTONE_BOX_CENTERS[label]
+                out.append(FakeText(label, (bx - 20, by + MILESTONE_OFFSET_Y - 11, 40, 22)))
+            return out
+        if r == ACTIVITY_VALUE_REGION and self.page_open:
+            return [FakeText(f"{self._val}/100", (430, 960, 160, 50))]
+        return []
+
+    def has_text(self, region, keywords, min_conf=0.4):
+        for item in self.read_text(region, min_conf):
+            if any(k in item.text for k in keywords):
+                return item.text
+        return None
+
+    def snapshot(self, tag="snap"):
+        return tag
+
+
+# ── 危机讨伐 + 奇波对决状态机 ────────────────────────────────────────────
+class CommissionCtx:
+    def __init__(self, state="world", *, ocr_available=True, stop_state=None,
+                 settle_available=True, return_available=True,
+                 use_settle_template=True, use_return_template=True,
+                 use_stats_template=True, auto_on=False, auto_required=True,
+                 dead=False, target_available=True, pvp_match_ok=True):
+        self.log = FakeLog()
+        self.input = FakeInput(self)
+        self.template_dir = EMPTY_TPL
+        self.ocr = SimpleNamespace(available=ocr_available, is_real=ocr_available)
+        self.state = state
+        self.stop_state = stop_state
+        self.settle_available = settle_available
+        self.return_available = return_available
+        self.use_settle_template = use_settle_template
+        self.use_return_template = use_return_template
+        self.use_stats_template = use_stats_template
+        self.auto_on = bool(auto_on)
+        self.auto_required = auto_required
+        self.dead = dead
+        self.target_available = target_available
+        self.pvp_match_ok = pvp_match_ok
+        self._stop = False
+        self.clicks = []
+        self.bad_clicks = []
+        self.sleeps = []
+        self.settlement_clicks = 0
+        self.return_clicks = 0
+        self.auto_toggled = 0
+        self.stats_clicks = 0
+        self.stats_open = False
+        # 合成截图：960x540，ON 时自动战斗开关 ROI 画亮绿
+        self._img_off = np.zeros((540, 960, 3), dtype=np.uint8)
+        self._img_on = self._img_off.copy()
+        self._img_on[9:43, 917:952] = (110, 225, 70)  # BGR：g>185, g-r>45, g-b>5
+
+    def grab_or_none(self):
+        img = self._img_on if (self.auto_on and self.state == "battle") else self._img_off
+        return SimpleNamespace(image=img)
+
+    # 输入回调
+    def on_key(self, vk):
+        if self.dead:
+            return
+        if vk == 27:
+            if self.state == "world":
+                self.state = "menu"
+            elif self.state == "menu":
+                self.state = "world"
+            elif self.state == "crisis_after":
+                self.state = "world"
+
+    def _touch(self):
+        if self.stop_state and self.state == self.stop_state:
+            self._stop = True
+
+    def click(self, x, y, button="left", jitter=True):
+        self.clicks.append((int(x), int(y)))
+        if self.dead:
+            return
+        s = self.state
+        ok = False
+        if s == "menu" and _near(x, y, 1662, 866):
+            self.state = "hub"; ok = True
+        elif s == "hub" and _near(x, y, 1096, 1059, 20):
+            self.state = "region"; ok = True
+        elif s == "region" and _near(x, y, 1269, 803, 30):
+            self.state = "crisis"; ok = True
+        elif s == "region" and _near(x, y, 1356, 279, 25):
+            self.state = "pvp_center"; ok = True
+        elif s == "crisis" and _near(x, y, 90, 268, 20):
+            self.state = "crisis_lv30"; ok = True
+        elif s == "crisis_lv30" and _near(x, y, 326, 208, 30):
+            self.state = "detail"; ok = True
+        elif s == "detail" and _near(x, y, 1487, 901, 25):
+            self.state = "single"; ok = True
+        elif s == "single" and (_near(x, y, 1496, 965, 25) or _near(x, y, 1575, 964, 25)):
+            self.state = "battle"; ok = True
+        elif s == "battle" and _near(x, y, 1868, 52, 25):
+            self.auto_on = True
+            self.auto_toggled += 1
+            ok = True
+        elif s == "battle" and self.settle_available and (not self.auto_required or self.auto_on) \
+                and (_near(x, y, 1051, 760, 25) or _near(x, y, 1095, 760, 25)):
+            self.state = "result"; self.settlement_clicks += 1; ok = True
+        elif s == "result" and (_near(x, y, 1772, 157, 25) or _near(x, y, 1768, 157, 25)):
+            self.stats_open = not self.stats_open
+            self.stats_clicks += 1
+            ok = True
+        elif s == "result" and not self.stats_open \
+                and (_near(x, y, 1689, 964, 20) or _near(x, y, 1684, 962, 20)):
+            self.state = "crisis_after"; self.return_clicks += 1; ok = True
+        elif s == "pvp_center" and _near(x, y, 1610, 188, 20):
+            self.state = "pvp_multi"; ok = True
+        elif s == "pvp_multi" and _near(x, y, 1737, 838, 20):
+            self.state = "pvp_team"; ok = True
+        elif s == "pvp_team" and (_near(x, y, 971, 1041, 25) or _near(x, y, 964, 1049, 20)):
+            self.state = "pvp_matching"; ok = True
+        elif s == "pvp_battle" and _near(x, y, 1865, 45, 20):
+            self.state = "pvp_abandon_dialog"; ok = True
+        elif s == "pvp_abandon_dialog" and (_near(x, y, 1256, 680, 25) or _near(x, y, 1253, 674, 25)):
+            self.state = "pvp_defeat"; ok = True
+        elif s == "pvp_defeat" and _near(x, y, 799, 821, 20):
+            self.state = "world"; ok = True
+        if ok:
+            self._touch()
+        else:
+            self.bad_clicks.append((int(x), int(y)))
+
+    def click_match(self, m):
+        self.click(*m.center)
+
+    def sleep(self, seconds):
+        self.sleeps.append(round(float(seconds), 6))
+
+    def should_stop(self):
+        return bool(self._stop)
+
+    # 识别
+    def find(self, name, threshold=None, region=None, scales=None):
+        s = self.state
+        table = {
+            ("hub", "commission_page"): (90, 50),
+            ("menu", "menu_btn_commission"): (1662, 866),
+            ("region", "commission_crisis"): (1269, 803),
+            ("region", "pvp_center_card"): (1356, 279),
+            ("crisis", "commission_crisis_title"): (115, 45),
+            ("crisis_lv30", "commission_crisis_title"): (115, 45),
+            ("detail", "commission_crisis_title"): (115, 45),
+            ("crisis_after", "commission_crisis_title"): (115, 45),
+            ("detail", "commission_single"): (1487, 901),
+            ("single", "commission_go"): (1496, 965),
+            ("pvp_multi", "pvp_practice"): (1737, 837),
+            ("pvp_team", "pvp_start_match"): (971, 1041),
+            ("pvp_battle", "pvp_pause"): (1865, 45),
+            ("pvp_abandon_dialog", "pvp_abandon_btn"): (1253, 674),
+        }
+        if name == "settlement_decline" and s == "battle" and self.settle_available \
+                and self.use_settle_template and (not self.auto_required or self.auto_on):
+            return FakeMatch(name, 1051, 760, 0.96)
+        if name == "battle_stats_btn" and s == "result" and self.use_stats_template \
+                and not self.stats_open:
+            return FakeMatch(name, 1772, 157, 0.95)
+        if name == "commission_return" and s == "result" and self.use_return_template \
+                and not self.stats_open:
+            return FakeMatch(name, 1689, 964, 0.95)
+        pt = table.get((s, name))
+        if pt is None:
+            return None
+        return FakeMatch(name, pt[0], pt[1], 0.95)
+
+    def has(self, name, **kw):
+        return self.find(name, **kw) is not None
+
+    def read_text(self, region, min_conf=0.4):
+        if not self.ocr.available:
+            return []
+        r = tuple(region)
+        s = self.state
+        if r == ca.HUB_TITLE_REGION and s == "hub":
+            return [FakeText("委托", (45, 25, 100, 40))]
+        if r == ca.BOTTOM_TAB_REGION and s in ("hub", "region"):
+            return [FakeText("星协集会", (1023, 1041, 147, 36))]
+        if r == ca.CRISIS_CARD_REGION and s == "region":
+            return [FakeText("危机讨伐", (1204, 775, 131, 56))]
+        if r == ca.CRISIS_TITLE_REGION and s in ("crisis", "crisis_lv30", "detail", "crisis_after"):
+            return [FakeText("危机讨伐", (41, 23, 160, 45))]
+        if r == ca.ROW_REGION and s == "crisis_lv30" and self.target_available:
+            return [FakeText("被阻截的路线", (254, 186, 145, 44)),
+                    FakeText("管管奇波，救救草药", (250, 250, 200, 44))]
+        if r == ca.SINGLE_TITLE_REGION and s == "single":
+            return [FakeText("单人挑战", (43, 28, 153, 36))]
+        if r == ca.START_REGION and s == "single":
+            return [FakeText("开始委托", (1522, 936, 106, 56))]
+        if r == ca.BATTLE_HUD_TEXT_REGION and s == "battle":
+            return [FakeText("挑战目标", (50, 85, 100, 30)),
+                    FakeText("击败当前敌人", (50, 125, 160, 30))]
+        if r == ca.AUTO_BANNER_REGION and s == "battle" and self.auto_on:
+            return [FakeText("自动战斗中..", (880, 890, 200, 40))]
+        if r == ca.SETTLE_TEXT_REGION and s == "battle" and self.settle_available \
+                and (not self.auto_required or self.auto_on):
+            return [FakeText("不领取结算", (1037, 745, 116, 30)),
+                    FakeText("领取结算", (1352, 745, 88, 30))]
+        if r == ca.STATS_TEXT_REGION and s == "result" and not self.stats_open:
+            return [FakeText("战斗统计", (1733, 146, 70, 23))]
+        if r == ca.RETURN_TEXT_REGION and s == "result" and not self.stats_open \
+                and self.return_available:
+            return [FakeText("返回", (1660, 949, 47, 28))]
+        # 阶段二：奇波对决
+        if r == ca.PVP_TABS_REGION and s == "pvp_center":
+            return [FakeText("多人对决", (1577, 177, 66, 22)),
+                    FakeText("地区挑战", (1219, 177, 78, 22))]
+        if r == ca.PVP_DUEL_REGION and s == "pvp_multi":
+            return [FakeText("练习赛", (1684, 820, 109, 41)),
+                    FakeText("邀请好友", (1262, 817, 148, 49))]
+        if r == ca.PVP_TEAM_REGION and s == "pvp_team":
+            return [FakeText("开始匹配", (917, 1038, 95, 22))]
+        if r == ca.PVP_MATCH_REGION and s == "pvp_matching":
+            if self.pvp_match_ok:
+                self.state = "pvp_battle"  # 模拟匹配成功 → 进入对决
+                return [FakeText("匹配成功", (890, 995, 150, 45))]
+            return [FakeText("匹配中 (3s)", (900, 995, 150, 45))]
+        if r == ca.PVP_BATTLE_HUD_REGION and s == "pvp_battle":
+            return [FakeText("旋转镜头", (1700, 760, 100, 30)),
+                    FakeText("推拉镜头", (1770, 800, 100, 30))]
+        if r == ca.PVP_ABANDON_DIALOG_REGION and s == "pvp_abandon_dialog":
+            return [FakeText("是否放弃对决？", (887, 539, 131, 26)),
+                    FakeText("放弃对决", (552, 437, 79, 25))]
+        if r == ca.PVP_ABANDON_CONFIRM_REGION and s == "pvp_abandon_dialog":
+            return [FakeText("放弃对决", (1212, 666, 88, 29))]
+        if r == ca.PVP_EXIT_REGION and s == "pvp_defeat":
+            return [FakeText("退出挑战", (760, 807, 79, 29)),
+                    FakeText("返回匹配界面", (1150, 805, 123, 35))]
+        if r == ca.WORLD_REGION and s == "world":
+            return [FakeText("家园中枢", (1770, 700, 100, 30)),
+                    FakeText("离开家园", (1770, 810, 100, 30))]
+        return []
+
+    def has_text(self, region, keywords, min_conf=0.4):
+        for item in self.read_text(region, min_conf):
+            if any(k in item.text for k in keywords):
+                return item.text
+        return None
+
+    def snapshot(self, tag="snap"):
+        return tag
+
+
+FAST_CFG = {
+    "open_timeout": 0.8, "battle_timeout": 2.0, "return_timeout": 1.5,
+    "poll_interval": 0.02, "click_delay": 0.01, "auto_wait": 0.01,
+    "stats_click_delay": 0.01, "stats_fallback_wait": 0.1,
+    "match_timeout": 1.0, "pvp_enter_timeout": 1.0,
+    "pvp_abandon_timeout": 1.0, "pvp_end_timeout": 1.0, "world_timeout": 1.0,
+}
+
+
+# ════════════════════════════════════════════════════════════════════════
+print("纯函数")
+print("-" * 56)
+items = [FakeText("不领取结算", (100, 700, 100, 40)),
+         FakeText("领取结算", (1350, 720, 90, 40))]
+box = pick_text_box(items, ("领取结算",), exclude=("不",))
+check("pick_text_box：排除「不领取结算」后命中「领取结算」",
+      box == (1350, 720, 90, 40), repr(box))
+check("box_center 取中心", box_center((1350, 720, 90, 40)) == (1395, 740))
+check("pick_text_box：exclude 为空时会先命中「不领取结算」",
+      pick_text_box(items, ("领取结算",)) == (100, 700, 100, 40))
+check("pick_text_box：只认「不领取结算」时命中左边",
+      pick_text_box(items, ("不领取结算",)) == (100, 700, 100, 40))
+check("pick_text_box：空列表返回 None", pick_text_box([], ("x",)) is None)
+check("pick_text_box：min_conf 过滤低置信度",
+      pick_text_box([FakeText("获得", (0, 0, 10, 10), 0.1)], ("获得",), min_conf=0.4) is None)
+
+m1 = FakeMatch("activity_claim", 1685, 514, 0.95)
+m2 = FakeMatch("activity_claim", 1685, 242, 0.95)
+m3 = FakeMatch("activity_claim", 1685, 378, 0.99)
+check("pick_claim_match：分数高的优先", pick_claim_match([m1, m2, m3]) is m3)
+check("pick_claim_match：同分取最上面", pick_claim_match([m1, m2]) is m2)
+check("pick_claim_match：空返回 None", pick_claim_match([]) is None)
+check("same_point：容差内命中", same_point(1686, 244, [(1685, 242)], 30))
+check("same_point：容差外不命中", not same_point(1685, 300, [(1685, 242)], 30))
+
+# 宝箱 OCR 定位
+nums = [FakeText("20", (780, 1040, 40, 22)), FakeText("100", (1617, 1040, 40, 22))]
+pts = milestone_click_points(nums)
+check("milestone_click_points：顺序 20→40→60→80→100",
+      [p[0] for p in pts] == ["20", "40", "60", "80", "100"], repr(pts))
+check("milestone_click_points：OCR 20 点 = 数字中心上移 36",
+      pts[0][:3] == ("20", 800, 1015) and pts[0][3] == "ocr", repr(pts[0]))
+check("milestone_click_points：OCR 100 同理",
+      pts[4][:3] == ("100", 1637, 1015) and pts[4][3] == "ocr", repr(pts[4]))
+check("milestone_click_points：未读到的档位用固定坐标兜底",
+      pts[1][:3] == ("40", 1016, 1015) and pts[1][3] == "fixed", repr(pts[1]))
+
+# 宝箱亮/灰判定（合成小图）
+img_white = np.full((270, 480, 3), 255, dtype=np.uint8)
+check("milestone_box_lit：白底（灰盒/已领）→ False",
+      milestone_box_lit(img_white, 800, 1015) is False)
+img_lit = img_white.copy()
+sx, sy = 480 / 1920.0, 270 / 1080.0
+for label in ("20",):
+    cx, cy = MILESTONE_BOX_CENTERS[label]
+    img_lit[int((cy - 24) * sy):int((cy + 24) * sy),
+            int((cx - 24) * sx):int((cx + 24) * sx)] = (220, 140, 100)
+check("milestone_box_lit：20 号盒亮起 → True", milestone_box_lit(img_lit, 800, 1015) is True)
+check("milestone_box_lit：40 号灰盒 → False", milestone_box_lit(img_lit, 1016, 1015) is False)
+check("milestone_box_lit：无图 → False", milestone_box_lit(None, 800, 1015) is False)
+
+# 自动战斗亮绿判定
+check("battle_auto_green：无图/小图 → unknown",
+      battle_auto_green(None) == "unknown"
+      and battle_auto_green(np.zeros((20, 20, 3), dtype=np.uint8)) == "unknown")
+z = np.zeros((540, 960, 3), dtype=np.uint8)
+check("battle_auto_green：黑图（OFF）→ no_green", battle_auto_green(z) == "no_green")
+on_img = z.copy()
+on_img[9:43, 917:952] = (110, 225, 70)
+check("battle_auto_green：亮绿弧线 → on", battle_auto_green(on_img) == "on")
+
+
+# ════════════════════════════════════════════════════════════════════════
+print()
+print("模板 / anchors 登记")
+print("-" * 56)
+import yaml  # noqa: E402
+
+TPL_DIR = os.path.join(ROOT, "templates")
+with open(os.path.join(TPL_DIR, "anchors.yaml"), encoding="utf-8") as _f:
+    ANCHORS = yaml.safe_load(_f) or {}
+for name, thr in TEMPLATE_THRESHOLDS.items():
+    spec = ANCHORS.get(name) or {}
+    png = os.path.join(TPL_DIR, f"{name}.png")
+    check(f"模板 {name}：png 存在 + anchors have: true + 阈值一致 ({thr})",
+          os.path.exists(png) and spec.get("have") is True
+          and abs(float(spec.get("threshold", -1)) - thr) < 1e-9,
+          f"have={spec.get('have')} threshold={spec.get('threshold')} png={os.path.exists(png)}")
+    check(f"模板 {name}：scales 含 1.0 且至少 3 档",
+          isinstance(spec.get("scales"), list) and len(spec["scales"]) >= 3
+          and any(abs(float(s) - 1.0) < 1e-9 for s in spec["scales"]),
+          repr(spec.get("scales")))
+check("旧模板 settlement_claim 已移除（结算改为不领取结算）",
+      "settlement_claim" not in ANCHORS
+      and not os.path.exists(os.path.join(TPL_DIR, "settlement_claim.png")))
+
+
+def _in_screen(xy):
+    return 0 <= xy[0] < 1920 and 0 <= xy[1] < 1080
+
+
+for nm, xy in [("WEEKLY_TAB_FALLBACK", (1092, 45)), ("SCROLL_POINT", (1300, 620)),
+               ("REWARD_CLOSE_CLICK", (960, 900))]:
+    check(f"activity_daily.{nm} 在 1920x1080 内", _in_screen(xy), repr(xy))
+for lbl, xy in MILESTONE_BOX_CENTERS.items():
+    check(f"MILESTONE_BOX_CENTERS[{lbl}] 在 1920x1080 内", _in_screen(xy), repr(xy))
+for nm, xy in [("MENU_FALLBACK", ca.MENU_FALLBACK), ("TAB_ASSOC_FALLBACK", ca.TAB_ASSOC_FALLBACK),
+               ("CRISIS_CARD_FALLBACK", ca.CRISIS_CARD_FALLBACK),
+               ("DIFFICULTY_XY", ca.DIFFICULTY_XY),
+               ("SINGLE_FALLBACK", ca.SINGLE_FALLBACK),
+               ("START_FALLBACK", ca.START_FALLBACK),
+               ("SETTLE_FALLBACK", ca.SETTLE_FALLBACK),
+               ("STATS_FALLBACK", ca.STATS_FALLBACK),
+               ("AUTO_TOGGLE_CLICK", ca.AUTO_TOGGLE_CLICK),
+               ("PVP_CENTER_FALLBACK", ca.PVP_CENTER_FALLBACK),
+               ("PVP_MULTI_FALLBACK", ca.PVP_MULTI_FALLBACK),
+               ("PVP_PRACTICE_FALLBACK", ca.PVP_PRACTICE_FALLBACK),
+               ("PVP_START_FALLBACK", ca.PVP_START_FALLBACK),
+               ("PVP_PAUSE_FALLBACK", ca.PVP_PAUSE_FALLBACK),
+               ("PVP_ABANDON_FALLBACK", ca.PVP_ABANDON_FALLBACK),
+               ("PVP_EXIT_FALLBACK", ca.PVP_EXIT_FALLBACK)]:
+    check(f"commission_activity.{nm} 在 1920x1080 内", _in_screen(xy), repr(xy))
+
+
+# ════════════════════════════════════════════════════════════════════════
+print()
+print("activity_daily：F5 → 日常 3 项 + 宝箱 20 → 周常 2 项 + 宝箱 20 → 关闭")
+print("-" * 56)
+ctx = ActivityCtx(page_open=False, daily_claims=3, weekly_claims=2)
+res = ActivityDailyTask({}).run(ctx)
+check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}")
+check("统计：日常 3 项/周常 2 项、日常宝箱 1/周常宝箱 1",
+      res.stats.get("daily") == 3 and res.stats.get("weekly") == 2
+      and res.stats.get("daily_boxes") == 1 and res.stats.get("weekly_boxes") == 1,
+      repr(res.stats))
+check("按了 1 次 F5（VK 116）", ctx.f5_presses == 1 and ctx.input.presses.count(116) == 1,
+      f"f5={ctx.f5_presses} presses={ctx.input.presses}")
+check("3 日常 + 2 周常 共领 5 项", ctx.claimed == 5,
+      f"claimed={ctx.claimed} left={len(ctx.daily_left)}/{len(ctx.weekly_left)}")
+check("宝箱只点亮「20」→ 每 tab 点一次，共 2 次；没有连点 40/60/80/100",
+      ctx.box_clicks == ["20", "20"] and ctx.box_attempts == ["20", "20"],
+      f"clicks={ctx.box_clicks} attempts={ctx.box_attempts}")
+check("每次领取/宝箱后点空白 (960,900) 关「获得」：5+2=7 次",
+      ctx.popup_dismissed == 7 and not ctx.popup,
+      f"popup_dismissed={ctx.popup_dismissed} popup={ctx.popup}")
+check("切到周常 tab 点了 1 次", ctx.weekly_tab_clicks == 1, str(ctx.weekly_tab_clicks))
+check("没有误点其它按钮（前往 / 进行中等）", ctx.bad_clicks == [], repr(ctx.bad_clicks))
+check("列表上下滚动都发生过", any(c > 0 for c, _, _ in ctx.input.scrolls)
+      and any(c < 0 for c, _, _ in ctx.input.scrolls), repr(ctx.input.scrolls))
+check("最后点了右上角 X 关闭活跃页", ctx.close_clicks == 1 and not ctx.page_open,
+      f"close_clicks={ctx.close_clicks} page_open={ctx.page_open}")
+check("结果文案含宝箱数量", "宝箱" in res.message and "3" in res.message and "2" in res.message,
+      res.message)
+
+print()
+print("activity_daily：点了「领取」按钮仍在 → 重试；重试成功才计数")
+ctx = ActivityCtx(page_open=True, daily_claims=1, weekly_claims=0,
+                  boxes_lit={"daily": set(), "weekly": set()},
+                  stubborn_claim_centers={(1685, 242): 1})
+res = ActivityDailyTask({"confirm_wait": 0.01}).run(ctx)
+check("重试 1 次后领到，统计 daily=1",
+      res.verb == Verb.DONE and res.stats.get("daily") == 1,
+      f"verb={res.verb} stats={res.stats} msg={res.message}")
+check("同一按钮点了 2 次（首次没生效 → 重试）",
+      ctx.clicks.count((1685, 242)) == 2, str(ctx.clicks))
+check("日志记了重试", _has_log(ctx, "warn", "重试第 1 次"), "warn log missing")
+
+print()
+print("activity_daily：重试多次仍失败 → 跳过并记日志，不卡死、不连点")
+ctx = ActivityCtx(page_open=True, daily_claims=2, weekly_claims=0,
+                  boxes_lit={"daily": set(), "weekly": set()},
+                  stubborn_claim_centers={(1685, 242): 99})
+res = ActivityDailyTask({"confirm_wait": 0.01, "claim_retries": 2}).run(ctx)
+check("结果 DONE，只确认领到第二个按钮（daily=1）",
+      res.verb == Verb.DONE and res.stats.get("daily") == 1,
+      f"verb={res.verb} stats={res.stats} msg={res.message}")
+check("卡住按钮：1 次点击 + 2 次重试 = 3 次，然后跳过",
+      ctx.clicks.count((1685, 242)) == 3 and ctx.clicks.count((1685, 378)) == 1,
+      str(ctx.clicks))
+check("日志记了跳过", _has_log(ctx, "warn", "跳过"), "skip log missing")
+
+print()
+print("activity_daily：点了宝箱仍亮着 → 重试；重试成功才计数")
+ctx = ActivityCtx(page_open=True, daily_claims=0, weekly_claims=0,
+                  boxes_lit={"daily": {"20"}, "weekly": set()},
+                  stubborn_boxes={"20": 1})
+res = ActivityDailyTask({"confirm_wait": 0.01}).run(ctx)
+check("宝箱重试 1 次后确认领取，daily_boxes=1",
+      res.verb == Verb.DONE and res.stats.get("daily_boxes") == 1,
+      f"verb={res.verb} stats={res.stats} msg={res.message}")
+check("20 号盒点了 2 次、只确认 1 个",
+      ctx.box_attempts == ["20", "20"] and ctx.box_clicks == ["20"],
+      f"attempts={ctx.box_attempts} clicks={ctx.box_clicks}")
+check("关弹窗 1 次后确认", ctx.popup_dismissed == 1, str(ctx.popup_dismissed))
+
+print()
+print("activity_daily：宝箱重试仍亮 → 跳过记日志")
+ctx = ActivityCtx(page_open=True, daily_claims=0, weekly_claims=0,
+                  boxes_lit={"daily": {"20"}, "weekly": set()},
+                  stubborn_boxes={"20": 99})
+res = ActivityDailyTask({"confirm_wait": 0.01, "claim_retries": 2}).run(ctx)
+check("宝箱未确认，daily_boxes=0，结果仍 DONE（没有可领取提示）",
+      res.verb == Verb.DONE and res.stats.get("daily_boxes") == 0
+      and "没有可领取" in res.message,
+      f"verb={res.verb} stats={res.stats} msg={res.message}")
+check("20 号盒最多试 3 次（1 点 + 2 重试）后放弃",
+      ctx.box_attempts == ["20", "20", "20"] and ctx.box_clicks == [],
+      f"attempts={ctx.box_attempts} clicks={ctx.box_clicks}")
+check("日志记了宝箱跳过", _has_log(ctx, "warn", "跳过"), "warn log missing")
+
+print()
+print("activity_daily：已在活跃页不按 F5")
+ctx = ActivityCtx(page_open=True, daily_claims=2, weekly_claims=1)
+res = ActivityDailyTask({}).run(ctx)
+check("结果 DONE 且没按 F5", res.verb == Verb.DONE and ctx.f5_presses == 0,
+      f"f5={ctx.f5_presses} verb={res.verb}")
+check("已领取 3 项（2 日常 + 1 周常）+ 宝箱 2 个",
+      ctx.claimed == 3 and ctx.input.presses == [] and ctx.box_clicks == ["20", "20"],
+      f"claimed={ctx.claimed} presses={ctx.input.presses} boxes={ctx.box_clicks}")
+
+print()
+print("activity_daily：周常 tab OCR 缺失 → 坐标兜底 (1092,45)")
+ctx = ActivityCtx(page_open=True, daily_claims=1, weekly_claims=1, tab_ocr=False)
+res = ActivityDailyTask({}).run(ctx)
+check("仍然切到周常并领完", res.verb == Verb.DONE and ctx.claimed == 2 and ctx.weekly_tab_clicks == 1,
+      f"verb={res.verb} claimed={ctx.claimed} tab_clicks={ctx.weekly_tab_clicks}")
+check("兜底坐标 (1092,45) 被点击", (1092, 45) in ctx.clicks, str(ctx.clicks))
+
+print()
+print("activity_daily：没有可领奖励")
+ctx = ActivityCtx(page_open=True, daily_claims=0, weekly_claims=0,
+                  boxes_lit={"daily": set(), "weekly": set()})
+res = ActivityDailyTask({}).run(ctx)
+check("结果 DONE 且提示没有可领取", res.verb == Verb.DONE and "没有可领取" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("没有误点、没有盒子点击", ctx.bad_clicks == [] and ctx.claimed == 0
+      and ctx.box_attempts == [], f"{ctx.bad_clicks} / {ctx.box_attempts}")
+
+print()
+print("activity_daily：F5 打不开活跃页")
+ctx = ActivityCtx(page_open=False, allow_open=False)
+res = ActivityDailyTask({"open_timeout": 0.15, "poll_interval": 0.02}).run(ctx)
+check("结果 DEFER 且提示打不开", res.verb == Verb.DEFER and "打不开" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("F5 按了 2 次（ESC 后重试）", ctx.f5_presses == 2 and ctx.esc_presses >= 1,
+      f"f5={ctx.f5_presses} esc={ctx.esc_presses}")
+check("没有点任何按钮", ctx.clicks == [], repr(ctx.clicks))
+
+print()
+print("activity_daily：中途被停")
+ctx = ActivityCtx(page_open=True, daily_claims=3, weekly_claims=2, stop_after_claims=1)
+res = ActivityDailyTask({"confirm_wait": 0.01}).run(ctx)
+check("结果 DEFER 且提示被中断", res.verb == Verb.DEFER and "被中断" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("只领了 1 项、没点宝箱、没切周常",
+      res.stats.get("daily") == 1 and ctx.weekly_tab_clicks == 0 and ctx.box_attempts == [],
+      f"data={res.stats} tab_clicks={ctx.weekly_tab_clicks} boxes={ctx.box_attempts}")
+check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
+
+print()
+print("activity_daily：配置 max_claims / scroll 生效")
+ctx = ActivityCtx(page_open=True, daily_claims=5, weekly_claims=0)
+res = ActivityDailyTask({"confirm_wait": 0.01, "max_claims": 2}).run(ctx)
+check("max_claims=2 → 日常只领 2 项（宝箱仍领 20）",
+      res.stats.get("daily") == 2 and len(ctx.daily_left) == 3
+      and res.stats.get("daily_boxes") == 1,
+      f"data={res.stats} left={len(ctx.daily_left)}")
+ctx = ActivityCtx(page_open=True, daily_claims=1, weekly_claims=1)
+res = ActivityDailyTask({"confirm_wait": 0.01, "scroll": False}).run(ctx)
+check("scroll=False → 一次滚动都不发", ctx.input.scrolls == [], repr(ctx.input.scrolls))
+
+
+# ════════════════════════════════════════════════════════════════════════
+print()
+print("commission_activity：两阶段完整流程（复现两段录屏）")
+print("-" * 56)
+ctx = CommissionCtx(state="world")
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}")
+check("阶段一 + 阶段二完成并回到大世界",
+      res.stats.get("crisis") is True and res.stats.get("pvp") is True and ctx.state == "world",
+      f"state={ctx.state} stats={res.stats}")
+check("ESC：开菜单 + 返回后回大世界 + 再进菜单 = 3 次",
+      ctx.input.presses.count(27) == 3, repr(ctx.input.presses))
+check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
+check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；返回点 1 次",
+      ctx.auto_toggled == 1 and ctx.settlement_clicks == 1 and ctx.return_clicks == 1,
+      f"auto={ctx.auto_toggled} settle={ctx.settlement_clicks} return={ctx.return_clicks}")
+check("战斗统计点 2 次（面板开 → 关，回结算页）", ctx.stats_clicks == 2, str(ctx.stats_clicks))
+expected_clicks = [
+    # 阶段一：危机讨伐
+    (1662, 866), (1096, 1059), (1269, 803), (90, 268), (326, 208),
+    (1487, 901), (1496, 965), (1868, 52), (1051, 760),
+    (1772, 157), (1772, 157), (1689, 964),
+    # 阶段二：再进一次委托 → 奇波对决
+    (1662, 866), (1096, 1059), (1356, 279), (1610, 188), (1737, 837),
+    (971, 1041), (1865, 45), (1256, 680), (799, 821),
+]
+check("点击顺序 = 两段录屏流程", ctx.clicks == expected_clicks,
+      f"got={ctx.clicks}")
+check("结果文案含危机讨伐与奇波对决",
+      "危机讨伐" in res.message and "奇波对决" in res.message, res.message)
+
+print()
+print("commission_activity：自动战斗已经开着 → 不点开关")
+ctx = CommissionCtx(state="hub", auto_on=True)
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("结果 DONE 且 auto_toggled == 0", res.verb == Verb.DONE and ctx.auto_toggled == 0,
+      f"verb={res.verb} auto={ctx.auto_toggled}")
+check("没有点自动开关坐标 (1868,52)", (1868, 52) not in ctx.clicks, str(ctx.clicks))
+
+print()
+print("commission_activity：不领取结算 / 战斗统计 / 返回走 OCR 路径")
+ctx = CommissionCtx(state="hub", auto_on=True, use_settle_template=False,
+                    use_stats_template=False, use_return_template=False)
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}")
+check("点的是「不领取结算」(1095,760) 而不是「领取结算」(1398,760)",
+      (1095, 760) in ctx.clicks and (1398, 760) not in ctx.clicks
+      and ctx.bad_clicks == [], f"clicks={ctx.clicks} bad={ctx.bad_clicks}")
+check("战斗统计 OCR 点 (1768,157) 共 2 次",
+      ctx.stats_clicks == 2 and ctx.clicks.count((1768, 157)) == 2,
+      f"stats={ctx.stats_clicks} clicks={ctx.clicks.count((1768, 157))}")
+check("返回 OCR 点 (1684,962) → 状态 crisis_after 后进阶段二",
+      ctx.return_clicks == 1 and ctx.state == "world",
+      f"state={ctx.state} return={ctx.return_clicks}")
+
+print()
+print("commission_activity：OCR 没看到目标条目 → 不盲点第一行")
+ctx = CommissionCtx(state="hub", auto_on=True, target_available=False)
+res = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.12)).run(ctx)
+check("结果 DEFER 且提示没选到条目",
+      res.verb == Verb.DEFER and "没选到危机讨伐条目" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("没有盲点第一行 (326,208)、没点到「管管奇波」行",
+      (326, 208) not in ctx.clicks and ctx.bad_clicks == [],
+      f"clicks={ctx.clicks} bad={ctx.bad_clicks}")
+
+print()
+print("commission_activity：没有 OCR → 不盲点条目，defer")
+ctx = CommissionCtx(state="hub", auto_on=True, ocr_available=False)
+res = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.12)).run(ctx)
+check("结果 DEFER 且提示需要 OCR 找条目",
+      res.verb == Verb.DEFER and "需要 OCR" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("没有点 (326,208)", (326, 208) not in ctx.clicks and ctx.bad_clicks == [],
+      f"clicks={ctx.clicks} bad={ctx.bad_clicks}")
+
+print()
+print("commission_activity：战斗结算超时")
+ctx = CommissionCtx(state="hub", auto_on=True, settle_available=False)
+res = CommissionActivityTask(dict(FAST_CFG, battle_timeout=0.25)).run(ctx)
+check("结果 DEFER 且提示超时", res.verb == Verb.DEFER and "超时" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("停在战斗状态、没误点结算", ctx.state == "battle" and ctx.settlement_clicks == 0,
+      f"state={ctx.state} settle={ctx.settlement_clicks}")
+
+print()
+print("commission_activity：阶段一中途被停")
+ctx = CommissionCtx(state="hub", auto_on=True, stop_state="detail")
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("结果 DEFER 且提示被中断", res.verb == Verb.DEFER and "被中断" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("停在 detail，没再点单人挑战", ctx.state == "detail" and (1487, 901) not in ctx.clicks,
+      f"state={ctx.state} clicks={ctx.clicks}")
+
+print()
+print("commission_activity：阶段二匹配超时 → defer（阶段一已算完成）")
+ctx = CommissionCtx(state="hub", auto_on=True, pvp_match_ok=False)
+res = CommissionActivityTask(dict(FAST_CFG, match_timeout=0.15)).run(ctx)
+check("结果 DEFER 且提示奇波对决未完成",
+      res.verb == Verb.DEFER and "奇波对决未完成" in res.message
+      and res.stats.get("crisis") is True and res.stats.get("pvp") is False,
+      f"verb={res.verb} stats={res.stats} msg={res.message}")
+
+print()
+print("commission_activity：入口打不开")
+ctx = CommissionCtx(state="world", dead=True)
+res = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.12)).run(ctx)
+check("结果 DEFER 且提示打不开委托页", res.verb == Verb.DEFER and "打不开委托页" in res.message,
+      f"verb={res.verb} msg={res.message}")
+check("ESC 按了至少 1 次、仍停在大世界、只点过委托兜底坐标",
+      ctx.input.presses.count(27) >= 1 and ctx.state == "world"
+      and ctx.clicks and all(c == ca.MENU_FALLBACK for c in ctx.clicks),
+      f"presses={ctx.input.presses} state={ctx.state} clicks={ctx.clicks}")
+
+print("--------------------------------------------------------------")
+if fails == 0:
+    print("all ok")
+else:
+    print(f"{fails} FAIL")
+sys.exit(0 if fails == 0 else 1)

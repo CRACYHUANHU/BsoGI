@@ -1,0 +1,10 @@
+# 每日活跃（F5）：日常活跃 / 周常活跃 领取
+enabled: true
+interval: 14400
+run_timeout: 1800
+claim_retries: 2
+
+# 流程见 bso_gi/tasks/builtin/activity_daily.py：
+#   F5 → 日常活跃 tab：上方每个「领取」点一次 + 底部 20/40/60/80/100 亮盒子点一次
+#   → 关「获得」弹窗 → 重新截图确认（按钮消失/盒子变灰），没变重试
+#   → 切周常活跃 tab，同样做一遍

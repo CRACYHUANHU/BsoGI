@@ -22,6 +22,8 @@ from .builtin.order_board import OrderBoardTask
 from .builtin.menu_roundtrip import MenuRoundTripTask
 from .builtin.open_game import OpenGameTask
 from .builtin.self_check import SelfCheckTask
+from .builtin.activity_daily import ActivityDailyTask
+from .builtin.commission_activity import CommissionActivityTask
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +35,8 @@ BUILTIN: dict[str, Type[Task]] = {
     DailyCommissionTask.name: DailyCommissionTask,
     HomeBaseTask.name: HomeBaseTask,
     OrderBoardTask.name: OrderBoardTask,
+    ActivityDailyTask.name: ActivityDailyTask,
+    CommissionActivityTask.name: CommissionActivityTask,
     CombatTask.name: CombatTask,
 }
 

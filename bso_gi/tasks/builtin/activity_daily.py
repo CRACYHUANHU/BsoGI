@@ -1,0 +1,562 @@
+"""每日活跃 / 周常活跃 领取任务（F5）。
+
+依据用户示范录屏（``logs/rec/v3/f_*.png``，客户区 1918x1056）与
+``docs/research/ACTIVITY.md``。
+
+流程：
+1. 不在 F5 活跃页 → 按动作 ``activity``（F5）；没出来再 ESC 关掉当前面板后重试；
+2. 「日常活跃」tab：列表滚到顶 → 反复找右侧「领取」按钮（模板 ``activity_claim``，
+   最多 ``max_claims`` 个）逐个点击 → 关「获得」弹窗（OCR 找「获得 / 点击下方空白处关闭」，
+   点下方空白）→ 当前屏没有「领取」时向下滚一屏继续，直到到底（``max_scroll_pages``）或达到上限；
+3. 点顶部「周常活跃」tab（OCR 优先，坐标兜底）→ 同样领取；
+4. 点右上角 X（模板 ``activity_close``；ESC 兜底）关闭活跃页。
+
+红线：只点「领取」按钮、奖励弹窗空白处、tab 与关闭 X；
+**绝不点「前往 >」「进行中」或任何其它按钮**。
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Iterable, Optional
+
+from ..base import Task, TaskContext, TaskResult
+from . import get_actions
+
+# ── 1920x1080 客户区坐标（录屏帧 1918x1056 按 1920/1918、1080/1056 换算）────────
+#: 顶部两个 tab 的区域（日常活跃 / 周常活跃）
+TAB_REGION = (690, 8, 570, 76)
+#: 奖励行右侧按钮列（领取 / 前往> / 进行中 都在这一列；只用模板找「领取」）
+CLAIM_REGION = (1540, 120, 360, 820)
+#: 奖励弹窗中心区域（OCR 找「获得」）
+REWARD_REGION = (420, 160, 1100, 520)
+REWARD_TEXTS = ("获得", "点击下方空白处关闭", "恭喜获得")
+#: 关弹窗：点下方空白处（沿用 claim_rewards 的实机做法）
+REWARD_CLOSE_CLICK = (960, 900)
+#: 「周常活跃」tab 中心（OCR 没读到时兜底）
+WEEKLY_TAB_FALLBACK = (1092, 45)
+#: 列表区滚动点 & 每页滚动格数（clicks < 0 = 向下滚）
+SCROLL_POINT = (1300, 620)
+SCROLL_CLICKS = 3
+#: 底部活跃度里程碑盒子（20/40/60/80/100）：数字 OCR 区域 / 盒子图标固定兜底中心 / 数字→盒子 y 偏移
+MILESTONE_NUMBERS = ("20", "40", "60", "80", "100")
+MILESTONE_REGION = (650, 975, 1220, 105)
+MILESTONE_BOX_CENTERS = {
+    "20": (800, 1015),
+    "40": (1016, 1015),
+    "60": (1234, 1015),
+    "80": (1439, 1015),
+    "100": (1637, 1015),
+}
+MILESTONE_OFFSET_Y = 36
+#: 盒子亮起（可领）判定：ROI 内高饱和像素占比（录屏实测亮起的 20 号盒 302–480 像素；灰盒 0）
+MILESTONE_LIT_MIN_RATIO = 0.02
+#: 左下角「日活跃度 x/100」显示区（点完盒子后记日志用）
+ACTIVITY_VALUE_REGION = (300, 920, 560, 120)
+#: 同一「领取」按钮位置判定容差（重试/去重）
+CLAIM_SAME_TOL = 30
+#: 新模板默认缩放序列（录屏 1918x1056 ↔ 游戏 1920x1080）
+DEFAULT_SCALES = (0.95, 0.98, 1.0, 1.02, 1.05)
+DEFAULT_THRESHOLD = 0.86
+#: 每个模板的匹配阈值（与 templates/anchors.yaml 保持一致；settlement_claim 特意高一点，
+#: 避免把「不领取结算」当成「领取结算」）
+TEMPLATE_THRESHOLDS = {
+    "activity_claim": 0.86,
+    "activity_page": 0.88,
+    "activity_close": 0.88,
+    "menu_btn_commission": 0.85,
+    "commission_page": 0.86,
+    "commission_crisis": 0.82,
+    "commission_crisis_title": 0.88,
+    "commission_single": 0.88,
+    "commission_go": 0.85,
+    "commission_return": 0.85,
+    "settlement_decline": 0.94,
+    "battle_stats_btn": 0.88,
+    "battle_auto_off": 0.82,
+    "pvp_center_card": 0.88,
+    "pvp_pause": 0.85,
+    "pvp_abandon_btn": 0.90,
+    "pvp_start_match": 0.86,
+    "pvp_practice": 0.88,
+}
+
+
+# ── 纯函数（测试直接调）────────────────────────────────────────────────────
+def pick_text_box(items: Iterable[Any], keywords: Iterable[str], *,
+                  exclude: Iterable[str] = (), min_conf: float = 0.0
+                  ) -> Optional[tuple[int, int, int, int]]:
+    """从 OCR 结果里挑第一个命中关键字的框。
+
+    ``keywords`` 任一子串命中即可（OCR 会把长文本拆开）；``exclude`` 任一子串命中则跳过
+    （例如「不领取结算」要排除掉，不能当成「领取结算」）。返回 ``(x, y, w, h)`` 或 None。
+    """
+    kws = tuple(str(k) for k in keywords if str(k))
+    exs = tuple(str(e) for e in exclude if str(e))
+    for item in items or []:
+        text = str(getattr(item, "text", "") or "")
+        if not text:
+            continue
+        try:
+            conf = float(getattr(item, "confidence", 1.0) or 0.0)
+        except (TypeError, ValueError):
+            conf = 1.0
+        if conf < float(min_conf):
+            continue
+        if any(ex in text for ex in exs):
+            continue
+        if not any(k in text for k in kws):
+            continue
+        box = getattr(item, "box", None)
+        if box is not None and len(box) >= 4:
+            return (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+        x, y = getattr(item, "x", None), getattr(item, "y", None)
+        w, h = getattr(item, "w", None), getattr(item, "h", None)
+        if None not in (x, y, w, h):
+            return (int(x), int(y), int(w), int(h))
+    return None
+
+
+def box_center(box: tuple[int, int, int, int]) -> tuple[int, int]:
+    x, y, w, h = box
+    return int(x + w // 2), int(y + h // 2)
+
+
+def same_point(cx: int, cy: int, points: Iterable[tuple[int, int]],
+               tol: int = CLAIM_SAME_TOL) -> bool:
+    """坐标 (cx,cy) 是否落在 points 中任一点附近（容差 tol）。"""
+    for px, py in points or []:
+        if abs(int(cx) - int(px)) <= tol and abs(int(cy) - int(py)) <= tol:
+            return True
+    return False
+
+
+def milestone_click_points(items: Iterable[Any], *,
+                           offset_y: int = MILESTONE_OFFSET_Y) -> list[tuple[str, int, int, str]]:
+    """底部 20/40/60/80/100 盒子的点击点。
+
+    优先用 OCR 数字的框中心往上减 ``offset_y``（数字在盒子正下方）；OCR 没读到的档位
+    用固定坐标兜底（录屏量取）。返回 ``[(数字, x, y, 来源)]``，顺序从左到右 20→100。
+    """
+    by_num: dict[str, tuple[int, int]] = {}
+    for item in items or []:
+        text = str(getattr(item, "text", "") or "").strip()
+        if text not in MILESTONE_NUMBERS or text in by_num:
+            continue
+        box = getattr(item, "box", None)
+        if box is not None and len(box) >= 4:
+            by_num[text] = box_center((int(box[0]), int(box[1]), int(box[2]), int(box[3])))
+    out: list[tuple[str, int, int, str]] = []
+    for num in MILESTONE_NUMBERS:
+        if num in by_num:
+            nx, ny = by_num[num]
+            out.append((num, int(nx), max(0, int(ny) - int(offset_y)), "ocr"))
+        else:
+            fx, fy = MILESTONE_BOX_CENTERS[num]
+            out.append((num, int(fx), int(fy), "fixed"))
+    return out
+
+
+def milestone_box_lit(image: Any, cx: int, cy: int) -> bool:
+    """盒子图标是否亮起（可领状态）。
+
+    取盒子图标中心周围 48x48 客户区像素，统计「高饱和/高亮度」像素占比：录屏里亮起的
+    20 号盒占 13–21%，灰色（已领/未达成）盒为 0。无图/图太小返回 False。
+    """
+    if image is None:
+        return False
+    try:
+        import numpy as np
+
+        h, w = image.shape[:2]
+    except Exception:  # noqa: BLE001
+        return False
+    if w < 200 or h < 200:
+        return False
+    half = 24
+    x0 = int(round((cx - half) * w / 1920.0))
+    x1 = int(round((cx + half) * w / 1920.0))
+    y0 = int(round((cy - half) * h / 1080.0))
+    y1 = int(round((cy + half) * h / 1080.0))
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(w, max(x0 + 1, x1)), min(h, max(y0 + 1, y1))
+    try:
+        roi = np.asarray(image[y0:y1, x0:x1]).astype(int)
+        if roi.ndim == 3 and roi.shape[2] >= 3:
+            rgb = roi[:, :, :3]
+        else:
+            return False
+        mx = rgb.max(axis=2)
+        mn = rgb.min(axis=2)
+        colored = int((((mx - mn) > 55) & (mx > 130)).sum())
+        area = int(rgb.shape[0]) * int(rgb.shape[1])
+        return area > 0 and colored >= max(20, int(area * MILESTONE_LIT_MIN_RATIO))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def pick_claim_match(matches: Iterable[Any]) -> Optional[Any]:
+    """多个「领取」匹配里挑一个：分数最高优先，同分取最上面（y 最小）。"""
+    best = None
+    best_key = None
+    for m in matches or []:
+        try:
+            score = float(getattr(m, "score", 0.0) or 0.0)
+            c = getattr(m, "center", (0, 0))
+            cy = int(c[1])
+        except Exception:  # noqa: BLE001
+            continue
+        key = (score, -cy)
+        if best_key is None or key > best_key:
+            best, best_key = m, key
+    return best
+
+
+class ActivityDailyTask(Task):
+    name = "activity_daily"
+    label = "每日活跃"
+    description = "F5 活跃页：日常活跃 / 周常活跃 逐项领取（不点前往/进行中）"
+    default_interval = 6 * 3600
+    default_enabled = True
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.threshold = float(self.config.get("threshold", DEFAULT_THRESHOLD))
+        self.thresholds = dict(TEMPLATE_THRESHOLDS)
+        self.thresholds.update(self.config.get("thresholds", {}) or {})
+        self.scales = tuple(self.config.get("scales", DEFAULT_SCALES))
+        self.max_claims_per_tab = int(self.config.get("max_claims", 12))
+        self.max_scroll_pages = int(self.config.get("max_scroll_pages", 4))
+        self.scroll_enabled = bool(self.config.get("scroll", True))
+        self.click_delay = float(self.config.get("click_delay", 0.8))
+        self.popup_wait = float(self.config.get("popup_wait", 0.6))
+        self.open_timeout = float(self.config.get("open_timeout", 5.0))
+        self.poll_interval = float(self.config.get("poll_interval", 0.4))
+        # 领取确认：点完重新截图看按钮/盒子状态；没变就重试，仍不行就跳过并记日志
+        self.claim_retries = max(0, int(self.config.get("claim_retries", 2)))
+        self.confirm_wait = float(self.config.get("confirm_wait", 0.5))
+
+    # ── 识别小工具 ────────────────────────────────────────────────────
+    def _find_all(self, ctx: TaskContext, name: str, region=None) -> list:
+        """找一个模板的所有匹配（优先 ctx.find_all（测试可注入），否则用 vision.match.find_all）。"""
+        thr = float(self.thresholds.get(name, self.threshold))
+        find_all_fn = getattr(ctx, "find_all", None)
+        if callable(find_all_fn):
+            try:
+                return list(find_all_fn(name, threshold=thr, region=region,
+                                        scales=self.scales, limit=16) or [])
+            except FileNotFoundError:
+                return []
+            except TypeError:
+                try:
+                    return list(find_all_fn(name, threshold=thr) or [])
+                except Exception:  # noqa: BLE001
+                    return []
+            except Exception:  # noqa: BLE001
+                return []
+        try:
+            from ...vision.match import find_all
+
+            spec = ctx.template(name, scales=self.scales, threshold=thr,
+                                region=region)
+            try:
+                spec.image()
+            except FileNotFoundError:
+                return []
+            frame = ctx.grab_or_none()
+            if frame is None:
+                return []
+            return list(find_all(frame, spec, limit=16) or [])
+        except FileNotFoundError:
+            return []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _read_text(self, ctx: TaskContext, region) -> list:
+        try:
+            return list(ctx.read_text(region, min_conf=0.4) or [])
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _is_activity_page(self, ctx: TaskContext) -> bool:
+        """是否在 F5 活跃页（日常活跃 tab 模板 / 顶部 OCR 文字任一命中）。"""
+        if self._find_all(ctx, "activity_page", region=TAB_REGION):
+            return True
+        try:
+            hit = ctx.has_text(TAB_REGION, ("日常活跃", "周常活跃"), min_conf=0.4)
+            if hit:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            items = ctx.read_text(TAB_REGION, min_conf=0.4) or []
+            if pick_text_box(items, ("日常活跃", "周常活跃")) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    # ── 页面操作 ──────────────────────────────────────────────────────
+    def _open_activity(self, ctx: TaskContext) -> bool:
+        """打不开就 F5；再不行 ESC 关掉挡着的面板后再 F5。"""
+        if self._is_activity_page(ctx):
+            return True
+        actions = get_actions()
+        for attempt in range(2):
+            if ctx.should_stop():
+                return False
+            ctx.log.action("按 F5 打开活跃页")
+            actions.press(ctx, "activity")
+            ctx.sleep(1.2)
+            deadline = time.time() + max(0.1, self.open_timeout)
+            while time.time() < deadline:
+                if self._is_activity_page(ctx):
+                    return True
+                if ctx.should_stop():
+                    return False
+                ctx.sleep(self.poll_interval)
+            if attempt == 0:
+                ctx.log.info("F5 没打开活跃页，按 ESC 关掉可能挡着的面板后重试")
+                actions.press(ctx, "escape")
+                ctx.sleep(0.6)
+        return self._is_activity_page(ctx)
+
+    def _dismiss_reward_popup(self, ctx: TaskContext, max_rounds: int = 3) -> int:
+        """关「获得」奖励弹窗：OCR 命中后点下方空白处（960,900）。返回关了几个。"""
+        closed = 0
+        for _ in range(max(1, int(max_rounds))):
+            hit = None
+            try:
+                hit = ctx.has_text(REWARD_REGION, REWARD_TEXTS, min_conf=0.4)
+            except Exception:  # noqa: BLE001
+                hit = None
+            if not hit:
+                break
+            ctx.log.info("发现奖励弹窗（%s），点下方空白关闭", hit)
+            ctx.click(*REWARD_CLOSE_CLICK)
+            ctx.sleep(self.popup_wait)
+            closed += 1
+        return closed
+
+    def _scroll_list(self, ctx: TaskContext, *, up: bool, pages: int = 1) -> bool:
+        """在列表区滚轮滚动（up=True 向上滚到顶，False 向下）。没有 scroll 能力返回 False。"""
+        scroll = getattr(getattr(ctx, "input", None), "scroll", None)
+        if not callable(scroll):
+            return False
+        clicks = SCROLL_CLICKS if up else -SCROLL_CLICKS
+        try:
+            for _ in range(max(1, int(pages))):
+                scroll(clicks, SCROLL_POINT[0], SCROLL_POINT[1])
+                ctx.sleep(0.15)
+            return True
+        except Exception as e:  # noqa: BLE001
+            ctx.log.debug("滚动失败（忽略）: %s", e)
+            return False
+
+    def _grab_image(self, ctx: TaskContext):
+        """重新截一张图（返回 ndarray 或 None）。"""
+        try:
+            frame = ctx.grab_or_none()
+        except Exception:  # noqa: BLE001
+            frame = None
+        if frame is None:
+            return None
+        return getattr(frame, "image", None)
+
+    def _confirm_claim_gone(self, ctx: TaskContext, label: str, x: int, y: int) -> bool:
+        """点完「领取」后重新截图确认按钮消失/变灰；没变化就重试，仍不行跳过并记日志。"""
+        for attempt in range(self.claim_retries + 1):
+            ctx.sleep(self.confirm_wait)
+            matches = self._find_all(ctx, "activity_claim", region=CLAIM_REGION)
+            still = any(
+                abs(int(getattr(m, "center", (0, 0))[0]) - int(x)) <= CLAIM_SAME_TOL
+                and abs(int(getattr(m, "center", (0, 0))[1]) - int(y)) <= CLAIM_SAME_TOL
+                for m in matches
+            )
+            if not still:
+                return True
+            if attempt >= self.claim_retries:
+                ctx.log.warn("活跃[%s] 领取按钮重试 %d 次后仍在 (%d,%d)，跳过并记日志",
+                             label, self.claim_retries, x, y)
+                return False
+            ctx.log.warn("活跃[%s] 领取后按钮仍在 (%d,%d)，重试第 %d 次",
+                         label, x, y, attempt + 1)
+            ctx.click(int(x), int(y))
+            ctx.sleep(self.click_delay)
+            self._dismiss_reward_popup(ctx)
+        return False
+
+    def _claim_tab(self, ctx: TaskContext, label: str) -> int:
+        """领取当前 tab 的全部「领取」按钮（只点 activity_claim；不碰前往/进行中）。
+
+        每点一个都重新截图确认按钮消失/变灰；次数 = 确认成功数（重试/跳过不计数）。
+        """
+        claimed = 0
+        skipped = 0
+        tried: list[tuple[int, int]] = []
+        if self.scroll_enabled:
+            self._scroll_list(ctx, up=True, pages=self.max_scroll_pages + 1)
+        pages = 0
+        while (claimed + skipped) < self.max_claims_per_tab and not ctx.should_stop():
+            while (claimed + skipped) < self.max_claims_per_tab:
+                if ctx.should_stop():
+                    break
+                matches = self._find_all(ctx, "activity_claim", region=CLAIM_REGION)
+                matches = [m for m in matches
+                           if not same_point(int(getattr(m, "center", (0, 0))[0]),
+                                             int(getattr(m, "center", (0, 0))[1]), tried)]
+                m = pick_claim_match(matches)
+                if m is None:
+                    break
+                cx, cy = int(m.center[0]), int(m.center[1])
+                ctx.log.action("活跃[%s] 点领取 (score=%.2f)", label,
+                               float(getattr(m, "score", 0.0) or 0.0))
+                ctx.click_match(m)
+                ctx.sleep(self.click_delay)
+                self._dismiss_reward_popup(ctx)
+                if self._confirm_claim_gone(ctx, label, cx, cy):
+                    claimed += 1
+                else:
+                    skipped += 1
+                tried.append((cx, cy))
+                ctx.sleep(0.2)
+            if (claimed + skipped) >= self.max_claims_per_tab or not self.scroll_enabled:
+                break
+            if pages >= self.max_scroll_pages:
+                break
+            self._scroll_list(ctx, up=False, pages=1)
+            ctx.sleep(0.5)
+            pages += 1
+        ctx.log.info("活跃[%s] 确认领取 %d 项（跳过 %d 项）", label, claimed, skipped)
+        return claimed
+
+    def _log_activity_value(self, ctx: TaskContext, label: str) -> None:
+        """点完盒子后 OCR 一下左下角活跃度数值，记日志（只读，不参与判定）。"""
+        try:
+            items = ctx.read_text(ACTIVITY_VALUE_REGION, min_conf=0.4) or []
+        except Exception:  # noqa: BLE001
+            return
+        text = " ".join(str(getattr(x, "text", "") or "") for x in items).strip()
+        if text:
+            ctx.log.info("活跃[%s] 当前活跃度显示：%s", label, text)
+
+    def _claim_milestones(self, ctx: TaskContext, label: str) -> int:
+        """点底部 20/40/60/80/100 活跃度盒子（一次性领取，不连点）。
+
+        每个盒子：先截图看是否亮起（亮=可领；已领/未达成是灰的，跳过不点）→ 点一次 →
+        关「获得」弹窗 → 再截图确认盒子由亮变灰；没变就重试（最多 claim_retries 次），
+        仍不行跳过并记日志。返回确认领取成功的盒子数。
+        """
+        items = self._read_text(ctx, MILESTONE_REGION)
+        points = milestone_click_points(items)
+        confirmed = 0
+        for num, x, y, source in points:
+            if ctx.should_stop():
+                break
+            img = self._grab_image(ctx)
+            if img is None:
+                ctx.log.warn("活跃[%s] 宝箱 %s：拿不到截图，跳过", label, num)
+                continue
+            if not milestone_box_lit(img, x, y):
+                ctx.log.debug("活跃[%s] 宝箱 %s 未亮起（已领/未达成），跳过", label, num)
+                continue
+            ok = False
+            for attempt in range(self.claim_retries + 1):
+                if ctx.should_stop():
+                    break
+                ctx.log.action("活跃[%s] 点活跃度宝箱 %s (%d,%d，%s；一次领完不连点)",
+                               label, num, x, y, source)
+                ctx.click(int(x), int(y))
+                ctx.sleep(self.click_delay)
+                self._dismiss_reward_popup(ctx)
+                ctx.sleep(self.confirm_wait)
+                img2 = self._grab_image(ctx)
+                if img2 is None:
+                    ctx.log.warn("活跃[%s] 宝箱 %s 点后拿不到截图确认，跳过", label, num)
+                    break
+                if not milestone_box_lit(img2, x, y):
+                    ok = True
+                    break
+                if attempt < self.claim_retries:
+                    ctx.log.warn("活跃[%s] 宝箱 %s 点后仍亮着，重试第 %d 次",
+                                 label, num, attempt + 1)
+                else:
+                    ctx.log.warn("活跃[%s] 宝箱 %s 重试 %d 次后仍亮着，跳过并记日志",
+                                 label, num, self.claim_retries)
+            if ok:
+                confirmed += 1
+                self._log_activity_value(ctx, label)
+        ctx.log.info("活跃[%s] 活跃度宝箱确认领取 %d 个", label, confirmed)
+        return confirmed
+
+    def _switch_weekly(self, ctx: TaskContext) -> bool:
+        """切到「周常活跃」tab：OCR 找文字点中心；没 OCR 用固定坐标（tab 位置固定）。"""
+        items = []
+        try:
+            items = ctx.read_text(TAB_REGION, min_conf=0.4) or []
+        except Exception:  # noqa: BLE001
+            items = []
+        box = pick_text_box(items, ("周常活跃",))
+        if box is not None:
+            cx, cy = box_center(box)
+            ctx.log.action("切到周常活跃 tab（OCR 坐标 %d,%d）", cx, cy)
+            ctx.click(cx, cy)
+        else:
+            ctx.log.action("切到周常活跃 tab（坐标兜底 %d,%d）", *WEEKLY_TAB_FALLBACK)
+            ctx.click(*WEEKLY_TAB_FALLBACK)
+        ctx.sleep(1.0)
+        return True
+
+    def _close_page(self, ctx: TaskContext) -> bool:
+        """关活跃页：优先右上角 X 模板 activity_close；找不到就 ESC。"""
+        try:
+            m = ctx.find("activity_close",
+                         threshold=float(self.thresholds.get("activity_close", self.threshold)),
+                         region=(1760, 0, 160, 110), scales=self.scales)
+        except Exception:  # noqa: BLE001
+            m = None
+        if m is not None:
+            ctx.log.action("关闭活跃页（右上角 X）")
+            ctx.click_match(m)
+            ctx.sleep(0.8)
+            return True
+        ctx.log.info("没找到活跃页关闭 X，按 ESC 关闭")
+        try:
+            get_actions().press(ctx, "escape")
+        except Exception:  # noqa: BLE001
+            pass
+        ctx.sleep(0.8)
+        return True
+
+    # ── 主流程 ────────────────────────────────────────────────────────
+    def run(self, ctx: TaskContext) -> TaskResult:
+        if not self._open_activity(ctx):
+            snap = ctx.snapshot("activity-open-fail")
+            return TaskResult.defer(1800, f"打不开 F5 活跃页（截图 {snap}）")
+
+        daily = self._claim_tab(ctx, "daily")
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断", daily=daily, weekly=0,
+                                    daily_boxes=0, weekly_boxes=0)
+        daily_boxes = self._claim_milestones(ctx, "daily")
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断", daily=daily, weekly=0,
+                                    daily_boxes=daily_boxes, weekly_boxes=0)
+
+        self._switch_weekly(ctx)
+        weekly = self._claim_tab(ctx, "weekly")
+        weekly_boxes = 0
+        if not ctx.should_stop():
+            weekly_boxes = self._claim_milestones(ctx, "weekly")
+        if ctx.should_stop():
+            return TaskResult.defer(60, "被中断", daily=daily, weekly=weekly,
+                                    daily_boxes=daily_boxes, weekly_boxes=weekly_boxes)
+
+        self._close_page(ctx)
+        total = daily + weekly + daily_boxes + weekly_boxes
+        if total == 0:
+            msg = "没有可领取的活跃奖励（可能已领完）"
+        else:
+            msg = (f"活跃领取完成：日常 {daily} 项 + 宝箱 {daily_boxes} 个 / "
+                   f"周常 {weekly} 项 + 宝箱 {weekly_boxes} 个")
+        return TaskResult.done(msg, daily=daily, weekly=weekly,
+                               daily_boxes=daily_boxes, weekly_boxes=weekly_boxes)

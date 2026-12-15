@@ -87,9 +87,15 @@ signin_claim:
   desc: 签到界面的「领取」
   threshold: 0.85
 activity_claim:
-  have: false
-  desc: 活跃奖励的「领取」按钮
-  threshold: 0.85
+  have: true
+  desc: F5活跃页-奖励行右侧「领取」按钮（不匹配前往/进行中）
+  threshold: 0.86
+  scales: &id002
+  - 0.95
+  - 0.98
+  - 1.0
+  - 1.02
+  - 1.05
 shop_free_gift:
   have: false
   desc: 商城「免费礼包 / 每日免费」
@@ -382,3 +388,98 @@ home_hub_basket_ranch:
   - 0.9
   - 1.0
   - 1.1
+activity_page:
+  have: true
+  desc: F5活跃页-顶部「日常活跃」tab（选中态）
+  threshold: 0.88
+  scales: &id001
+  - 0.96
+  - 0.98
+  - 1.0
+  - 1.02
+  - 1.04
+activity_close:
+  have: true
+  desc: F5活跃页右上角关闭 X
+  threshold: 0.88
+  scales: *id001
+commission_page:
+  have: true
+  desc: 委托首页左上角标题（图标+委托）
+  threshold: 0.86
+  scales: *id002
+commission_crisis:
+  have: true
+  desc: 星协集会页「危机讨伐」卡片
+  threshold: 0.82
+  scales: *id002
+commission_crisis_title:
+  have: true
+  desc: 危机讨伐页左上角标题
+  threshold: 0.88
+  scales: *id002
+commission_single:
+  have: true
+  desc: 危机讨伐详情「单人挑战」按钮文字（避开多人挑战）
+  threshold: 0.88
+  scales: *id001
+commission_go:
+  have: true
+  desc: 单人挑战页「开始委托」按钮左段（避开鼠标指针）
+  threshold: 0.85
+  scales: *id002
+commission_return:
+  have: true
+  desc: 战斗结算页「返回」按钮
+  threshold: 0.85
+  scales: *id002
+settlement_decline:
+  have: true
+  desc: 打开宝箱弹窗「不领取结算」按钮（含✗，区分领取结算）
+  threshold: 0.94
+  scales:
+  - 0.96
+  - 0.98
+  - 1.0
+  - 1.02
+  - 1.04
+battle_stats_btn:
+  have: true
+  desc: MVP/结算页右上角「战斗统计」按钮
+  threshold: 0.88
+  scales: &id003
+  - 0.95
+  - 0.98
+  - 1.0
+  - 1.02
+  - 1.05
+battle_auto_off:
+  have: true
+  desc: 战斗右上角自动战斗开关-关闭态（仅OCR不可用时兜底）
+  threshold: 0.82
+  scales: *id003
+pvp_center_card:
+  have: true
+  desc: 星协集会页「奇波对决中心」卡片
+  threshold: 0.88
+  scales: *id003
+pvp_pause:
+  have: true
+  desc: 奇波对决战斗右上角暂停按钮
+  threshold: 0.85
+  scales: *id003
+pvp_abandon_btn:
+  have: true
+  desc: 放弃对决确认弹窗「放弃对决」按钮
+  threshold: 0.9
+  scales: *id003
+pvp_start_match:
+  have: true
+  desc: 奇波对决队伍页「开始匹配」按钮
+  threshold: 0.86
+  scales: *id003
+pvp_practice:
+  have: true
+  desc: 多人对决页「练习赛」卡片
+  threshold: 0.88
+  scales: *id003
