@@ -3252,6 +3252,14 @@ class AppFrame(ttk.Frame):
             try: msg = self.log_q.get_nowait()
             except queue.Empty: break
             self.txt_log.insert('end', msg + '\n'); self.txt_log.see('end')
+            # 游戏内叠加层同步显示最近几行日志（实时流程，跟右边/日志页一致）
+            try:
+                ov = getattr(self, '_overlay', None)
+                if ov is not None:
+                    self._ov_lines = (getattr(self, '_ov_lines', []) + [msg])[-5:]
+                    ov.set_lines(['BsoGI · 助手'] + self._ov_lines)
+            except Exception:  # noqa: BLE001
+                pass
         self.after(150, self._drain_log)
 
     def _refresh_status(self):
