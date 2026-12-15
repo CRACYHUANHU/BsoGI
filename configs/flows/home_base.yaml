@@ -280,12 +280,15 @@ steps:
       keywords:
       - 订单看板
       - 行商手记
-      min_conf: 0.3
+      - 丁单看板
+      - 订单看扳
+      - 订单看版
+      min_conf: 0.25
       region:
       - 0
-      - 0
-      - 500
-      - 140
+      - 700
+      - 900
+      - 380
     - type: template
       name: order_board_title
       threshold: 0.82
@@ -299,12 +302,15 @@ steps:
       keywords:
       - 订单看板
       - 行商手记
-      min_conf: 0.3
+      - 丁单看板
+      - 订单看扳
+      - 订单看版
+      min_conf: 0.25
       region:
       - 0
-      - 0
-      - 500
-      - 140
+      - 700
+      - 900
+      - 380
     - type: template
       name: order_board_title
       threshold: 0.82
