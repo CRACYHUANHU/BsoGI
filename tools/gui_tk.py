@@ -3398,7 +3398,8 @@ class AppFrame(ttk.Frame):
                     st = detect_state(Frame(image=img))[0]
             except Exception:  # noqa: BLE001
                 continue
-            if st in ("main_hud", "home_inside", "home_hub"):
+            if st not in ("title", "loading", "unknown"):
+                # 只要不是标题/加载/未知 —— 大世界(main_hud)、家园(home_*)、菜单、邮件…都是「已进游戏」
                 self._log(f"游戏已就绪（{st}）→ 运行任务")
                 try:
                     self.master.after(0, lambda n=name: self._run_task_now(n))
