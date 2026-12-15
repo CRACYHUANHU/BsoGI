@@ -26,8 +26,11 @@ def _key_lparam(vk: int, up: bool) -> int:
       bit16-23 scan code
       bit24    extended key 标志
       bit29    上下文码（Alt 按住时为 1）
-      bit30    前一键状态（=1 表示之前是按下状态）
+      bit30    前一键状态（首次按下必须是 0；重复/抬起为 1）
       bit31    转换状态（=1 表示正在释放）
+
+    之前 keydown 把 bit30 固定写成 1（等于“重复按键”），部分 Unity 输入处理会忽略/误判；
+    首次 keydown 按标准写 0，keyup 写 bit30+bit31。
     """
     scan = api.user32.MapVirtualKeyW(vk, 0) & 0xFF
     lp = 1 | (scan << 16)
@@ -35,8 +38,6 @@ def _key_lparam(vk: int, up: bool) -> int:
         lp |= 1 << 24
     if up:
         lp |= (1 << 30) | (1 << 31)
-    else:
-        lp |= (1 << 30)
     return lp
 
 
@@ -92,6 +93,8 @@ class PostMessageBackend(InputBackend):
         if not self.activation:
             return
         if api.user32.GetForegroundWindow() != self.hwnd:
+            # Unity 后台输入：激活消息 + 焦点消息；不调用 SetForegroundWindow，不抢真实焦点
+            api.user32.PostMessageW(self.hwnd, 0x001C, 1, 0)          # WM_ACTIVATEAPP
             api.user32.PostMessageW(self.hwnd, D.WM_ACTIVATE, 1, 0)
             api.user32.PostMessageW(self.hwnd, D.WM_SETFOCUS, self.hwnd, 0)
 

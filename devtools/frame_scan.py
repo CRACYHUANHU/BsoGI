@@ -42,6 +42,8 @@ def collect_frames(quick: bool = False, max_frames: int | None = None) -> list[s
     cand += curated_paths[:8] + snapshots[:3] + curated_paths[8:]
     # 2) 其余失败快照
     cand += snapshots[3:]
+    # 2.5) 用户实机新截图 logs/real
+    cand += sorted(glob.glob(os.path.join(ROOT, "logs", "real", "*.png")))
     # 3) 其余实测截图
     if quick:
         for pat in ("lead_*.png", "r2_*.png", "r8_*.png", "b_*.png", "g4_*.png", "g5_*.png"):

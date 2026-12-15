@@ -547,7 +547,8 @@ class CommissionActivityTask(Task):
             box = None
             for region in (DIFFICULTY_REGION, (0, 0, 1920, 1080)):
                 items = self._read_text(ctx, region, min_conf=0.3)
-                box = pick_text_box(items, texts, exclude=("I", "III", "IV", "V", "难度 I", "挑战"))
+                # 注意不能把 "I" 当排除词（它是 "II" 的子串，会把 II 也排掉）
+                box = pick_text_box(items, texts, exclude=("III", "IV", "V", "VI", "难度 I", "挑战"))
                 if box is not None:
                     break
             if box is not None:
@@ -557,6 +558,10 @@ class CommissionActivityTask(Task):
             else:
                 ctx.log.warn("[没找到] 难度 %s 按钮（模板 %s / OCR 变体都没命中），取消选择（不盲点）",
                              self.difficulty, DIFFICULTY_TEMPLATE)
+                try:
+                    ctx.snapshot("crisis-difficulty-fail")
+                except Exception:  # noqa: BLE001
+                    pass
                 return False
         else:
             ctx.log.action("选难度 %s（模板 %.2f）", self.difficulty,
@@ -591,12 +596,18 @@ class CommissionActivityTask(Task):
         ctx.click(cx, cy)
         ctx.sleep(self.click_delay)
         ctx.sleep(0.8)
-        # 确认：点完条目后详情页出现「单人挑战」模板
+        # 确认：点完条目后详情页出现「单人挑战」模板 或 OCR「单人挑战」
         ok = self._wait_until(
-            ctx, lambda: self._find_template(ctx, "commission_single", SINGLE_REGION) is not None,
+            ctx,
+            lambda: self._find_template(ctx, "commission_single", SINGLE_REGION) is not None
+            or self._has_text_box(ctx, SINGLE_REGION, ("单人挑战",)) is not None,
             self.open_timeout)
         if not ok:
             ctx.log.warn("[未确认] 点条目「%s」后没看到单人挑战按钮", self.target)
+            try:
+                ctx.snapshot("crisis-single-fail")
+            except Exception:  # noqa: BLE001
+                pass
             return False
         return not ctx.should_stop()
 

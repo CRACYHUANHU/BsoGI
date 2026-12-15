@@ -307,7 +307,9 @@ class InputController:
         if self._backend is None:
             self.start()
         assert self._backend is not None
-        self.ensure_focus()
+        # 只有 SendInput 需要真实前台；postmessage 后台投递绝不抢焦点/移动鼠标
+        if self.backend_name == "sendinput":
+            self.ensure_focus()
         try:
             result = getattr(self._backend, method)(*args, **kwargs)
             self._failures = 0

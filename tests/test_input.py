@@ -61,7 +61,7 @@ check("wParam 高位是键状态", ((wp3 >> 16) & 0xFFFF) == 8, hex(wp3))
 # ── 键盘 lParam ─────────────────────────────────────────────────────────
 down = _key_lparam(0x41, up=False)   # A
 up = _key_lparam(0x41, up=True)
-check("键盘按下 bit30=1", (down >> 30) & 1 == 1, bin(down))
+check("键盘按下（首次）bit30=0", ((down >> 30) & 1) == 0, bin(down))
 check("键盘按下 bit31=0", (down >> 31) & 1 == 0, bin(down))
 check("键盘抬起 bit30=1", (up >> 30) & 1 == 1, bin(up))
 check("键盘抬起 bit31=1", (up >> 31) & 1 == 1, bin(up))

@@ -139,6 +139,14 @@ def match_template(
     """
     img = frame.image
     off_x, off_y = frame.offset
+    # 灰度模板匹配：UI 模板对亮度/颜色压缩更稳（实测 harvest_popup_close 彩色 0.77 拒识，
+    # 灰度 0.94 命中；与离线回放器/模板体检保持同一口径）。保留 mask 支持的灰度转换。
+    if isinstance(img, np.ndarray) and img.ndim == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if isinstance(template, np.ndarray) and template.ndim == 3:
+        template = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+    if isinstance(mask, np.ndarray) and mask.ndim == 3:
+        mask = cv2.cvtColor(mask, cv2.COLOR_BGR2GRAY)
 
     if region is not None:
         rx, ry, rw, rh = region
