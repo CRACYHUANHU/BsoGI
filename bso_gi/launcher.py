@@ -411,6 +411,17 @@ def launch_game(
         pass
     add(f"启动器窗口 0x{hwnd:X}")
     sleeper(0.8)
+    # 抓图前把启动器窗口顶到最前：DXGI 抓的是屏幕像素，被别的窗口盖住会抓到别人的画面
+    # （之前 OCR 读不到「启动游戏」就是因为抓到的是盖在上面的聊天窗口）
+    try:
+        api_obj.try_set_foreground(hwnd)
+        try:
+            api_obj.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0040)
+        except Exception:  # noqa: BLE001
+            pass
+        sleeper(0.6)
+    except Exception:  # noqa: BLE001
+        pass
 
     # 抓一帧启动器 → 找「启动游戏」按钮
     try:
