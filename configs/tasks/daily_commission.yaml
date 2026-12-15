@@ -1,25 +1,14 @@
-# 日常委托（清体力）
-enabled: true
-interval: 1800            # 30 分钟检查一次
-max_runs: 20              # 单次最多刷几轮
-battle_timeout: 300       # 单场战斗最长等多久（秒）
+enabled: false
+interval: 1800
+max_runs: 20
+battle_timeout: 300
 loop_delay: 2.0
-
-entry: menu_btn_commission   # 委托入口按钮模板
-repeat_button: battle_retry  # 结算界面的"再次挑战"
-settle_button: battle_settle # 结算界面的"确认/领取"
-start_button: battle_start   # 战斗准备界面的"开始挑战"
-
-# 关卡按钮模板命名约定：level_slot_1 ~ level_slot_9（按界面上的顺序）
-
-# ── OCR 判体力（可选）──────────────────────────────────────────────────
-# 有 OCR 时优先用它读剩余体力，读不到再退回 energy_insufficient 模板。
-# 区域是客户区坐标 [x, y, w, h]，用 templates/_raw 底图量出来再填。
-# min_stamina: 低于这个值就不再进关
+entry: menu_btn_commission
+repeat_button: battle_retry
+settle_button: battle_settle
+start_button: battle_start
 ocr:
   enabled: true
-  stamina_region: null      # 例: [60, 40, 160, 40]
+  stamina_region: null
   min_stamina: 20
-  # 体力不足提示出现的区域
-  tip_region: null          # 例: [600, 400, 400, 80]
-
+  tip_region: null
