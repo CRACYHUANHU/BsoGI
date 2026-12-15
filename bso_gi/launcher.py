@@ -384,7 +384,8 @@ def launch_game(
     _existing = 0
     for _h in api_obj.enum_windows(visible_only=False):
         _t = api_obj.get_window_text(_h)
-        if any(k in str(_t or "") for k in LAUNCHER_TITLE_KEYWORDS):
+        _ts = str(_t or "")
+        if any(k in _ts for k in LAUNCHER_TITLE_KEYWORDS) and "BsoGI" not in _ts and "助手" not in _ts:
             _r = api_obj.get_client_rect(_h)
             if getattr(_r, "width", 0) > 500:
                 _existing = int(_h)
@@ -402,7 +403,8 @@ def launch_game(
     while True:
         for h in api_obj.enum_windows(visible_only=False):
             t = api_obj.get_window_text(h)
-            if any(k in str(t or "") for k in LAUNCHER_TITLE_KEYWORDS):
+            _ts2 = str(t or "")
+            if any(k in _ts2 for k in LAUNCHER_TITLE_KEYWORDS) and "BsoGI" not in _ts2 and "助手" not in _ts2:
                 r = api_obj.get_client_rect(h)
                 if getattr(r, "width", 0) > 500:
                     hwnd = int(h)
