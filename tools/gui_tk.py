@@ -3071,8 +3071,6 @@ class AppFrame(ttk.Frame):
         title = tk.Label(title_row, text=cls.label, bg=CARD, fg=TEXT,
                          font=(FONT, 11, 'bold'), anchor='w')
         title.pack(side='left')
-        tk.Label(title_row, text=name, bg=CARD, fg=DIM, font=(FONT, 8)).pack(
-            side='left', padx=(8, 0))
         desc = tk.Label(mid, text=cls.description, bg=CARD, fg=DIM, font=(FONT, 9),
                         anchor='w')
         desc.pack(fill='x', pady=(1, 0))
