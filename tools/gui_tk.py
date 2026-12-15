@@ -63,6 +63,58 @@ DEFAULT_PIPELINE_ORDER = ("open_game", "self_check", "claim_rewards", "daily_com
 #: 内部 / 示例任务，不进默认一条龙（用户仍可在「+ 添加任务」里手动加）
 INTERNAL_TASKS = ("bridge", "example")
 
+#: 一条龙 v2「完成后动作」：值 → 下拉显示名（"" 留空 / stop / wait）
+DRAGON_AFTER_ACTION_LABELS: dict[str, str] = {
+    "": "留空（不做额外动作）",
+    "stop": "stop（停常驻 / 清空）",
+    "wait": "wait（等当前任务结束）",
+}
+#: 一条龙 v2「失败策略」：值 → 下拉显示名（continue / stop）
+DRAGON_ON_FAILURE_LABELS: dict[str, str] = {
+    "continue": "continue（失败继续）",
+    "stop": "stop（失败即停）",
+}
+
+
+def dragon_after_action_label(value: Any) -> str:
+    v = str(value or "").strip().lower()
+    return DRAGON_AFTER_ACTION_LABELS.get(v, DRAGON_AFTER_ACTION_LABELS[""])
+
+
+def dragon_after_action_value(label: Any) -> str:
+    s = str(label or "").strip()
+    if s in DRAGON_AFTER_ACTION_LABELS:
+        return s
+    for key, text in DRAGON_AFTER_ACTION_LABELS.items():
+        if text == s:
+            return key
+    low = s.lower()
+    if low.startswith("stop"):
+        return "stop"
+    if low.startswith("wait"):
+        return "wait"
+    return ""
+
+
+def dragon_on_failure_label(value: Any) -> str:
+    v = str(value or "continue").strip().lower()
+    return DRAGON_ON_FAILURE_LABELS.get(v, DRAGON_ON_FAILURE_LABELS["continue"])
+
+
+def dragon_on_failure_value(label: Any) -> str:
+    s = str(label or "").strip()
+    if s in DRAGON_ON_FAILURE_LABELS:
+        return s
+    for key, text in DRAGON_ON_FAILURE_LABELS.items():
+        if text == s:
+            return key
+    low = s.lower()
+    if low.startswith("stop"):
+        return "stop"
+    if low.startswith("continue"):
+        return "continue"
+    return "continue"
+
 _REGISTRY_CACHE: Optional[dict[str, Any]] = None
 
 
@@ -737,173 +789,25 @@ class AppFrame(ttk.Frame):
 
     # ── 命令通道动作实现 ────────────────────────────────────────────
     def _cmd_launch_game(self, args: dict) -> dict:
-        """拉起启动器 → 点「启动游戏」→ 等游戏窗口。"""
-        import subprocess
-        import time as _t
+        """拉起启动器 → 点「启动游戏」→ 等游戏窗口 → 点「开始旅程」。
 
-        from bso_gi.win32 import api
-        from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
+        核心实现在 ``bso_gi.launcher.launch_game``（steps 文本格式与旧实现一致）；
+        这里只做参数转交，保留 OSError（如 740 需提权）给调用方处理。
+        """
+        from bso_gi.launcher import launch_game
 
-        api.set_process_dpi_aware()
-        # 启动器路径解析：GUI 传入的 path（根目录或 launcher.exe）/ server（官服 / B服）
-        from bso_gi.servers import (default_launcher, get_server,
-                                    resolve_launcher, server_for_path,
-                                    server_launcher)
-        raw = args.get("path") or args.get("launcher")
-        launcher = None
-        if raw:
-            launcher = resolve_launcher(raw)
-        if not launcher:
-            srv = get_server(args.get("server")) or server_for_path(raw) or None
-            launcher = server_launcher(srv) if srv else None
-        if not launcher:
-            launcher = default_launcher()
-        if not launcher:
-            # 最后兜底：老配置 configs/tasks/open_game.yaml
+        kwargs = {}
+        if args.get("timeout") is not None:
             try:
-                import yaml
-
-                p = os.path.join(ROOT, "configs", "tasks", "open_game.yaml")
-                if os.path.exists(p):
-                    with open(p, encoding="utf-8") as f:
-                        c = yaml.safe_load(f) or {}
-                    launcher = resolve_launcher(c.get("root")) or c.get("launcher")
-            except Exception:  # noqa: BLE001
+                kwargs["timeout"] = float(args.get("timeout"))
+            except (TypeError, ValueError):
                 pass
-
-        out: dict = {"steps": []}
-
-        w = find_game_window(AZUR_PROMILIA)
-        if w:
-            out["steps"].append("游戏窗口已存在")
-            return {"ok": True, **out}
-
-        if not os.path.exists(launcher):
-            return {"ok": False, "error": f"启动器不存在: {launcher}"}
-
-        out["steps"].append(f"启动 {launcher}")
-        # CREATE_NO_WINDOW：别弹黑色控制台框（启动器是 GUI 程序，本身不依赖控制台）
-        _flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen([launcher], cwd=os.path.dirname(launcher),
-                         creationflags=_flags)
-        _t.sleep(0.5)
-
-        # 找启动器窗口
-        # 启动器 Electron 的主窗口可能处于隐藏状态（只露一个 160x28 的小窗），
-        # 所以这里要枚举**所有**窗口（含隐藏），把宽度 > 500 的主窗口找出来并显示出来
-        hwnd = 0
-        for _ in range(20):
-            for h in api.enum_windows(visible_only=False):
-                t = api.get_window_text(h)
-                if "蓝色星原" in t or "AzurPromilia" in t:
-                    r = api.get_client_rect(h)
-                    if r.width > 500:
-                        hwnd = int(h)
-                        break
-            if hwnd:
-                break
-            _t.sleep(1.0)
-        if not hwnd:
-            return {"ok": False, "error": "等不到启动器窗口", **out}
-        # 如果主窗口隐藏着，先把它显示出来（否则截图/点击都落空）
-        try:
-            if not api.user32.IsWindowVisible(hwnd):
-                api.user32.ShowWindow(hwnd, 5)   # SW_SHOW
-                _t.sleep(0.6)
-                out["steps"].append("启动器主窗口原本隐藏，已显示")
-        except Exception:  # noqa: BLE001
-            pass
-        out["steps"].append(f"启动器窗口 0x{hwnd:X}")
-        _t.sleep(0.8)
-
-        # 用蓝色块找「启动游戏」按钮
-        import cv2
-
-        from bso_gi.capture import ScreenCapture
-
-        with ScreenCapture(hwnd) as cap:
-            f = cap.grab()
-            img = f.image
-        # 先 OCR 找「启动游戏」文字（新版 1.0.0 启动器是圆角大按钮，蓝色块匹配不到）
-        cx = cy = None
-        try:
-            from bso_gi.vision.ocr import Ocr
-            from bso_gi.capture.frame import Frame as _Frame
-            for _r in Ocr().read(_Frame(image=img)):
-                if "启动游戏" in getattr(_r, "text", ""):
-                    _b = _r.box
-                    cx, cy = _b[0] + _b[2] // 2, _b[1] + _b[3] // 2
-                    out["steps"].append(f"OCR 找到「启动游戏」按钮 ({cx},{cy})")
-                    break
-        except Exception:  # noqa: BLE001
-            pass
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, (95, 120, 150), (115, 255, 255))
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-        H, W = img.shape[:2]
-        best, best_area = None, 0
-        for c in contours:
-            x, y, w_, h_ = cv2.boundingRect(c)
-            if w_ > W * 0.08 and w_ > h_ * 1.5 and y > H * 0.6 and w_ * h_ > best_area:
-                best, best_area = (x, y, w_, h_), w_ * h_
-        if cx is not None:
-            pass  # 已由 OCR 定位
-        elif best:
-            x, y, w_, h_ = best
-            cx, cy = x + w_ // 2, y + h_ // 2
-            out["steps"].append(f"按钮 ({cx},{cy})")
-        else:
-            cx, cy = 1285, 864
-            out["steps"].append("按钮用经验坐标 (1285,864)")
-
-        from bso_gi.input import InputController
-
-        # 用窗口消息点击（postmessage）——不移动/不抢真实鼠标；不行才退回 sendinput
-        clicked = False
-        try:
-            with InputController(hwnd, backend="postmessage") as ctrl:
-                ctrl.click(cx, cy)
-            clicked = True
-        except Exception:  # noqa: BLE001
-            clicked = False
-        if not clicked:
-            api.try_set_foreground(hwnd)
-            _t.sleep(0.5)
-            with InputController(hwnd, backend="sendinput") as ctrl:
-                ctrl.move_to(cx, cy)
-                _t.sleep(0.3)
-                ctrl.click(cx, cy)
-        out["steps"].append(f"点了 ({cx},{cy})")
-
-        # 等游戏窗口（0.5s 轮询）
-        for _ in range(240):
-            _t.sleep(0.5)
-            w = find_game_window(AZUR_PROMILIA)
-            if w:
-                out["steps"].append(f"游戏窗口就绪 0x{w.hwnd:X} {w.client_size}")
-                # 游戏会停在标题画面「开始旅程」——点它，直接进游戏（可在启动页关掉「自动进入游戏」）
-                if not args.get("auto_enter", True):
-                    out["steps"].append("已关闭「自动进入游戏」，跳过点「开始旅程」")
-                    return {"ok": True, **out}
-                try:
-                    # 标题画面出来需要时间：OCR 没找到就重试，直到点到或超时
-                    ok_click = False
-                    for _i in range(60):
-                        r2 = subprocess.run(
-                            [sys.executable, os.path.join(ROOT, "tools", "click_start_journey.py")],
-                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=60,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                        if r2.returncode == 0:
-                            ok_click = True
-                            break
-                        _t.sleep(1.5)
-                    out["steps"].append("已点「开始旅程」" if ok_click else "点「开始旅程」超时")
-                except Exception as e:  # noqa: BLE001
-                    out["steps"].append(f"点「开始旅程」异常: {e}")
-                return {"ok": True, **out}
-        return {"ok": False, "error": "等不到游戏窗口", **out}
+        return launch_game(
+            args.get("path") or args.get("launcher"),
+            args.get("server"),
+            auto_enter=bool(args.get("auto_enter", True)),
+            **kwargs,
+        )
 
     def _cmd_shot(self, hwnd, out_path: str) -> bool:
         from bso_gi.capture import ScreenCapture
@@ -2109,6 +2013,26 @@ class AppFrame(ttk.Frame):
                          ('新建', self._dragon_new_clicked)):
             self._btn(rhead, text=text, command=fn, bg=CARD2, fg=TEXT, hover='#e6e9f0',
                       active=BLUE, radius=10, padx=9, pady=5).pack(side='right', padx=(4, 0))
+        # 一条龙 v2 的两个选项下拉（直接写 onedragon.yaml 的 after_action / on_failure）
+        ropt = tk.Frame(right, bg=CARD); ropt.pack(fill='x', padx=12, pady=(0, 6))
+        tk.Label(ropt, text='完成后动作', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_dragon_after_action = tk.StringVar(
+            value=dragon_after_action_label(''))
+        self.cb_dragon_after_action = ttk.Combobox(
+            ropt, textvariable=self.var_dragon_after_action, state='readonly', width=20,
+            values=list(DRAGON_AFTER_ACTION_LABELS.values()))
+        self.cb_dragon_after_action.pack(side='left', padx=(6, 14))
+        self.cb_dragon_after_action.bind('<<ComboboxSelected>>',
+                                         self._on_dragon_option_change)
+        tk.Label(ropt, text='失败策略', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_dragon_on_failure = tk.StringVar(
+            value=dragon_on_failure_label('continue'))
+        self.cb_dragon_on_failure = ttk.Combobox(
+            ropt, textvariable=self.var_dragon_on_failure, state='readonly', width=16,
+            values=list(DRAGON_ON_FAILURE_LABELS.values()))
+        self.cb_dragon_on_failure.pack(side='left', padx=(6, 14))
+        self.cb_dragon_on_failure.bind('<<ComboboxSelected>>',
+                                       self._on_dragon_option_change)
         self._pipeline_cards_canvas, self._pipeline_cards_frame = self._scroll_area(right)
 
         try:
@@ -2335,6 +2259,8 @@ class AppFrame(ttk.Frame):
     def _rebuild_pipeline_cards(self):
         if not hasattr(self, '_pipeline_cards_frame'):
             return
+        # 两个 v2 下拉跟着当前配置回填（切换配置 / 新建 / 删除后都走这里）
+        self._sync_dragon_option_vars()
         for w in self._pipeline_cards_frame.winfo_children():
             w.destroy()
         self._pipeline_cards = {}
@@ -2485,6 +2411,52 @@ class AppFrame(ttk.Frame):
         self._refresh_pipeline_all()
         self._log(f'一条龙：已删除配置「{old}」')
         return True
+
+    # ── 一条龙 v2 选项：完成后动作 / 失败策略（直接写 onedragon.yaml）────────────
+    def _sync_dragon_option_vars(self):
+        """把当前配置的 after_action / on_failure 回填到两个下拉（读回显示当前值）。"""
+        try:
+            cfg = self._pipe_cfg()
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            if hasattr(self, 'var_dragon_after_action'):
+                self.var_dragon_after_action.set(
+                    dragon_after_action_label(cfg.get('after_action', '')))
+            if hasattr(self, 'var_dragon_on_failure'):
+                self.var_dragon_on_failure.set(
+                    dragon_on_failure_label(cfg.get('on_failure', 'continue')))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_dragon_option_change(self, _event=None):
+        """两个下拉改了 → 写进当前配置的 after_action / on_failure 并原子保存；下次 ▶ 运行 生效。"""
+        cfg = self._pipe_cfg()
+        after_action = dragon_after_action_value(
+            self.var_dragon_after_action.get()
+            if hasattr(self, 'var_dragon_after_action') else '')
+        on_failure = dragon_on_failure_value(
+            self.var_dragon_on_failure.get()
+            if hasattr(self, 'var_dragon_on_failure') else 'continue')
+        cfg['after_action'] = after_action
+        cfg['on_failure'] = on_failure
+        try:
+            self._save_dragon()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存 onedragon.yaml 失败: {e}')
+            return False
+        self._log(f'一条龙选项：完成后动作={after_action or "留空"}，失败策略={on_failure}')
+        return True
+
+    def _set_dragon_after_action(self, value):
+        """编程 / 测试入口：设置「完成后动作」（'' / 'stop' / 'wait'）并写回文件。"""
+        self.var_dragon_after_action.set(dragon_after_action_label(value))
+        return self._on_dragon_option_change()
+
+    def _set_dragon_on_failure(self, value):
+        """编程 / 测试入口：设置「失败策略」（'continue' / 'stop'）并写回文件。"""
+        self.var_dragon_on_failure.set(dragon_on_failure_label(value))
+        return self._on_dragon_option_change()
 
     def _on_dragon_config_change(self, _event=None):
         name = self.var_dragon_cfg.get()

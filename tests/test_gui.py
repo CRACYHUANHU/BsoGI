@@ -411,6 +411,80 @@ check("normalize_onedragon：顶层旧简式迁成 v2 的「默认配置」",
       and _od_short["configs"]["默认配置"]["params"] == {}, str(_od_short))
 shutil.rmtree(_tmp_mig, ignore_errors=True)
 
+# ── 一条龙 v2 选项下拉：完成后动作 / 失败策略（写回 onedragon.yaml + 读回显示）──
+check("一条龙右栏有 完成后动作 / 失败策略 两个下拉",
+      all(hasattr(app2, _a) for _a in (
+          "var_dragon_after_action", "cb_dragon_after_action",
+          "var_dragon_on_failure", "cb_dragon_on_failure")))
+_af_vals = tuple(app2.cb_dragon_after_action.cget("values"))
+_fs_vals = tuple(app2.cb_dragon_on_failure.cget("values"))
+check("下拉选项：完成后动作=留空/stop/wait；失败策略=continue/stop",
+      len(_af_vals) == 3 and any("留空" in v for v in _af_vals)
+      and any(v.startswith("stop") for v in _af_vals)
+      and any(v.startswith("wait") for v in _af_vals)
+      and len(_fs_vals) == 2 and any(v.startswith("continue") for v in _fs_vals)
+      and any(v.startswith("stop") for v in _fs_vals),
+      f"{_af_vals} / {_fs_vals}")
+check("默认显示：完成后动作=留空、失败策略=continue",
+      "留空" in app2.var_dragon_after_action.get()
+      and "continue" in app2.var_dragon_on_failure.get(),
+      f"{app2.var_dragon_after_action.get()} / {app2.var_dragon_on_failure.get()}")
+_ok_af = app2._set_dragon_after_action("stop")
+_ok_fs = app2._set_dragon_on_failure("stop")
+_d_opt = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("两个下拉改成 stop/stop → 写回 onedragon.yaml 的 after_action / on_failure",
+      _ok_af and _ok_fs
+      and _d_opt["configs"]["默认配置"].get("after_action") == "stop"
+      and _d_opt["configs"]["默认配置"].get("on_failure") == "stop",
+      str(_d_opt["configs"]["默认配置"]))
+app2._refresh_pipeline_all()
+check("刷新后下拉回填当前值（stop / stop）",
+      "stop" in app2.var_dragon_after_action.get()
+      and "stop" in app2.var_dragon_on_failure.get(),
+      f"{app2.var_dragon_after_action.get()} / {app2.var_dragon_on_failure.get()}")
+check("改下拉后立即可被 load_onedragon 读回",
+      gui_tk.load_onedragon(tmp_cfg)["configs"]["默认配置"]["after_action"] == "stop"
+      and gui_tk.load_onedragon(tmp_cfg)["configs"]["默认配置"]["on_failure"] == "stop")
+app2._set_dragon_after_action("wait")
+_d_opt2 = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("完成后动作改成 wait 写回", _d_opt2["configs"]["默认配置"].get("after_action") == "wait")
+app2._set_dragon_after_action("")
+app2._set_dragon_on_failure("continue")
+_d_opt3 = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("改回 留空 / continue 写回（空串 / continue）",
+      _d_opt3["configs"]["默认配置"].get("after_action") == ""
+      and _d_opt3["configs"]["默认配置"].get("on_failure") == "continue",
+      str(_d_opt3["configs"]["默认配置"]))
+
+# 新建一套配置 → 改选项 → 切回再切走：下拉跟着各配置回填，互不串写
+_ok_newopt = app2._dragon_new("选项验证")
+_ok_af2 = app2._set_dragon_after_action("wait")
+_ok_fs2 = app2._set_dragon_on_failure("stop")
+app2.var_dragon_cfg.set("默认配置")
+app2._on_dragon_config_change()
+check("切换配置后下拉回填该配置的值（默认配置=留空/continue）",
+      app2._pipeline_cfg == "默认配置"
+      and "留空" in app2.var_dragon_after_action.get()
+      and "continue" in app2.var_dragon_on_failure.get(),
+      f"{app2.var_dragon_after_action.get()} / {app2.var_dragon_on_failure.get()}")
+app2.var_dragon_cfg.set("选项验证")
+app2._on_dragon_config_change()
+check("切回「选项验证」：下拉显示 wait / stop",
+      _ok_newopt and _ok_af2 and _ok_fs2
+      and "wait" in app2.var_dragon_after_action.get()
+      and "stop" in app2.var_dragon_on_failure.get(),
+      f"{app2.var_dragon_after_action.get()} / {app2.var_dragon_on_failure.get()}")
+_d_opt4 = yaml.safe_load(open(_dragon_file, encoding="utf-8"))
+check("切换配置不改写各自的选项（值在 onedragon.yaml 里分开保存）",
+      _d_opt4["configs"]["选项验证"]["after_action"] == "wait"
+      and _d_opt4["configs"]["选项验证"]["on_failure"] == "stop"
+      and _d_opt4["configs"]["默认配置"]["after_action"] == ""
+      and _d_opt4["configs"]["默认配置"]["on_failure"] == "continue",
+      str({k: (v.get("after_action"), v.get("on_failure"))
+           for k, v in _d_opt4["configs"].items()}))
+_ok_delopt = app2._dragon_delete()
+check("清理「选项验证」配置并回到默认配置", _ok_delopt and app2._pipeline_cfg == "默认配置")
+
 # ── 任务参数写回 configs/tasks/<name>.yaml ────────────────────────────
 app2._apply_task_params("home_base", {"feed_enabled": True, "load_timeout": 90})
 _hb = yaml.safe_load(open(os.path.join(tmp_cfg, "tasks", "home_base.yaml"), encoding="utf-8"))
