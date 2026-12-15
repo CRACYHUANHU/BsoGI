@@ -506,6 +506,27 @@ class CommissionActivityTask(Task):
                 ctx.sleep(self.poll_interval)
         return self._wait_until(ctx, lambda: self._at_crisis_list(ctx), self.open_timeout)
 
+    @staticmethod
+    def difficulty_selected_color(image, cx: int, cy: int) -> bool:
+        """难度按钮选中态颜色：高亮（亮/高饱和）占比明显高于暗态；用于点后复核。"""
+        if image is None:
+            return False
+        try:
+            h, w = image.shape[:2]
+            import numpy as np
+            sx, sy = w / 1920.0, h / 1080.0
+            x0, x1 = max(0, int((cx - 34) * sx)), min(w, int((cx + 34) * sx))
+            y0, y1 = max(0, int((cy - 26) * sy)), min(h, int((cy + 26) * sy))
+            roi = np.asarray(image[y0:y1, x0:x1]).astype(int)
+            if roi.ndim != 3 or roi.shape[2] < 3 or roi.size == 0:
+                return False
+            mx, mn = roi.max(axis=2), roi.min(axis=2)
+            bright = int((((mx - mn) > 45) & (mx > 120)).sum())
+            ratio = bright / float(roi.shape[0] * roi.shape[1])
+            return ratio >= 0.08
+        except Exception:  # noqa: BLE001
+            return False
+
     def _select_stage(self, ctx: TaskContext) -> bool:
         """选难度 II（模板）→ OCR 找到目标条目 → 点条目 → 确认单人挑战页出现。"""
         m = None
@@ -542,6 +563,17 @@ class CommissionActivityTask(Task):
                            float(getattr(m, "score", 0.0) or 0.0))
         ctx.click_match(m)
         ctx.sleep(self.click_delay)
+        # 难度选中态颜色复核（真实帧）：点完应亮起；仍暗只告警，后面用目标条目 OCR 确认
+        try:
+            frame = ctx.grab_or_none()
+            img = getattr(frame, "image", None) if frame is not None else None
+            if img is not None and getattr(img, "shape", (0, 0))[1] >= 1900:
+                if not self.difficulty_selected_color(img, int(m.center[0]), int(m.center[1])):
+                    ctx.log.warn("[未确认] 点难度 %s 后颜色仍偏暗（选中态颜色检查）", self.difficulty)
+                else:
+                    ctx.log.info("[确认] 难度 %s 选中态高亮（颜色）", self.difficulty)
+        except Exception:  # noqa: BLE001
+            pass
         if not self._ocr_available(ctx):
             ctx.log.warn("没有 OCR，无法定位条目「%s」；按用户要求不盲点固定坐标", self.target)
             return False

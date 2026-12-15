@@ -234,17 +234,56 @@ def milestone_color_points(image: Any) -> list[tuple[str, int, int, str]]:
     region = (max(0, int(rx * sx)), max(0, int(ry * sy)),
               max(1, int(rw * sx)), max(1, int(rh * sy)))
     min_area = max(4, int(24 * sx * sy))
+    # 用与 milestone_box_lit 相同的「高饱和/高亮」判据（bright），v2/f_0 实测
+    # 0.02 占比的两个亮块中心约 (1028,1030)/(1242,1017)，对应 OCR 40/60 盒位置附近；
+    # 灰盒/白底不返回。hsv 模式对这类暖色图标容易漏检，故以 bright 为主。
     matches = find_color(Frame(image=image), {
         "region": region, "name": "milestone_lit",
-        "hsv_min": [0, 60, 110], "hsv_max": [180, 255, 255],
-        "min_ratio": 0.0002, "min_area": min_area, "max_results": 8,
+        "rgb_mode": "bright",
+        "min_ratio": 0.0002, "min_area": min_area, "max_results": 10,
     })
+    # 去掉过小噪点（缩放到 1920 后宽度 < 40 的碎块；真实录屏亮盒连通域宽约 168-212）
+    matches = [m for m in matches if (m.w / sx) >= 40 or (m.h / sy) >= 40]
     out: list[tuple[str, int, int, str]] = []
     for i, m in enumerate(matches, 1):
         cx = int(round(m.center[0] / sx))
         cy = int(round(m.center[1] / sy))
         out.append((f"色{i}", cx, cy, f"color {m.score:.3f}"))
     return out
+
+
+def claim_button_claimed_color(image: Any, cx: int, cy: int) -> bool:
+    """领取按钮颜色判定「已领取」：灰底（低饱和）+ 绿勾（绿色像素占比）双信号。
+
+    与 OCR「已领取」互相独立，任一命中都跳过不点。无图/图太小返回 False。
+    """
+    if image is None:
+        return False
+    try:
+        h, w = image.shape[:2]
+    except Exception:  # noqa: BLE001
+        return False
+    if w < 100 or h < 100:
+        return False
+    sx, sy = w / 1920.0, h / 1080.0
+    x0, x1 = int((cx - 72) * sx), int((cx + 72) * sx)
+    y0, y1 = int((cy - 26) * sy), int((cy + 26) * sy)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(w, max(x0 + 1, x1)), min(h, max(y0 + 1, y1))
+    try:
+        import numpy as np
+        roi = np.asarray(image[y0:y1, x0:x1]).astype(int)
+        if roi.ndim != 3 or roi.shape[2] < 3:
+            return False
+        b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+        total = max(1, roi.shape[0] * roi.shape[1])
+        green = int(((g > r + 20) & (g > b + 10) & (g > 90)).sum()) / total
+        mx = roi.max(axis=2)
+        mn = roi.min(axis=2)
+        gray = int((((mx - mn) < 25) & (mx > 70) & (mx < 225)).sum()) / total
+        return green >= 0.008 or gray >= 0.55
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def pick_claim_match(matches: Iterable[Any]) -> Optional[Any]:
@@ -438,6 +477,11 @@ class ActivityDailyTask(Task):
             ctx.sleep(self.confirm_wait)
             if near_claimed_y(y, self._claimed_ys(ctx)):
                 return True
+            img = self._grab_image(ctx)
+            if img is not None and claim_button_claimed_color(img, x, y):
+                ctx.log.info("活跃[%s] 领取后颜色判定已领取（灰底/绿勾），确认 (%d,%d)",
+                             label, x, y)
+                return True
             matches = self._find_all(ctx, "activity_claim", region=CLAIM_REGION)
             still = any(
                 abs(int(getattr(m, "center", (0, 0))[0]) - int(x)) <= CLAIM_SAME_TOL
@@ -479,10 +523,15 @@ class ActivityDailyTask(Task):
                 claimed_ys = self._claimed_ys(ctx)
                 matches = self._find_all(ctx, "activity_claim", region=CLAIM_REGION)
                 # 已领取（灰底 + 绿色✓ +「已领取」）的行一律跳过，绝不重复点
+                claim_img = self._grab_image(ctx)
                 fresh = []
                 for m in matches:
                     mx, my = int(getattr(m, "center", (0, 0))[0]), int(getattr(m, "center", (0, 0))[1])
                     if near_claimed_y(my, claimed_ys):
+                        continue
+                    if claim_img is not None and claim_button_claimed_color(claim_img, mx, my):
+                        ctx.log.info("活跃[%s] 领取按钮 (%d,%d) 颜色判定已领取（灰底/绿勾），跳过",
+                                     label, mx, my)
                         continue
                     if same_point(mx, my, tried):
                         continue

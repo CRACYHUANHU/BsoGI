@@ -776,6 +776,27 @@ try:
         check("真实帧(v2/f_0)颜色识别能给出亮块候选（多结果）",
               bool(_lit) and len(_cpts) >= 1,
               f"lit={_lit} color_pts={_cpts[:3]}")
+        _near_lit = all(any(abs(c[1] - x) <= 45 and abs(c[2] - y) <= 45 for c in _cpts)
+                        for label in _lit
+                        for x, y in [{"20": (800, 1015), "40": (1016, 1015),
+                                      "60": (1234, 1015), "80": (1439, 1015),
+                                      "100": (1637, 1015)}[label]])
+        check("真实帧(v2/f_0)亮块候选与 OCR 40/60 盒位置对齐（≈±45px）",
+              bool(_lit) and _near_lit, f"lit={_lit} color_pts={_cpts[:4]}")
+    # 颜色双保险/难度选中态辅助函数
+    from bso_gi.tasks.builtin.activity_daily import claim_button_claimed_color
+    from bso_gi.tasks.builtin.commission_activity import CommissionActivityTask
+    _gray = np.full((120, 240, 3), 150, dtype=np.uint8)
+    _gray[50:70, 100:140] = (60, 220, 60)   # 绿勾
+    check("已领取行颜色双保险：灰底+绿勾命中，白底不命中",
+          claim_button_claimed_color(_gray, 120, 60)
+          and not claim_button_claimed_color(np.full((120, 240, 3), 255, dtype=np.uint8), 120, 60))
+    _dark = np.zeros((120, 240, 3), dtype=np.uint8)
+    _litimg = np.zeros((120, 240, 3), dtype=np.uint8)
+    _litimg[30:90, 80:160] = (80, 200, 240)
+    check("难度选中态颜色：高亮块判定选中，暗块判定未选中",
+          CommissionActivityTask.difficulty_selected_color(_litimg, 960, 540)
+          and not CommissionActivityTask.difficulty_selected_color(_dark, 960, 540))
 except Exception as _e:  # noqa: BLE001
     check("真实帧颜色回放检查", False, str(_e))
 
