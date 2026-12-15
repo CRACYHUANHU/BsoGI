@@ -808,15 +808,23 @@ def _task_name(name: str) -> str:
     return name
 
 
-def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
-    """递归合并：override 优先；两边都是映射时逐键合并。返回新 dict，不改入参。"""
+def deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    """递归合并两份参数：``override`` 优先；两边都是映射时逐键合并。
+
+    返回值是新 dict（deepcopy），不修改入参。列表 / 标量直接整体替换。
+    导出给一条龙配置（``onedragon.resolve_plan`` 合并任务参数）等复用。
+    """
     out: dict[str, Any] = copy.deepcopy(dict(base)) if isinstance(base, Mapping) else {}
     for key, value in override.items():
         if key in out and isinstance(out[key], Mapping) and isinstance(value, Mapping):
-            out[key] = _deep_merge(out[key], value)
+            out[key] = deep_merge(out[key], value)
         else:
             out[key] = copy.deepcopy(value)
     return out
+
+
+# 兼容旧名（内部/老代码可能还在用）
+_deep_merge = deep_merge
 
 
 def load_task_config(name: str, defaults: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
@@ -848,7 +856,7 @@ def load_task_config(name: str, defaults: Optional[Mapping[str, Any]] = None) ->
     if not isinstance(data, Mapping):
         log.warning("任务配置 %s 顶层不是映射（%s），按默认值处理", name, type(data).__name__)
         return base
-    return _deep_merge(base, data)
+    return deep_merge(base, data)
 
 
 def _validate_task_data(data: Any, label: str) -> None:
