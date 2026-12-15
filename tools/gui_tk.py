@@ -3074,9 +3074,8 @@ class AppFrame(ttk.Frame):
                          font=(FONT, 11, 'bold'), anchor='w')
         title.pack(side='left')
         desc = tk.Label(mid, text=cls.description, bg=CARD, fg=DIM, font=(FONT, 9),
-                        anchor='w')
+                        anchor='w', justify='left', wraplength=430)
         desc.pack(fill='x', pady=(1, 0))
-
         right = tk.Frame(top, bg=CARD); right.pack(side='right')
         enabled = self._task_enabled_from_cfg(name, cls)
         var = tk.BooleanVar(value=enabled)

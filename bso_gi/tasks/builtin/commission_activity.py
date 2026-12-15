@@ -161,8 +161,7 @@ def battle_auto_green(image: Any) -> str:
 class CommissionActivityTask(Task):
     name = "commission_activity"
     label = "活跃一条线（委托+对决+活跃）"
-    description = ("复现两段录屏并接 F5 领奖：危机讨伐（被阻截的路线/自动战斗/不领取结算/战斗统计/返回）"
-                   "→ 再进委托 → 奇波对决（多人对决/练习赛/匹配/PvP/退出）→ F5 活跃页逐项领取日常/周常 + 宝箱")
+    description = "危机讨伐 → 奇波对决 → F5 活跃领取（日常/周常 + 宝箱）"
     default_interval = 6 * 3600
     default_enabled = True
 
