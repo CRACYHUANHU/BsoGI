@@ -1145,14 +1145,12 @@ class CommissionActivityTask(Task):
 
     def _run_crisis_phase(self, ctx: TaskContext) -> tuple[bool, str]:
         if not self._enter_crisis(ctx):
-            self._back_main(ctx)
             return False, "进不去危机讨伐（星协集会 → 危机讨伐 卡片）"
         if ctx.should_stop():
             return False, "被中断"
         if not self._select_stage(ctx):
             if ctx.should_stop():
                 return False, "被中断"
-            self._back_main(ctx)
             return False, f"没选到危机讨伐条目「{self.target}」（需要 OCR 找到该行）"
         if ctx.should_stop():
             return False, "被中断"
@@ -1168,7 +1166,6 @@ class CommissionActivityTask(Task):
                 self.open_timeout):
             if ctx.should_stop():
                 return False, "被中断"
-            self._back_main(ctx)
             return False, "点了单人挑战但没进单人挑战页"
         ctx.sleep(0.5)
 
@@ -1184,7 +1181,6 @@ class CommissionActivityTask(Task):
         if not self._wait_settle(ctx):
             if ctx.should_stop():
                 return False, "被中断"
-            self._back_main(ctx)
             return False, (f"战斗/结算超时：{self.battle_timeout:.0f}s 内没等到"
                            "「打开宝箱 / 不领取结算」")
         if ctx.should_stop():
@@ -1196,7 +1192,6 @@ class CommissionActivityTask(Task):
         if not self._wait_stats_and_return(ctx):
             if ctx.should_stop():
                 return False, "被中断"
-            self._back_main(ctx)
             return False, (f"结算页 {self.return_timeout:.0f}s 内没走完"
                            "「战斗统计 → 返回」")
         if ctx.should_stop():
@@ -1221,7 +1216,6 @@ class CommissionActivityTask(Task):
                 pass
             return {"ok": False, "message": "危机讨伐结束但再进委托失败"}
         if not self._pvp_center_env(ctx):
-            self._back_main(ctx)
             return {"ok": False, "message": "进不去奇波对决中心（星协集会 → 奇波对决中心）"}
         return {"ok": True, "message": "已进入奇波对决中心"}
 
@@ -1229,7 +1223,6 @@ class CommissionActivityTask(Task):
         if not self._run_pvp(ctx):
             if ctx.should_stop():
                 return {"ok": False, "message": "被中断"}
-            self._back_main(ctx)
             return {"ok": False,
                     "message": "奇波对决未完成（多人对决 → 练习赛 → 匹配 → PvP → 退出挑战 某一步超时）"}
         self._phase_state["pvp"] = True

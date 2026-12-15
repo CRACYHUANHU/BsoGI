@@ -880,12 +880,11 @@ check("_common.yaml 自动合并：所有流程带 interrupts（家园等级提�
       all(x in _common_ids for x in ("home_level_up", "reward_popup", "monthly_card"))
       and all("reward_popup" in [i.id for i in f.interrupts] for f in all_flows.values()),
       str({k: [i.id for i in v.interrupts] for k, v in all_flows.items()}))
-check("_common.yaml 自动合并：nudge 开启 + blank_point=(960,900)",
-      bool(sample.nudge.get("enabled")) and sample.nudge.get("max_times", 0) >= 1
-      and tuple(sample.blank_point) == (960, 900), f"{sample.nudge} {sample.blank_point}")
+check("_common.yaml 自动合并：不默认乱点/乱 ESC（nudge、fallback 关闭）+ blank_point=(960,900)",
+      (not sample.nudge.get("enabled")) and (not sample.fallback.get("enabled"))
+      and tuple(sample.blank_point) == (960, 900), f"{sample.nudge} {sample.fallback} {sample.blank_point}")
 check("_common 通用兜底不再默认点 popup_close（避免误关页面右上角 X）",
-      bool(sample.fallback.get("enabled")) and not sample.fallback.get("template"),
-      str(sample.fallback))
+      not sample.fallback.get("template"), str(sample.fallback))
 
 print("\nflow：识别结果钩子（Overlay 识别框数据）")
 print("-" * 58)

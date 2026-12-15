@@ -6,14 +6,14 @@
 # - blank_point：blank_click / nudge 用的安全空白点（可改；默认屏幕中下、避开弹窗标题/按钮）。
 blank_point: [960, 900]
 nudge:
-  enabled: true
+  enabled: false
   max_times: 2
   wait: 0.4
 
 # 识别某步目标一直找不到（超过 after 秒）时的兜底轮：先试 popup_close 模板 → 点空白 → 按 ESC，
 # 关掉后重试原目标（最多 max_times 轮）。
 fallback:
-  enabled: true
+  enabled: false
   after: 4.5
   max_times: 3
   esc_max: 2
