@@ -326,6 +326,12 @@ class ActivityCtx:
         if not self.ocr.available:
             return []
         r = tuple(region)
+        if r == (0, 0, 1920, 1080):
+            out = []
+            for reg in (TAB_REGION, REWARD_REGION, CLAIM_TEXT_REGION,
+                        MILESTONE_REGION, ACTIVITY_VALUE_REGION):
+                out += self.read_text(reg, min_conf)
+            return out
         if r == TAB_REGION and self.page_open:
             if not self.tab_ocr:
                 return []
@@ -531,6 +537,12 @@ class CommissionCtx:
             return []
         r = tuple(region)
         s = self.state
+        if r == (0, 0, 1920, 1080):
+            out = []
+            for reg in (ca.HUB_TITLE_REGION, ca.BOTTOM_TAB_REGION, ca.CRISIS_TITLE_REGION,
+                        ca.WORLD_REGION, ca.PVP_TABS_REGION):
+                out += self.read_text(reg, min_conf)
+            return out
         if r == ca.HUB_TITLE_REGION and s == "hub":
             return [FakeText("委托", (45, 25, 100, 40))]
         if r == ca.BOTTOM_TAB_REGION and s in ("hub", "region"):

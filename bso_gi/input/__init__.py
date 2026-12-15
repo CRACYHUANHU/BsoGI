@@ -361,7 +361,9 @@ class InputController:
         f0 = grab()
         if f0 is None:
             return False, 0.0
-        px, py = probe_point or (f0.width // 2, max(10, f0.height // 3))
+        # 帧可能带 offset（窗口部分在屏幕外时整屏抓图裁剪）；点击要的是客户区坐标
+        off_x, off_y = getattr(f0, "offset", (0, 0))
+        px, py = probe_point or (int(off_x) + f0.width // 2, int(off_y) + max(10, f0.height // 3))
         try:
             self.click(px, py)
         except Exception as e:  # noqa: BLE001

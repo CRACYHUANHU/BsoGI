@@ -68,6 +68,18 @@ def _send(*inputs: _INPUT) -> None:
         raise InputError(f"SendInput 只投递了 {n}/{len(inputs)} 条：{ctypes.FormatError(err)}")
 
 
+def abs_from_screen(sx: int, sy: int, virtual_rect: tuple[int, int, int, int]) -> tuple[int, int]:
+    """屏幕像素 → SendInput 归一化绝对坐标（0..65535，配合 VIRTUALDESK 覆盖整个虚拟桌面）。
+
+    ``virtual_rect`` = (x, y, w, h)（多显示器时为所有显示器并集，原点可为负）。
+    进程须已 Per-Monitor V2 DPI 感知：此时屏幕坐标与虚拟桌面尺寸同为物理像素。
+    """
+    vx, vy, vw, vh = virtual_rect
+    nx = int(round((sx - vx) * 65535 / max(1, vw - 1)))
+    ny = int(round((sy - vy) * 65535 / max(1, vh - 1)))
+    return max(0, min(65535, nx)), max(0, min(65535, ny))
+
+
 def _mouse_input(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> _INPUT:
     return _INPUT(
         type=D.INPUT_MOUSE,
@@ -164,10 +176,7 @@ class SendInputBackend(InputBackend):
         return x, y, w, h
 
     def _abs_from_screen(self, sx: int, sy: int) -> tuple[int, int]:
-        vx, vy, vw, vh = self._virtual_screen()
-        nx = int(round((sx - vx) * 65535 / max(1, vw - 1)))
-        ny = int(round((sy - vy) * 65535 / max(1, vh - 1)))
-        return max(0, min(65535, nx)), max(0, min(65535, ny))
+        return abs_from_screen(sx, sy, self._virtual_screen())
 
     # ── 鼠标 ────────────────────────────────────────────────────────────
     def move_to(self, x: int, y: int) -> None:

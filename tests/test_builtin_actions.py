@@ -323,8 +323,8 @@ check("claim_rewards._ensure_menu：菜单已开时不按键", ok is True and pr
 
 ctx = FakeCtx()
 res = ClaimRewardsTask({}).run(ctx)
-check("claim_rewards.run（Flow）：打不开 ESC 菜单 → defer，不假 done；按 2 次 escape（VK 27）",
-      presses(ctx) == [("press", 27, 0.03)] * 2
+check("claim_rewards.run（Flow）：打不开 ESC 菜单 → 重试 3 次都失败才 defer（每次 2 次 escape）",
+      presses(ctx) == [("press", 27, 0.03)] * 6
       and res.verb.value == "defer" and "无法打开 ESC 菜单" in res.message,
       f"presses={presses(ctx)} verb={res.verb} msg={res.message}")
 check("claim_rewards.run：没有 hotkey 直调、失败步骤统计为 ×",

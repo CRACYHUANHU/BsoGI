@@ -128,6 +128,7 @@ class App:
             try:
                 self.config = AppConfig.load()
                 self.window = self.locate()
+                self._log_coordinate_env(self.window)
                 # capture / 帧缓冲 / input 的创建抽到 _create_binding（窗口切换重绑也用它）
                 self.capture, self.frames, self.input = self._create_binding(self.window)
                 self._resources_started = True
@@ -156,6 +157,21 @@ class App:
                 capture.stop()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _log_coordinate_env(self, window: WindowInfo) -> None:
+        """把坐标换算依赖的环境写进日志（DPI 感知 / 缩放 / 虚拟桌面 / 客户区）。"""
+        try:
+            from .input.coords import (
+                coordinate_env,
+                coordinate_env_warnings,
+                describe_coordinate_env,
+            )
+            env = coordinate_env(int(window.hwnd))
+            log.info("坐标环境: %s", describe_coordinate_env(env))
+            for w in coordinate_env_warnings(env):
+                log.warning("坐标环境: %s", w)
+        except Exception as e:  # noqa: BLE001
+            log.debug("坐标环境检查失败: %s", e)
 
     def _create_binding(self, window: WindowInfo):
         """按窗口新建 capture / 帧缓冲 / input；失败时清理已建部分再抛出。"""
@@ -305,6 +321,7 @@ class App:
             old_capture, old_frames, old_input = self.capture, self.frames, self.input
             self.capture, self.frames, self.input, self.window = capture, frames, input_, target
             self._stop_binding(old_capture, old_frames, old_input)
+            self._log_coordinate_env(target)
             self._update_contexts()
             log.info("窗口切换%s：0x%X → 0x%X，已重建 capture / 帧缓冲 / input（%s）",
                      f"（{reason}）" if reason else "",

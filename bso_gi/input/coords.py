@@ -9,9 +9,88 @@
 """
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
+from typing import Optional
 
 from ..win32 import api
+
+# GetSystemMetrics 索引（虚拟桌面：多显示器并集）
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+
+try:  # Win10 1607+：查询 DPI 感知（HANDLE 返回值不设 restype 会被截成 int）
+    api.user32.GetThreadDpiAwarenessContext.argtypes = []
+    api.user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    api.user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    api.user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+except AttributeError:  # pragma: no cover
+    pass
+
+_AWARENESS_NAMES = {0: "unaware", 1: "system", 2: "per-monitor"}
+
+
+def dpi_awareness() -> Optional[int]:
+    """当前线程的 DPI 感知等级：0= unaware / 1= system / 2= per-monitor；查不到返回 None。"""
+    try:
+        ctx = api.user32.GetThreadDpiAwarenessContext()
+        if not ctx:
+            return None
+        return int(api.user32.GetAwarenessFromDpiAwarenessContext(ctx))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def virtual_screen_rect() -> tuple[int, int, int, int]:
+    """虚拟桌面 (x, y, w, h)——多显示器时为所有显示器并集，原点可为负。"""
+    u = api.user32
+    return (int(u.GetSystemMetrics(_SM_XVIRTUALSCREEN)), int(u.GetSystemMetrics(_SM_YVIRTUALSCREEN)),
+            int(u.GetSystemMetrics(_SM_CXVIRTUALSCREEN)), int(u.GetSystemMetrics(_SM_CYVIRTUALSCREEN)))
+
+
+def coordinate_env(hwnd: int) -> dict:
+    """坐标换算依赖的环境快照：DPI 感知 / 窗口缩放 / 虚拟桌面 / 客户区原点与尺寸。"""
+    r = api.get_client_rect(hwnd)
+    ox, oy = api.client_to_screen(hwnd, 0, 0)
+    aw = dpi_awareness()
+    return {
+        "awareness": aw,
+        "awareness_name": _AWARENESS_NAMES.get(aw, "unknown") if aw is not None else "unknown",
+        "dpi_scale": float(get_dpi_scale(hwnd)),
+        "virtual_screen": virtual_screen_rect(),
+        "client_origin": (int(ox), int(oy)),
+        "client_size": (int(r.width), int(r.height)),
+    }
+
+
+def describe_coordinate_env(env: dict) -> str:
+    """把 coordinate_env 的结果排成一行日志。"""
+    vx, vy, vw, vh = env.get("virtual_screen", (0, 0, 0, 0))
+    ox, oy = env.get("client_origin", (0, 0))
+    cw, ch = env.get("client_size", (0, 0))
+    return (f"DPI 感知={env.get('awareness_name', '?')} 窗口缩放={float(env.get('dpi_scale', 1.0)):.2f} "
+            f"虚拟桌面=({vx},{vy},{vw}x{vh}) 客户区原点=({ox},{oy}) 客户区={cw}x{ch}")
+
+
+def coordinate_env_warnings(env: dict) -> list[str]:
+    """会让点击坐标偏掉的环境组合：DPI 被虚拟化 / 客户区与 1920x1080 流程坐标不一致。"""
+    out: list[str] = []
+    aw = env.get("awareness")
+    scale = float(env.get("dpi_scale", 1.0) or 1.0)
+    if aw is not None and aw < 2 and abs(scale - 1.0) > 1e-6:
+        out.append(
+            f"进程 DPI 感知为 {env.get('awareness_name')}，窗口所在显示器缩放 {scale:.2f}："
+            "坐标会被 DPI 虚拟化，点击可能偏（需要 Per-Monitor V2 感知）")
+    vw, vh = (env.get("virtual_screen") or (0, 0, 0, 0))[2:4]
+    cw, ch = env.get("client_size", (0, 0))
+    if cw and ch and (cw > vw or ch > vh):
+        out.append(f"客户区 {cw}x{ch} 超过虚拟桌面 {vw}x{vh}：窗口可能部分在屏幕外或被 DPI 虚拟化")
+    if cw and ch and (cw, ch) != (1920, 1080):
+        out.append(f"客户区 {cw}x{ch} 不是 1920x1080：flow 的 region / blank_point 按 1920x1080 写死，"
+                   "可能找不到目标或点到别处")
+    return out
 
 
 def get_dpi_scale(hwnd: int = 0) -> float:
