@@ -159,6 +159,7 @@ class OrderBoardTask(Task):
             return TaskResult.done("订单看板没有「材料不足」的订单", **details)
 
         produced = 0
+        refresh_candidates: list[int] = []   # 没材料、产不了 → 只刷这些卡（能提交的绝不刷）
         for i, sh in enumerate(shorts[: self.max_orders], 1):
             if ctx.should_stop():
                 break
@@ -203,8 +204,10 @@ class OrderBoardTask(Task):
                 mat_ok = self._material_ok(ctx, need)
                 if mat_ok is False:
                     details[key] = f"{tag} → 领 {claimed} 项；基础材料不够（{need} 份），不生产"
+                    refresh_candidates.append(cx)
                 elif mat_ok is None:
                     details[key] = f"{tag} → 领 {claimed} 项；读不到基础材料数量，不生产"
+                    refresh_candidates.append(cx)
                 else:
                     busy = self._queue_busy(ctx)
                     if busy:
@@ -224,9 +227,11 @@ class OrderBoardTask(Task):
                         click_if_found(ctx, "harvest_popup_close", threshold=0.85)
                         ctx.sleep(1.2)
                         ctx.invalidate()
-                        details[key] = f"{tag} → 采集页「收取」✓"
+                        details[key] = f"{tag} → 采集页「收取」✓（自动产出，只能等或刷新）"
+                        refresh_candidates.append(cx)
                     else:
                         details[key] = f"{tag} → 点了收取（没看到收获弹窗）"
+                        refresh_candidates.append(cx)
                 else:
                     details[key] = f"{tag} → 非生产页（只记录，不点）"
             ctx.key(VK_ESC)
@@ -238,27 +243,22 @@ class OrderBoardTask(Task):
 
         # ── 仍「材料不足」→ 点该卡右上角刷新图标（每天共 6 次）─────────
         refreshed = 0
-        if self.refresh_enabled and refreshed < self.refresh_max_per_run:
-            for _ in range(self.refresh_max_per_run):
+        if self.refresh_enabled and refresh_candidates:
+            for card_cx in refresh_candidates[: self.refresh_max_per_run]:
                 if ctx.should_stop():
                     break
                 left = self._refresh_left(ctx)
                 if left <= 0:
                     details["刷新"] = "今日刷新次数已用完（或读不到次数，不冒险刷）"
                     break
-                m = ctx.find("order_refresh_icon", threshold=0.85)
-                if m is None:
-                    break
-                # 只在还有「材料不足」订单时才刷新
-                texts3 = self._read_all(ctx)
-                if not any("材料不足" in getattr(t, "text", "") for t in texts3):
-                    break
-                cx, cy = m.center
-                ctx.click(int(cx), int(cy))
+                # 刷新图标 = 该卡右上角（相对卡片中心 +93, y≈218）
+                ctx.click(int(card_cx) + 93, 218)
                 ctx.sleep(1.5)
                 ctx.invalidate()
                 refreshed += 1
                 details["刷新"] = f"已刷新（剩余 {self._refresh_left(ctx)} 次）"
+        elif self.refresh_enabled:
+            details["刷新"] = "没有需要刷新的订单（能提交/能生产的都保留）"
 
         msg = f"订单看板：提交 {submitted} 单，跳转 {len(shorts)} 张，生产 {produced} 张"
         if refreshed:
