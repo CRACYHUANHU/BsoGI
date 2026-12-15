@@ -94,7 +94,8 @@ def main(argv=None) -> int:
               "tests/test_config_store.py", "tests/test_canvas.py",
               "tests/test_triggers.py", "tests/test_onedragon.py",
               "tests/test_pipeline_v2.py", "tests/test_launcher.py",
-              "tests/test_actions.py", "tests/test_builtin_actions.py"):
+              "tests/test_actions.py", "tests/test_builtin_actions.py",
+              "tests/test_window_binding.py"):
         name = os.path.basename(t)
         checks.append((name, (lambda p=t: run(p))))
 

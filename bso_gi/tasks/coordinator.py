@@ -512,10 +512,26 @@ class TaskCoordinator:
         }
 
     def _ensure_app(self) -> Any:
-        """确保有一个可用的 App 运行环境。窗口消失 → 释放旧 App；窗口出现 → 重建。"""
+        """确保有一个可用的 App 运行环境。
+
+        窗口换了（hwnd 变了）→ 交给 App.ensure_window_binding() 就地重绑 capture/input；
+        窗口消失 → 释放旧 App、等窗口出现后重建（现有逻辑不变）。
+        """
         with self._cond:
             app = self._app
         if app is not None and getattr(app, "resources_started", False):
+            # 窗口变化跟随：App 自己找目标窗口，hwnd 不同就重绑（不重建 App、不重复造逻辑）
+            ensure = getattr(app, "ensure_window_binding", None)
+            if callable(ensure):
+                try:
+                    if ensure():
+                        self._emit(SchedulerEvent(
+                            "window", "",
+                            "游戏窗口已切换，运行环境已重绑到新窗口（capture / input 已重建）",
+                            source="coordinator"))
+                        return app
+                except Exception:  # noqa: BLE001
+                    log.debug("窗口重绑检查失败", exc_info=True)
             try:
                 alive = bool(app.window_alive()) if hasattr(app, "window_alive") else True
             except Exception:  # noqa: BLE001

@@ -4,13 +4,16 @@
 ``bso_gi.actions`` 的语义动作、最终按下的 VK 正确。覆盖：
 
 1. builtin 共用 Actions 缓存（get_actions / set_actions）
-2. 源码里不再硬编码键值（ctx.key(...) / 0x1B / VK_ 常量 / ctx.input.hotkey(...)）
+2. 源码里不再硬编码键值（ctx.key(...) / 0x1B / VK_ 常量 / ctx.input.hotkey(...)），
+   含 common/ui.py 的 back_to_main
 3. home_base：全流程 3 次 escape（VK 27），点击/时序/结果保持不变
 4. claim_rewards：_ensure_menu / 全流程 ESC = escape（VK 27）
 5. menu_roundtrip：开 / 关菜单 = escape（VK 27），含「第一次没开再按一次」分支
 6. order_board：_goto_hub 的 escape（VK 27）；_produce 的 select_all = Ctrl+A（17/65）
-7. 用 set_actions 注入改过键位的 Actions → 任务按新 VK 发键（证明真的走动作表）
-8. 真实 TaskContext + 假 input 的兼容性
+7. common/ui.back_to_main：锚点存在 → 每次 escape（VK 27）+ 0.5s；
+   锚点未采集 → 不按键直接返回 True
+8. 用 set_actions 注入改过键位的 Actions → 任务按新 VK 发键（证明真的走动作表）
+9. 真实 TaskContext + 假 input 的兼容性
 
 用法::
 
@@ -38,6 +41,7 @@ from bso_gi.tasks.builtin.home_base import MENU_HUB, HomeBaseTask  # noqa: E402
 from bso_gi.tasks.builtin.menu_roundtrip import MenuRoundTripTask  # noqa: E402
 from bso_gi.tasks.builtin.order_board import BTN_START, QTY_FIELD, OrderBoardTask  # noqa: E402
 from bso_gi.tasks.builtin.self_check import SelfCheckTask  # noqa: E402
+from bso_gi.tasks.common.ui import back_to_main  # noqa: E402
 
 fails = 0
 
@@ -54,6 +58,11 @@ def check(name, cond, detail=""):
 tmp = _td.tempdir()
 EMPTY_TPL = os.path.join(tmp, "tpl_empty")
 os.makedirs(EMPTY_TPL, exist_ok=True)
+# 放一个假的 hud_minimap.png：让 back_to_main 认为「锚点已采集」，走按 ESC 的回退分支
+TPL_WITH_ANCHOR = os.path.join(tmp, "tpl_anchor")
+os.makedirs(TPL_WITH_ANCHOR, exist_ok=True)
+with open(os.path.join(TPL_WITH_ANCHOR, "hud_minimap.png"), "wb") as _f:
+    _f.write(b"\x89PNG\r\n")
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -253,6 +262,16 @@ check("self_check 键盘探针默认键走 escape 动作（不再写死 0x1B）"
       and 'get_spec("escape").vk' in src("self_check.py")
       and inspect.signature(SelfCheckTask._try_keyboard).parameters["vk"].default is None)
 
+UI_SRC_PATH = os.path.join(ROOT, "bso_gi", "tasks", "common", "ui.py")
+with open(UI_SRC_PATH, "r", encoding="utf-8") as f:
+    ui_text = f.read()
+check("common/ui.py：无 ctx.key( / 0x1B / VK_ 常量 / hotkey( 直调",
+      "ctx.key(" not in ui_text and "0x1B" not in ui_text and "hotkey(" not in ui_text
+      and not re.search(r"\bVK_[A-Z0-9_]+\b", ui_text))
+check("common/ui.py back_to_main：走 get_actions().press(ctx, \"escape\")",
+      'get_actions().press(ctx, "escape")' in ui_text
+      and "from ..builtin import get_actions" in ui_text)
+
 # ════════════════════════════════════════════════════════════════════════
 print()
 print("home_base：全流程 ESC -> escape（VK 27）")
@@ -383,6 +402,32 @@ check("order_board._produce：组合键发不出去（后端不支持 key_down�
 
 # ════════════════════════════════════════════════════════════════════════
 print()
+print("common/ui.back_to_main：ESC -> escape（VK 27）")
+print("-" * 56)
+
+ctx = FakeCtx()
+ctx.template_dir = EMPTY_TPL
+ok = back_to_main(ctx, esc_times=3, anchor="hud_minimap")
+check("back_to_main：锚点未采集 → 跳过、不按键、返回 True",
+      ok is True and presses(ctx) == [], str(presses(ctx)))
+
+ctx = FakeCtx()
+ctx.template_dir = TPL_WITH_ANCHOR
+ok = back_to_main(ctx, esc_times=2, anchor="hud_minimap")
+check("back_to_main：锚点已采集但画面找不到 → 按 2 次 escape（VK 27）、每次后睡 0.5s",
+      ok is False and presses(ctx) == [("press", 27, 0.03)] * 2
+      and ctx.sleeps == [0.5, 0.5], f"{presses(ctx)} {ctx.sleeps}")
+check("back_to_main：没有走 ctx.key / hotkey 直调",
+      all(e[0] != "hotkey" for e in ctx.input.events))
+
+ctx = FakeCtx()
+ctx.template_dir = TPL_WITH_ANCHOR
+ctx._stop = True
+ok = back_to_main(ctx, esc_times=2, anchor="hud_minimap")
+check("back_to_main：已请求停止 → 不按键、返回 False", ok is False and presses(ctx) == [])
+
+# ════════════════════════════════════════════════════════════════════════
+print()
 print("注入改过键位的 Actions：任务按新 VK 发键")
 print("-" * 56)
 
@@ -406,6 +451,12 @@ OrderBoardTask({})._produce(ctx, 7)
 combo = [e for e in ctx.input.events if e[0] in ("down", "up")]
 check("select_all 改成 [17, 66] 后：order_board 按 Ctrl+B",
       combo == [("down", 17), ("down", 66), ("up", 66), ("up", 17)], str(combo))
+
+ctx = FakeCtx()
+ctx.template_dir = TPL_WITH_ANCHOR
+back_to_main(ctx, esc_times=1, anchor="hud_minimap")
+check("escape 改成 VK 99 后：back_to_main 按 99（不是 27）",
+      presses(ctx) == [("press", 99, 0.03)], str(presses(ctx)))
 set_actions(Actions())
 
 # ════════════════════════════════════════════════════════════════════════

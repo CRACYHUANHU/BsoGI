@@ -100,6 +100,9 @@ def back_to_main(ctx: TaskContext, esc_times: int = 3, anchor: str = "main_hud")
     """
     import os
 
+    # 键位不写死：ESC 走动作键位表（configs/actions.yaml 的 escape；延迟导入避免包级循环）
+    from ..builtin import get_actions
+
     anchor_path = os.path.join(ctx.template_dir, f"{anchor}.png")
     if not os.path.exists(anchor_path):
         ctx.log.debug("主界面锚点 %s 未采集，跳过 ESC 回退", anchor)
@@ -115,7 +118,7 @@ def back_to_main(ctx: TaskContext, esc_times: int = 3, anchor: str = "main_hud")
                     return True
             except FileNotFoundError:
                 return True
-        ctx.key(0x1B)  # VK_ESCAPE
+        get_actions().press(ctx, "escape")  # ESC
         ctx.sleep(0.5)
     return False
 
