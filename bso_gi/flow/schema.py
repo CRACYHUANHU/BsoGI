@@ -30,11 +30,18 @@
 ``action`` 支持：
 - ``{type: none}``
 - ``{type: click, template?|ocr?|region?|button?}``（缺省点 recognize 命中的中心）
+- ``{type: blank_click}``（点 ``blank_point`` 指定的安全空白点；用于关无按钮弹窗/轻推）
 - ``{type: key, name: escape}``（走 Actions 动作名）
 - ``{type: type_text, text: "..."}``
 - ``{type: wait, seconds: 1.0}``
 - ``{type: snapshot, name: snap}``
 - ``{type: call, name: callback_name}``（Python 回调；返回 bool/None/TaskResult/dict）
+
+流程级字段：
+- ``interrupts``：意外弹窗/页面中断列表，引擎在等待 recognize / expect 时每轮先检查并处理：
+  ``{when: <recognize>, then: <action>, max_times?: int, log?: str}``（max_times=0 表示不限）
+- ``nudge``：expect 超时前先点空白再重试：``{enabled: bool, max_times: int, wait?: float}``
+- ``blank_point``：blank_click / nudge 用的安全空白点 ``[x, y]``（默认 [960,900]）
 """
 from __future__ import annotations
 
@@ -146,6 +153,57 @@ class Step:
 
 
 @dataclass
+class Interrupt:
+    """意外弹窗/页面中断项：when 命中 → 执行 then（最多 max_times 次），继续等原目标。"""
+
+    when: dict[str, Any] = field(default_factory=lambda: {"type": "always"})
+    then: dict[str, Any] = field(default_factory=lambda: {"type": "none"})
+    max_times: int = 1
+    log: str = ""
+    id: str = ""
+    enabled: bool = True
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Interrupt":
+        if not isinstance(data, Mapping):
+            raise ValueError(f"interrupt 必须是映射：{data!r}")
+        when = data.get("when", data.get("recognize"))
+        if isinstance(when, str):
+            when = _parse_recognize_string(when)
+        if not isinstance(when, Mapping):
+            raise ValueError(f"interrupt 缺少 when：{data!r}")
+        then = data.get("then", data.get("action"))
+        if then is None:
+            then = {"type": "none"}
+        elif isinstance(then, str):
+            then = _parse_action_string(then)
+        if not isinstance(then, Mapping):
+            raise ValueError(f"interrupt 的 then 必须是映射：{then!r}")
+        try:
+            max_times = int(data.get("max_times", 1))
+        except (TypeError, ValueError):
+            max_times = 1
+        return cls(
+            when=dict(when),
+            then=dict(then),
+            max_times=max(0, max_times),
+            log=str(data.get("log") or ""),
+            id=str(data.get("id") or ""),
+            enabled=bool(data.get("enabled", True)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "when": dict(self.when),
+            "then": dict(self.then),
+            "max_times": self.max_times,
+            "log": self.log,
+            "id": self.id,
+            "enabled": self.enabled,
+        }
+
+
+@dataclass
 class Flow:
     """一条声明式流程。"""
 
@@ -157,6 +215,9 @@ class Flow:
     defer_seconds: float = 600.0
     fail_prefix: str = ""
     source: str = ""
+    interrupts: list[Interrupt] = field(default_factory=list)
+    nudge: dict[str, Any] = field(default_factory=dict)
+    blank_point: tuple[int, int] = (960, 900)
 
     def step_map(self) -> dict[str, Step]:
         return {s.id: s for s in self.steps}
@@ -179,6 +240,11 @@ class Flow:
             for target in (s.branch.success, s.branch.failure):
                 if target and target not in ("end", "END") and target not in seen:
                     raise ValueError(f"step {s.id} 分支指向不存在的 step: {target}")
+        for i, intr in enumerate(self.interrupts):
+            if not str(intr.when.get("type") or "").strip():
+                raise ValueError(f"flow {self.name} 第 {i + 1} 个 interrupt 的 when 缺少 type")
+            if not str(intr.then.get("type") or "").strip():
+                raise ValueError(f"flow {self.name} 第 {i + 1} 个 interrupt 的 then 缺少 type")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -188,6 +254,9 @@ class Flow:
             "done_message": self.done_message,
             "defer_seconds": self.defer_seconds,
             "steps": [s.to_dict() for s in self.steps],
+            "interrupts": [i.to_dict() for i in self.interrupts],
+            "nudge": dict(self.nudge),
+            "blank_point": list(self.blank_point),
         }
 
 

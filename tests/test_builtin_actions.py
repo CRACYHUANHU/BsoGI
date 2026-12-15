@@ -350,6 +350,15 @@ check("claim_rewards 关奖励弹窗：点 OCR 文字框中心 (940,575)，不�
       and any("[确认]" in t or "奖励弹窗" in t for _, t in ctx.log.lines),
       f"closed={closed_n} clicks={ctx.clicked}")
 
+# Flow YAML 的 call 名称必须能在回调表里找到（之前 claim_mail_flow 漏注册导致 mail 步直接 defer）
+ctx = FakeCtx(found={"menu_btn_mail"})
+res = ClaimRewardsTask({}).run(ctx)
+check("claim_rewards Flow：mail 步骤回调已注册（失败原因不再是「回调不存在」）",
+      "回调不存在" not in res.message, res.message)
+check("claim_rewards Flow：确实执行到 mail 回调（报的是找不到信封入口，而不是 YAML 没加载）",
+      "找不到信封入口" in res.message or "menu_btn_mail" in res.message,
+      res.message)
+
 # ════════════════════════════════════════════════════════════════════════
 print()
 print("menu_roundtrip：开 / 关菜单 -> escape（VK 27）")

@@ -109,6 +109,7 @@ class FakeFlowCtx:
         self.stop = False
         self.after_click_visible = []
         self.on_sleep = None
+        self.click_hook = None
 
     def add_template(self, name, center=(100, 100), score=0.95, visible=True):
         self.positions[name] = tuple(center)
@@ -148,6 +149,8 @@ class FakeFlowCtx:
             names = self.after_click_visible.pop(0)
             for n in names or []:
                 self.visible.add(n)
+        if self.click_hook is not None:
+            self.click_hook(int(x), int(y))
 
     def snapshot(self, tag="snap"):
         self.shots.append(tag)
@@ -402,7 +405,129 @@ ctx.ocr_items = [FakeText("150/200", (0, 0, 100, 20), 0.9)]
 res = run_flow(ctx, flow)
 check("数值不在范围内 → 不算命中 → defer", res.verb is Verb.DEFER, f"{res.verb} {res.message}")
 
+print("flow：interrupts 中断弹窗（命中→处理→继续原步骤）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.ocr_items = [FakeText("家园等级提升", (700, 300, 300, 40), 0.99)]
+ctx.positions["home_hub_title"] = (100, 45)      # 目标先不可见；关掉弹窗后才出现
+
+
+def _hook_level(x, y):
+    if (x, y) == (960, 900):
+        ctx.ocr_items = []
+        ctx.visible.add("home_hub_title")
+
+
+ctx.click_hook = _hook_level
+flow = flow_from_dict({
+    "name": "t_interrupt",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "interrupts": [
+        {"when": {"type": "ocr_text", "keywords": ["家园等级提升"], "min_conf": 0.45},
+         "then": {"type": "blank_click"}, "max_times": 2, "log": "家园等级提升"},
+    ],
+    "steps": [
+        {"id": "see_hub", "recognize": {"type": "template", "name": "home_hub_title"},
+         "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow)
+check("interrupt 命中 → 点空白处关弹窗 → 继续等原目标 → done",
+      res.verb is Verb.DONE and (960, 900) in ctx.clicks and "home_hub_title" in ctx.visible,
+      f"{res.verb} {res.message} clicks={ctx.clicks}")
+check("日志 [中断] 看到 家园等级提升 → 点空白处关闭",
+      any("[中断] 看到 家园等级提升 → 点空白处关闭" in t for _, t in ctx.log.lines),
+      log_text(ctx))
+
+print("\nflow：多个 interrupts 顺序处理")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.ocr_items = [FakeText("家园等级提升", (700, 300, 300, 40), 0.99),
+                 FakeText("获得", (800, 220, 200, 50), 0.99)]
+ctx.positions["target_after_popups"] = (50, 60)
+
+
+def _hook_multi(x, y):
+    if (x, y) == (960, 900):
+        ctx.ocr_items = [it for it in ctx.ocr_items if it.text != "家园等级提升"]
+    elif (x, y) == (900, 245):
+        ctx.ocr_items = [it for it in ctx.ocr_items if it.text != "获得"]
+    if not ctx.ocr_items:
+        ctx.visible.add("target_after_popups")
+
+
+ctx.click_hook = _hook_multi
+flow = flow_from_dict({
+    "name": "t_interrupt_multi",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "interrupts": [
+        {"when": {"type": "ocr_text", "keywords": ["家园等级提升"]},
+         "then": {"type": "blank_click"}, "max_times": 2, "log": "家园等级提升"},
+        {"when": {"type": "ocr_text", "regex": "^\\s*获得\\s*$"},
+         "then": {"type": "click"}, "max_times": 2, "log": "奖励弹窗"},
+    ],
+    "steps": [
+        {"id": "after", "recognize": {"type": "template", "name": "target_after_popups"},
+         "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow)
+check("两个弹窗依次被处理（空白点 960,900 + OCR 文字中心 900,245）→ 原目标出现",
+      res.verb is Verb.DONE and (960, 900) in ctx.clicks and (900, 245) in ctx.clicks,
+      f"{res.verb} clicks={ctx.clicks}")
+check("两条 [中断] 日志都有",
+      any("家园等级提升" in t and "[中断]" in t for _, t in ctx.log.lines)
+      and any("奖励弹窗" in t and "[中断]" in t for _, t in ctx.log.lines),
+      log_text(ctx))
+
+print("\nflow：interrupt max_times 用尽后不再处理（不无限循环）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.ocr_items = [FakeText("家园等级提升", (700, 300, 300, 40), 0.99)]
+flow = flow_from_dict({
+    "name": "t_interrupt_max",
+    "defaults": {"timeout": 0.12, "poll_interval": 0.02, "retry": 0},
+    "interrupts": [
+        {"when": {"type": "ocr_text", "keywords": ["家园等级提升"]},
+         "then": {"type": "blank_click"}, "max_times": 2, "log": "家园等级提升"},
+    ],
+    "steps": [
+        {"id": "never", "recognize": {"type": "template", "name": "never_here"},
+         "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow)
+check("max_times=2 → 只处理 2 次弹窗，之后放行超时 → defer（不无限循环）",
+      res.verb is Verb.DEFER and len(ctx.clicks) == 2
+      and sum(1 for _, t in ctx.log.lines if "[中断]" in t and "家园等级提升" in t) == 2,
+      f"{res.verb} clicks={ctx.clicks} logs={log_text(ctx)}")
+
+print("\nflow：nudge（expect 超时前点空白再重试）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.add_template("src", (10, 20), 0.93)
+ctx.positions["target"] = (500, 600)
+ctx.after_click_visible = [[], ["target"]]   # 第 1 次点源目标无效；第 2 次（轻推空白）后才出现
+flow = flow_from_dict({
+    "name": "t_nudge",
+    "defaults": {"timeout": 0.06, "poll_interval": 0.01, "retry": 0},
+    "nudge": {"enabled": True, "max_times": 1, "wait": 0.01},
+    "steps": [
+        {"id": "click_n_src",
+         "recognize": {"type": "template", "name": "src"},
+         "action": {"type": "click"},
+         "expect": {"type": "template", "name": "target"}},
+    ],
+})
+res = run_flow(ctx, flow)
+check("expect 超时 → [轻推] 点空白 (960,900) → 看到 target → 流程 done",
+      res.verb is Verb.DONE and ctx.clicks == [(10, 20), (960, 900)]
+      and any("[轻推] 页面没跳转，点空白处再试" in t for _, t in ctx.log.lines)
+      and any("[确认] 点click_n_src → 看到模板 target" in t for _, t in ctx.log.lines),
+      f"{res.verb} {res.message} clicks={ctx.clicks} logs={log_text(ctx)}")
+
 print("\nflow：取消（cancel）/ 复用 TaskContext 状态")
+print("-" * 58)
 print("-" * 58)
 ctx = FakeFlowCtx()
 ctx.on_sleep = lambda s: setattr(ctx, "stop", True)
@@ -476,6 +601,14 @@ check("home_base YAML 每步有 recognize/action，关键点击步有 expect 确
 check("home_base YAML 不含坐标兜底常量（流程里没有 point/fallback/坐标字段）",
       "fallback" not in open(os.path.join(flows_dir, "home_base.yaml"), encoding="utf-8").read().lower()
       and "point" not in open(os.path.join(flows_dir, "home_base.yaml"), encoding="utf-8").read().lower())
+_common_ids = [i.id for i in sample.interrupts]
+check("_common.yaml 自动合并：所有流程带 interrupts（家园等级提升/奖励弹窗/月卡）",
+      all(x in _common_ids for x in ("home_level_up", "reward_popup", "monthly_card"))
+      and all("reward_popup" in [i.id for i in f.interrupts] for f in all_flows.values()),
+      str({k: [i.id for i in v.interrupts] for k, v in all_flows.items()}))
+check("_common.yaml 自动合并：nudge 开启 + blank_point=(960,900)",
+      bool(sample.nudge.get("enabled")) and sample.nudge.get("max_times", 0) >= 1
+      and tuple(sample.blank_point) == (960, 900), f"{sample.nudge} {sample.blank_point}")
 
 print("\nflow：home_base 样板流程等价性（全部走模板/OCR + 回调）")
 print("-" * 58)
@@ -538,6 +671,46 @@ check("日志有 [流] 命中 / [确认] / [流] 完成",
       log_has(ctx, "[流] 命中 basket1") and log_has(ctx, "[确认] 点basket1 → 看到")
       and log_has(ctx, "[确认] 点sell_orders → 看到模板 order_board_title")
       and log_has(ctx, "[流] 完成 home_base"), log_text(ctx)[-2000:])
+
+print("\nflow：home_base 被「家园等级提升」挡住 → interrupts 关掉后继续")
+print("-" * 58)
+ctx = FakeFlowCtx()
+for _name, _xy in {
+    "home_hub_basket_buildings": (385, 730),
+    "home_hub_basket_ranch": (1675, 870),
+    "harvest_popup_close": (1815, 230),
+    "home_hub_sell": (305, 850),
+    "sell_page_title": (120, 48),
+    "sell_page_orders": (100, 1000),
+    "order_board_title": (160, 40),
+    "home_hub_farm": (1293, 985),
+    "home_collect_all": (1385, 930),
+    "home_seed_manage": (1595, 950),
+    "home_seed_add": (1699, 973),
+}.items():
+    ctx.add_template(_name, _xy, 0.95)
+ctx.add_template("home_hub_title", (100, 45), 0.95, visible=False)   # 被弹窗挡住
+ctx.ocr_items = [FakeText("家园等级提升", (700, 300, 300, 40), 0.99),
+                 FakeText("当前等级无新增效果", (700, 360, 360, 30), 0.95)]
+_levelup_cleared = {"done": False}
+
+
+def _hook_home(x, y):
+    if (x, y) == (960, 900) and not _levelup_cleared["done"]:
+        _levelup_cleared["done"] = True
+        ctx.ocr_items = []
+        ctx.visible.add("home_hub_title")
+
+
+ctx.click_hook = _hook_home
+res = run_flow(ctx, sample, callbacks={"goto_hub": lambda c, s: True,
+                                      "order_board_and_back": lambda c, s: TaskResult.done("ok")})
+check("家园等级提升弹窗被 [中断] 点空白关闭 → 继续原流程到 done",
+      res.verb is Verb.DONE and (960, 900) in ctx.clicks and _levelup_cleared["done"],
+      f"{res.verb} {res.message} clicks={ctx.clicks[:5]}")
+check("日志含 [中断] 看到 家园等级提升 → 点空白处关闭",
+      any("[中断] 看到 家园等级提升 → 点空白处关闭" in t for _, t in ctx.log.lines),
+      log_text(ctx)[:1500])
 
 print("-" * 58)
 print("全部通过" if fails == 0 else f"{fails} 个失败")

@@ -14,12 +14,12 @@
 """
 from __future__ import annotations
 
-from .schema import Branch, Flow, Step
+from .schema import Branch, Flow, Interrupt, Step
 from .loaders import flow_from_dict, load_flow, load_flow_text, load_flows_dir
 from .engine import FlowRunner, Hit, run_flow
 
 __all__ = [
-    "Branch", "Flow", "Step",
+    "Branch", "Flow", "Interrupt", "Step",
     "flow_from_dict", "load_flow", "load_flow_text", "load_flows_dir",
     "FlowRunner", "Hit", "run_flow",
 ]

@@ -1,0 +1,43 @@
+# 通用流程中断项 / 轻推配置（load_flow 自动合并进同目录每个流程）
+#
+# - interrupts：等待 recognize / expect 期间，每轮先识别意外弹窗并处理（最多 max_times 次），
+#   处理完继续等原目标。
+# - nudge：expect 超时前先点一下空白处再重试（次数有限，日志 [轻推]）。
+# - blank_point：blank_click / nudge 用的安全空白点（可改；默认屏幕中下、避开弹窗标题/按钮）。
+blank_point: [960, 900]
+nudge:
+  enabled: true
+  max_times: 2
+  wait: 0.4
+
+interrupts:
+  - id: home_level_up
+    when:
+      type: any
+      of:
+        - {type: ocr_text, keywords: ["家园等级提升", "当前等级无新增效果", "升级奖励"], min_conf: 0.45}
+    then: {type: blank_click}
+    max_times: 5
+    log: 家园等级提升
+
+  - id: reward_popup
+    when:
+      type: any
+      of:
+        - {type: ocr_text, keywords: ["点击下方空白处关闭", "恭喜获得"], min_conf: 0.45}
+        - {type: ocr_text, regex: "^\\s*获得\\s*$", min_conf: 0.45}
+    then: {type: click}
+    max_times: 30
+    log: 奖励弹窗
+
+  - id: monthly_card
+    when:
+      type: all
+      of:
+        - {type: ocr_text, keywords: ["月卡", "每日奖励"], min_conf: 0.45}
+        - {type: ocr_text, keywords: ["领取"], min_conf: 0.45}
+    then:
+      type: click
+      ocr: {keywords: ["领取"], min_conf: 0.45}
+    max_times: 5
+    log: 月卡/每日奖励弹窗

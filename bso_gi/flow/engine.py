@@ -11,6 +11,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..tasks.base import TaskResult, Verb
@@ -192,6 +193,11 @@ class FlowRunner:
             self.default_retry = max(0, int(defaults.get("retry", 0) or 0))
         except (TypeError, ValueError):
             self.default_retry = 0
+        # 每轮流程运行重置：interrupt 处理次数 / nudge 次数 / 单帧 OCR 缓存
+        self._interrupt_counts: dict[int, int] = {}
+        self._nudges_used = 0
+        self._ocr_frame_ref: Any = None
+        self._ocr_cache: dict[tuple[Any, ...], list[Any]] = {}
 
     # ── 日志 ──────────────────────────────────────────────────────────────
     @staticmethod
@@ -304,24 +310,37 @@ class FlowRunner:
         if region is not None:
             region = tuple(int(v) for v in region)
         min_conf = float(spec.get("min_conf", 0.4))
+        # 同一帧内 OCR 结果缓存：多个 interrupt + 原目标共用一次全屏 OCR（显著提速）
+        if frame is not None and frame is not self._ocr_frame_ref:
+            self._ocr_frame_ref = frame
+            self._ocr_cache = {}
+        cache_key = (region, round(min_conf, 3))
+        if frame is not None and cache_key in self._ocr_cache:
+            return self._ocr_cache[cache_key]
         ocr = getattr(ctx, "ocr", None)
+        items: list[Any] = []
+        done = False
         if frame is not None and ocr is not None:
             try:
                 if getattr(ocr, "available", True):
-                    return list(ocr.read(frame, region, min_conf=min_conf) or [])
+                    items = list(ocr.read(frame, region, min_conf=min_conf) or [])
+                    done = True
             except Exception:  # noqa: BLE001
-                pass
-        read = getattr(ctx, "read_text", None)
-        if callable(read):
-            try:
-                if region is None:
-                    items = read((0, 0, 1920, 1080), min_conf=min_conf)
-                else:
-                    items = read(region, min_conf=min_conf)
-                return list(items or [])
-            except Exception:  # noqa: BLE001
-                return []
-        return []
+                done = False
+        if not done:
+            read = getattr(ctx, "read_text", None)
+            if callable(read):
+                try:
+                    if region is None:
+                        items = read((0, 0, 1920, 1080), min_conf=min_conf)
+                    else:
+                        items = read(region, min_conf=min_conf)
+                    items = list(items or [])
+                except Exception:  # noqa: BLE001
+                    items = []
+        if frame is not None:
+            self._ocr_cache[cache_key] = items
+        return items
 
     def _recognize_state(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
         raw_states = spec.get("states", spec.get("state", ""))
@@ -351,6 +370,93 @@ class FlowRunner:
             return Hit.miss(f"状态 {state}（期望 {'/'.join(wanted)}）")
         return Hit(ok=True, kind="state", desc=f"状态 {state}", state=state)
 
+    # ── 中断 / 空白点击 ───────────────────────────────────────────────────
+    def _blank_xy(self, ctx: Any, act: Optional[Mapping[str, Any]] = None) -> tuple[int, int]:
+        """blank_click / nudge 的安全空白点：act.point → x/y_ratio → flow.blank_point。"""
+        act = act or {}
+        pt = act.get("point")
+        if pt is not None:
+            try:
+                return int(pt[0]), int(pt[1])
+            except (TypeError, ValueError, IndexError):
+                pass
+        xr, yr = act.get("x_ratio"), act.get("y_ratio")
+        if xr is not None and yr is not None:
+            w, h = 1920, 1080
+            try:
+                frame = _fresh_frame(ctx)
+                img = getattr(frame, "image", None)
+                if img is not None and len(getattr(img, "shape", ())) >= 2:
+                    h, w = int(img.shape[0]), int(img.shape[1])
+            except Exception:  # noqa: BLE001
+                pass
+            return int(w * float(xr)), int(h * float(yr))
+        try:
+            bp = getattr(self.flow, "blank_point", None) or (960, 900)
+            return int(bp[0]), int(bp[1])
+        except (TypeError, ValueError, IndexError):
+            return 960, 900
+
+    def _describe_interrupt_action(self, act: Mapping[str, Any], hit: Hit) -> str:
+        t = str(act.get("type") or "").strip().lower()
+        if t in ("blank_click", "click_blank"):
+            return "点空白处关闭"
+        if t == "click":
+            if act.get("template"):
+                return f"点模板 {act['template']}"
+            if act.get("ocr") is not None or act.get("keywords") is not None or act.get("text"):
+                o = act.get("ocr")
+                kws = act.get("keywords") or act.get("text")
+                if isinstance(o, Mapping):
+                    kws = o.get("keywords") or o.get("text") or kws
+                elif isinstance(o, (str, list, tuple)):
+                    kws = o
+                return f"点 OCR「{'/'.join(_keywords(kws)) or '目标'}」"
+            if hit.center is not None:
+                return f"点 {hit.text or hit.desc} ({hit.center[0]},{hit.center[1]})"
+            return "点击"
+        if t == "key":
+            return f"按 {act.get('name') or act.get('action') or act.get('key')}"
+        if t == "call":
+            return f"调用 {act.get('name') or act.get('callback')}"
+        if t == "wait":
+            return f"等待 {act.get('seconds', 0)}s"
+        if t in ("", "none"):
+            return "忽略"
+        return t
+
+    def _check_interrupts(self, ctx: Any, frame: Any, step_id: str) -> bool:
+        """每轮先检查 interrupts：命中 → 日志 → 执行 then → invalidate，然后继续等原目标。"""
+        interrupts = list(getattr(self.flow, "interrupts", []) or [])
+        for idx, intr in enumerate(interrupts):
+            if not getattr(intr, "enabled", True):
+                continue
+            used = int(self._interrupt_counts.get(idx, 0))
+            max_times = int(getattr(intr, "max_times", 1) or 0)
+            if max_times > 0 and used >= max_times:
+                continue
+            try:
+                hit = self._recognize(ctx, intr.when, frame)
+            except Exception:  # noqa: BLE001
+                continue
+            if not hit.ok:
+                continue
+            self._interrupt_counts[idx] = used + 1
+            label = str(getattr(intr, "log", "") or "") or hit.text or hit.desc or describe(intr.when)
+            act_desc = self._describe_interrupt_action(intr.then or {}, hit)
+            self._log(ctx, "action", "[中断] 看到 %s → %s", label, act_desc)
+            pseudo = SimpleNamespace(id=f"interrupt:{intr.id or idx}", action=dict(intr.then or {}))
+            try:
+                out = self._do_action(ctx, pseudo, hit)
+            except Exception as e:  # noqa: BLE001
+                out = ActionOutcome(False, str(e))
+            if not out.ok:
+                self._log(ctx, "warn", "[中断] 处理失败（%s）：%s", label, out.message)
+            _safe_invalidate(ctx)
+            self._log(ctx, "debug", "中断处理完成，继续等原目标（步骤 %s）", step_id)
+            return True
+        return False
+
     # ── 轮询识别 ──────────────────────────────────────────────────────────
     def _wait_recognize(self, ctx: Any, spec: Mapping[str, Any], timeout: float,
                         poll: float, *, step_id: str) -> Hit:
@@ -364,6 +470,12 @@ class FlowRunner:
             if ctx.should_stop():
                 return Hit.miss("已取消")
             frame = _fresh_frame(ctx)
+            # 1) 每轮先检查中断弹窗：命中 → 处理 → 重新抓帧继续等原目标（并重置超时）
+            if self._check_interrupts(ctx, frame, step_id):
+                deadline = time.time() + timeout
+                ctx.sleep(min(poll, 0.2))
+                continue
+            # 2) 再判原识别目标
             hit = self._recognize(ctx, spec, frame)
             if hit.ok:
                 return hit
@@ -383,6 +495,19 @@ class FlowRunner:
         typ = str(act.get("type") or "none").strip().lower()
         if typ in ("", "none"):
             return ActionOutcome(True, "")
+        if typ in ("blank_click", "click_blank"):
+            x, y = self._blank_xy(ctx, act)
+            self._log(ctx, "action", "[流] 点击空白处 (%d,%d)", x, y)
+            try:
+                ctx.click(x, y)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点击空白处失败: {e}")
+            try:
+                ctx.sleep(float(act.get("wait", self.flow.nudge.get("wait", 0.3)) or 0.3))
+            except Exception:  # noqa: BLE001
+                pass
+            _safe_invalidate(ctx)
+            return ActionOutcome(True, f"点击空白处 ({x},{y})")
         if typ == "click":
             return self._do_click(ctx, act, hit)
         if typ == "key":
@@ -520,6 +645,32 @@ class FlowRunner:
         r = int(step.retry) if getattr(step, "retry", 0) else self.default_retry
         return 1 + max(0, r)
 
+    def _nudge_enabled(self) -> bool:
+        n = getattr(self.flow, "nudge", {}) or {}
+        return bool(n.get("enabled", False)) and int(n.get("max_times", 0) or 0) > 0
+
+    def _nudge(self, ctx: Any) -> bool:
+        """expect 超时前轻推：点空白处一次，日志 [轻推] 页面没跳转，点空白处再试。"""
+        n = getattr(self.flow, "nudge", {}) or {}
+        limit = int(n.get("max_times", 0) or 0)
+        if not self._nudge_enabled() or self._nudges_used >= limit:
+            return False
+        x, y = self._blank_xy(ctx, n)
+        self._nudges_used += 1
+        self._log(ctx, "warn", "[轻推] 页面没跳转，点空白处再试 (%d,%d)（第%d/%d次）",
+                  x, y, self._nudges_used, limit)
+        try:
+            ctx.click(x, y)
+        except Exception as e:  # noqa: BLE001
+            self._log(ctx, "warn", "[轻推] 点空白失败: %s", e)
+            return False
+        try:
+            ctx.sleep(float(n.get("wait", 0.4) or 0.4))
+        except Exception:  # noqa: BLE001
+            pass
+        _safe_invalidate(ctx)
+        return True
+
     def _run_step(self, ctx: Any, step: Any) -> StepOutcome:
         timeout = self._step_timeout(step)
         poll = self._step_poll(step)
@@ -556,6 +707,12 @@ class FlowRunner:
                 return StepOutcome(False, f"动作失败: {last_err}")
             if step.expect is not None:
                 exp = self._wait_recognize(ctx, step.expect, timeout, poll, step_id=step.id)
+                if not exp.ok and exp.desc != "已取消" and self._nudge_enabled() \
+                        and self._nudges_used < int((self.flow.nudge or {}).get("max_times", 0) or 0):
+                    # 页面没跳转：先轻点空白处（nudge）再重新等 expect
+                    if self._nudge(ctx):
+                        exp = self._wait_recognize(ctx, step.expect, timeout, poll,
+                                                   step_id=step.id)
                 if not exp.ok:
                     if exp.desc == "已取消":
                         return StepOutcome(False, "已取消", cancelled=True,
@@ -578,6 +735,10 @@ class FlowRunner:
     # ── 流程执行 ──────────────────────────────────────────────────────────
     def run(self, ctx: Any) -> TaskResult:
         flow = self.flow
+        self._interrupt_counts = {}
+        self._nudges_used = 0
+        self._ocr_frame_ref = None
+        self._ocr_cache = {}
         steps: Sequence[Any] = list(flow.steps)
         by_id = {s.id: s for s in steps}
         order = {s.id: i for i, s in enumerate(steps)}

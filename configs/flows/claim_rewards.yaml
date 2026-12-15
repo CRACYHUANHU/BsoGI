@@ -22,7 +22,7 @@ steps:
 
   - id: mail
     recognize: {type: template, name: menu_btn_mail, threshold: 0.82}
-    action: {type: call, name: claim_mail_flow}
+    action: {type: call, name: claim_mail}
     expect: {type: template, name: menu_btn_mail, threshold: 0.82}
     timeout: 6.0
     stats_key: 邮件

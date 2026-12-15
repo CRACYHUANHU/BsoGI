@@ -254,6 +254,7 @@ class ClaimRewardsTask(Task):
         res = run_flow(ctx, flow, callbacks={
             "ensure_menu": self._cb_ensure_menu,
             "claim_mail": self._cb_mail,
+            "claim_mail_flow": self._cb_mail,   # 兼容旧 YAML 名称
             "claim_activity": self._cb_activity,
         })
         if res.verb.value != "done":
