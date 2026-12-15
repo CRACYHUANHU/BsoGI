@@ -155,16 +155,21 @@ class OrderBoardTask(Task):
             ctx.click(lb[0] + lb[2] // 2, lb[1] + lb[3] // 2)
             ctx.sleep(2.0)
             ctx.invalidate()
-            in_workshop = ctx.has("workshop_title", threshold=0.82)
+            # 工作室 / 纺织铺 都是生产页（右下有「开始生产」+ 数量控件）；林果园是采集页（「收取」）
+            prod_page = ctx.has_text((1480, 850, 420, 120), ("开始生产",), min_conf=0.4)
             tag = getattr(lk, "text", "")
-            if in_workshop and self.do_produce and need and need > 0:
-                ok = self._produce(ctx, need)
-                details[key] = f"{tag} → 生产 {need} 个" + ("✓" if ok else "×")
-                produced += 1 if ok else 0
-            elif in_workshop:
-                details[key] = f"{tag} → 工作室（未生产，need={need}）"
+            if prod_page and self.do_produce and need is not None and need > 0:
+                busy = self._queue_busy(ctx)
+                if busy:
+                    details[key] = f"{tag} → 生产队列已有任务在制作（不重复开）"
+                else:
+                    ok = self._produce(ctx, need)
+                    details[key] = f"{tag} → 生产 {need} 个" + ("✓" if ok else "×")
+                    produced += 1 if ok else 0
+            elif prod_page:
+                details[key] = f"{tag} → 生产页（未生产，need={need}）"
             else:
-                details[key] = f"{tag} → 非工作室页（只记录，不点）"
+                details[key] = f"{tag} → 非生产页（只记录，不点）"
             ctx.key(VK_ESC)
             ctx.sleep(1.2)
             ctx.invalidate()
@@ -197,6 +202,19 @@ class OrderBoardTask(Task):
         if refreshed:
             msg += f"，刷新 {refreshed} 次"
         return TaskResult.done(msg, **details)
+
+    def _queue_busy(self, ctx: TaskContext) -> bool:
+        """生产页左侧队列有没有「正在制作」的任务（OCR 到 xxx分xx秒 / xx秒）。"""
+        try:
+            for t in ctx.read_text((60, 460, 420, 520), min_conf=0.4):
+                txt = getattr(t, "text", "")
+                if "分" in txt and "秒" in txt:
+                    return True
+                if txt.strip().endswith("秒") and any(ch.isdigit() for ch in txt):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def _produce(self, ctx: TaskContext, need: int) -> bool:
         """工作室：数量设 need（不 MAX）→ 开始生产。"""
