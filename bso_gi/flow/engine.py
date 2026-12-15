@@ -1,0 +1,760 @@
+"""声明式流程引擎（FlowRunner）。
+
+每个步骤：抓新帧 → 轮询 ``recognize`` 直到命中（超时/重试）→ 执行 ``action`` →
+``invalidate`` → 若配置了 ``expect`` 则继续轮询确认；下一步的 ``recognize`` 本身也是
+上一步的确认。识别结果/点击/确认/未确认全部写日志（带 ``[流]`` / ``[确认]`` /
+``[未确认]`` / ``[没找到]`` 前缀），GUI 的日志与遮罩直接可见。
+"""
+from __future__ import annotations
+
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+from ..tasks.base import TaskResult, Verb
+
+log = logging.getLogger(__name__)
+
+#: 默认识别超时 / 轮询间隔（可被 flow.defaults 或 step 覆盖）
+DEFAULT_TIMEOUT = 8.0
+DEFAULT_POLL = 0.5
+#: 等待期间「[没找到]」日志的最小间隔（秒）
+MISS_LOG_INTERVAL = 3.0
+
+
+@dataclass
+class Hit:
+    """一次识别结果。"""
+
+    ok: bool = False
+    kind: str = ""
+    desc: str = ""
+    center: Optional[tuple[int, int]] = None
+    box: Optional[tuple[int, int, int, int]] = None
+    text: str = ""
+    score: float = 0.0
+    state: str = ""
+    value: Optional[float] = None
+    raw: Any = None
+
+    @classmethod
+    def miss(cls, desc: str) -> "Hit":
+        return cls(ok=False, desc=desc)
+
+
+@dataclass
+class ActionOutcome:
+    ok: bool
+    message: str = ""
+    value: Any = None
+
+
+@dataclass
+class StepOutcome:
+    ok: bool
+    message: str = ""
+    cancelled: bool = False
+    value: Any = None
+
+
+# ── 小工具 ─────────────────────────────────────────────────────────────────
+def _safe_invalidate(ctx: Any) -> None:
+    try:
+        ctx.invalidate()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _fresh_frame(ctx: Any) -> Any:
+    """抓新帧：invalidate → frame(force=True)（失败再退回 grab_or_none）。"""
+    _safe_invalidate(ctx)
+    frame = None
+    fn = getattr(ctx, "frame", None)
+    if callable(fn):
+        try:
+            frame = fn(force=True)
+        except TypeError:
+            try:
+                frame = fn()
+            except Exception:  # noqa: BLE001
+                frame = None
+        except Exception:  # noqa: BLE001
+            frame = None
+    if frame is None:
+        g = getattr(ctx, "grab_or_none", None)
+        if callable(g):
+            try:
+                frame = g()
+            except Exception:  # noqa: BLE001
+                frame = None
+    return frame
+
+
+def _box_of(obj: Any) -> Optional[tuple[int, int, int, int]]:
+    b = getattr(obj, "box", None)
+    if b is not None:
+        try:
+            if len(b) >= 4:
+                return (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+        except (TypeError, ValueError):
+            pass
+    x, y, w, h = (getattr(obj, k, None) for k in ("x", "y", "w", "h"))
+    if None not in (x, y, w, h):
+        try:
+            return (int(x), int(y), int(w), int(h))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _center_of(obj: Any) -> Optional[tuple[int, int]]:
+    c = getattr(obj, "center", None)
+    if c is not None:
+        try:
+            if len(c) >= 2:
+                return (int(c[0]), int(c[1]))
+        except (TypeError, ValueError):
+            pass
+    box = _box_of(obj)
+    if box is not None:
+        return (box[0] + box[2] // 2, box[1] + box[3] // 2)
+    return None
+
+
+def _keywords(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, (list, tuple, set)):
+        return [str(v) for v in value if str(v)]
+    return [str(value)]
+
+
+def describe(spec: Optional[Mapping[str, Any]]) -> str:
+    """识别规格 → 人类可读描述（日志/失败信息用）。"""
+    if not spec:
+        return "（空）"
+    if not isinstance(spec, Mapping):
+        return str(spec)
+    t = str(spec.get("type") or "").strip()
+    if t == "template":
+        nm = spec.get("name", "?")
+        th = spec.get("threshold")
+        return f"模板 {nm}" + (f"(阈值 {float(th):.2f})" if th is not None else "")
+    if t == "ocr_text":
+        kws = _keywords(spec.get("keywords"))
+        if kws:
+            return "OCR「" + "/".join(kws) + "」"
+        if spec.get("regex") or spec.get("pattern"):
+            return f"OCR /{spec.get('regex') or spec.get('pattern')}/"
+        return "OCR 文本"
+    if t == "state":
+        states = spec.get("states", spec.get("state"))
+        if isinstance(states, str):
+            return f"状态 {states}"
+        return "状态 " + "/".join(str(s) for s in (states or []))
+    if t == "numeric":
+        return "OCR 数值" + (f" /{spec.get('regex') or spec.get('pattern')}/"
+                             if (spec.get("regex") or spec.get("pattern")) else "")
+    if t == "always":
+        d = spec.get("delay", spec.get("seconds"))
+        return f"立即（延时 {d}s）" if d else "立即"
+    if t in ("any", "all"):
+        parts = [describe(s) for s in (spec.get("of") or [])]
+        return ("任一(" if t == "any" else "全部(") + " 或 ".join(parts) + ")"
+    return str(spec)
+
+
+class FlowRunner:
+    """流程执行器。"""
+
+    def __init__(
+        self,
+        flow: Any,
+        *,
+        callbacks: Optional[Mapping[str, Callable[..., Any]]] = None,
+        state_detector: Optional[Callable[[Any], Any]] = None,
+        default_timeout: Optional[float] = None,
+        default_poll: Optional[float] = None,
+    ):
+        self.flow = flow
+        self.callbacks: dict[str, Callable[..., Any]] = dict(callbacks or {})
+        self.state_detector = state_detector
+        defaults = getattr(flow, "defaults", {}) or {}
+        self.default_timeout = float(
+            defaults.get("timeout", DEFAULT_TIMEOUT if default_timeout is None else default_timeout))
+        self.default_poll = float(
+            defaults.get("poll_interval", DEFAULT_POLL if default_poll is None else default_poll))
+        try:
+            self.default_retry = max(0, int(defaults.get("retry", 0) or 0))
+        except (TypeError, ValueError):
+            self.default_retry = 0
+
+    # ── 日志 ──────────────────────────────────────────────────────────────
+    @staticmethod
+    def _log(ctx: Any, level: str, msg: str, *args: Any) -> None:
+        logger = getattr(ctx, "log", None)
+        fn = getattr(logger, level, None) if logger is not None else None
+        if callable(fn):
+            try:
+                fn(msg, *args)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        lvl = {"warn": logging.WARNING, "warning": logging.WARNING,
+               "info": logging.INFO, "debug": logging.DEBUG}.get(level, logging.INFO)
+        log.log(lvl, msg, *args)
+
+    # ── 识别 ──────────────────────────────────────────────────────────────
+    def _recognize(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        if not isinstance(spec, Mapping):
+            return Hit.miss(str(spec))
+        t = str(spec.get("type") or "").strip().lower()
+        try:
+            if t == "template":
+                return self._recognize_template(ctx, spec, frame)
+            if t == "ocr_text":
+                items = self._ocr_items(ctx, spec, frame)
+                hit = _match_ocr_text(items, spec)
+                return hit or Hit.miss(describe(spec))
+            if t == "numeric":
+                items = self._ocr_items(ctx, spec, frame)
+                hit = _match_numeric(items, spec)
+                return hit or Hit.miss(describe(spec))
+            if t == "state":
+                return self._recognize_state(ctx, spec, frame)
+            if t == "always":
+                delay = float(spec.get("delay", spec.get("seconds", 0)) or 0)
+                if delay > 0:
+                    ctx.sleep(delay)
+                return Hit(ok=True, kind="always", desc=describe(spec))
+            if t == "any":
+                subs = spec.get("of") or []
+                misses: list[str] = []
+                for sub in subs:
+                    hit = self._recognize(ctx, sub, frame)
+                    if hit.ok:
+                        return hit
+                    misses.append(describe(sub))
+                return Hit.miss("任一(" + " / ".join(misses) + ")")
+            if t == "all":
+                hits: list[Hit] = []
+                for sub in spec.get("of") or []:
+                    hit = self._recognize(ctx, sub, frame)
+                    if not hit.ok:
+                        return Hit.miss(f"缺少 {hit.desc}")
+                    hits.append(hit)
+                if not hits:
+                    return Hit.miss("全部(空)")
+                center = next((h.center for h in hits if h.center is not None), None)
+                box = next((h.box for h in hits if h.box is not None), None)
+                return Hit(ok=True, kind="all", desc=" + ".join(h.desc for h in hits),
+                           center=center, box=box, raw=hits)
+            return Hit.miss(f"未知识别类型: {t}")
+        except Exception as e:  # noqa: BLE001
+            return Hit.miss(f"{describe(spec)} 识别异常: {e}")
+
+    def _recognize_template(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        name = str(spec.get("name") or "").strip()
+        if not name:
+            return Hit.miss("模板(缺少 name)")
+        kwargs: dict[str, Any] = {"threshold": float(spec.get("threshold", 0.82))}
+        if spec.get("region") is not None:
+            kwargs["region"] = tuple(int(v) for v in spec["region"])
+        if spec.get("scales") is not None:
+            kwargs["scales"] = tuple(float(v) for v in spec["scales"])
+        m = None
+        find_on = getattr(ctx, "find_on", None)
+        if callable(find_on):
+            try:
+                m = find_on(frame, name, **kwargs)
+            except Exception:  # noqa: BLE001
+                m = None
+        if m is None:
+            find = getattr(ctx, "find", None)
+            if callable(find):
+                try:
+                    m = find(name, **kwargs)
+                except Exception:  # noqa: BLE001
+                    m = None
+        if m is None:
+            # 兼容 ctx.wait（有些测试/旧上下文只实现 wait）
+            wait = getattr(ctx, "wait", None)
+            if callable(wait):
+                try:
+                    m = wait(name, timeout=0.05, **kwargs)
+                except Exception:  # noqa: BLE001
+                    m = None
+        if m is None:
+            return Hit.miss(describe(spec))
+        score = float(getattr(m, "score", 0.0) or 0.0)
+        center = _center_of(m)
+        box = _box_of(m)
+        desc = f"模板 {name} (score={score:.2f})"
+        if center is not None:
+            desc += f" @{center[0]},{center[1]}"
+        return Hit(ok=True, kind="template", desc=desc, center=center, box=box,
+                   score=score, raw=m)
+
+    def _ocr_items(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> list[Any]:
+        region = spec.get("region")
+        if region is not None:
+            region = tuple(int(v) for v in region)
+        min_conf = float(spec.get("min_conf", 0.4))
+        ocr = getattr(ctx, "ocr", None)
+        if frame is not None and ocr is not None:
+            try:
+                if getattr(ocr, "available", True):
+                    return list(ocr.read(frame, region, min_conf=min_conf) or [])
+            except Exception:  # noqa: BLE001
+                pass
+        read = getattr(ctx, "read_text", None)
+        if callable(read):
+            try:
+                if region is None:
+                    items = read((0, 0, 1920, 1080), min_conf=min_conf)
+                else:
+                    items = read(region, min_conf=min_conf)
+                return list(items or [])
+            except Exception:  # noqa: BLE001
+                return []
+        return []
+
+    def _recognize_state(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        raw_states = spec.get("states", spec.get("state", ""))
+        if isinstance(raw_states, str):
+            wanted = [raw_states] if raw_states else []
+        else:
+            wanted = [str(s) for s in (raw_states or [])]
+        state = ""
+        try:
+            if self.state_detector is not None:
+                res = self.state_detector(frame)
+            else:
+                from ..vision.screen_state import detect_state
+                if frame is None:
+                    res = ("unknown", 0.0, [])
+                else:
+                    res = detect_state(frame)
+            if isinstance(res, (tuple, list)):
+                state = str(res[0] if res else "")
+            else:
+                state = str(res or "")
+        except Exception as e:  # noqa: BLE001
+            return Hit.miss(f"状态识别异常: {e}")
+        if not state:
+            return Hit.miss(describe(spec))
+        if wanted and state not in wanted:
+            return Hit.miss(f"状态 {state}（期望 {'/'.join(wanted)}）")
+        return Hit(ok=True, kind="state", desc=f"状态 {state}", state=state)
+
+    # ── 轮询识别 ──────────────────────────────────────────────────────────
+    def _wait_recognize(self, ctx: Any, spec: Mapping[str, Any], timeout: float,
+                        poll: float, *, step_id: str) -> Hit:
+        timeout = max(0.0, float(timeout))
+        poll = max(0.01, float(poll))
+        deadline = time.time() + timeout
+        desc = describe(spec)
+        first_logged = False
+        last_log = 0.0
+        while True:
+            if ctx.should_stop():
+                return Hit.miss("已取消")
+            frame = _fresh_frame(ctx)
+            hit = self._recognize(ctx, spec, frame)
+            if hit.ok:
+                return hit
+            now = time.time()
+            if now >= deadline:
+                return Hit.miss(hit.desc or desc)
+            if (not first_logged) or (now - last_log >= MISS_LOG_INTERVAL):
+                self._log(ctx, "warn", "[没找到] %s，等待重试（步骤 %s）", desc, step_id)
+                first_logged = True
+                last_log = now
+            remaining = deadline - now
+            ctx.sleep(min(poll, max(0.01, remaining)))
+
+    # ── 动作 ──────────────────────────────────────────────────────────────
+    def _do_action(self, ctx: Any, step: Any, hit: Hit) -> ActionOutcome:
+        act = step.action if isinstance(step.action, Mapping) else {}
+        typ = str(act.get("type") or "none").strip().lower()
+        if typ in ("", "none"):
+            return ActionOutcome(True, "")
+        if typ == "click":
+            return self._do_click(ctx, act, hit)
+        if typ == "key":
+            name = str(act.get("name") or act.get("action") or act.get("key") or "").strip()
+            if not name:
+                return ActionOutcome(False, "key 动作缺少 name")
+            try:
+                from ..tasks.builtin import get_actions
+                get_actions().press(ctx, name)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"按键 {name} 失败: {e}")
+            self._log(ctx, "action", "[流] 按键 %s", name)
+            _safe_invalidate(ctx)
+            return ActionOutcome(True, f"按键 {name}")
+        if typ == "type_text":
+            text = str(act.get("text", ""))
+            try:
+                ctx.input.type_text(text)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"输入文字失败: {e}")
+            self._log(ctx, "action", "[流] 输入文字 %r", text)
+            _safe_invalidate(ctx)
+            return ActionOutcome(True, f"输入 {text}")
+        if typ == "wait":
+            seconds = float(act.get("seconds", 1.0) or 0.0)
+            ctx.sleep(seconds)
+            return ActionOutcome(True, f"等待 {seconds}s")
+        if typ == "snapshot":
+            name = str(act.get("name") or step.id)
+            try:
+                path = ctx.snapshot(name)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"截图失败: {e}")
+            self._log(ctx, "info", "[流] 截图 %s → %s", name, path)
+            return ActionOutcome(True, str(path))
+        if typ == "call":
+            return self._do_call(ctx, step, act)
+        return ActionOutcome(False, f"未知动作类型: {typ}")
+
+    def _do_click(self, ctx: Any, act: Mapping[str, Any], hit: Hit) -> ActionOutcome:
+        center: Optional[tuple[int, int]] = None
+        target_desc = ""
+        # 1) 显式模板目标
+        if act.get("template"):
+            spec: dict[str, Any] = {
+                "type": "template",
+                "name": act["template"],
+                "threshold": act.get("threshold", 0.82),
+            }
+            for key in ("region", "scales"):
+                if act.get(key) is not None:
+                    spec[key] = act[key]
+            frame = _fresh_frame(ctx)
+            th = self._recognize(ctx, spec, frame)
+            if not th.ok:
+                return ActionOutcome(False, f"没找到点击目标 {describe(spec)}")
+            center, target_desc = th.center, th.desc
+        # 2) 显式 OCR 目标
+        elif act.get("ocr") is not None or act.get("keywords") is not None or act.get("text"):
+            spec = {"type": "ocr_text"}
+            o = act.get("ocr")
+            if isinstance(o, Mapping):
+                spec.update(dict(o))
+            elif isinstance(o, str):
+                spec["keywords"] = [o]
+            elif isinstance(o, (list, tuple)):
+                spec["keywords"] = list(o)
+            if act.get("keywords") is not None and spec.get("keywords") is None:
+                spec["keywords"] = act["keywords"]
+            if act.get("text"):
+                spec["keywords"] = [act["text"]]
+            for key in ("region", "min_conf", "regex", "exclude"):
+                if act.get(key) is not None and spec.get(key) is None:
+                    spec[key] = act[key]
+            frame = _fresh_frame(ctx)
+            th = self._recognize(ctx, spec, frame)
+            if not th.ok:
+                return ActionOutcome(False, f"没找到点击目标 {describe(spec)}")
+            center, target_desc = th.center, th.desc
+        # 3) 用 recognize 命中的元素中心
+        else:
+            if not hit.ok or hit.center is None:
+                return ActionOutcome(False, f"识别结果没有可点击的坐标（{hit.desc}）")
+            center, target_desc = hit.center, hit.desc
+        if center is None:
+            return ActionOutcome(False, f"点击目标没有坐标（{target_desc}）")
+        button = str(act.get("button") or "left")
+        x, y = int(center[0]), int(center[1])
+        self._log(ctx, "action", "[流] 点击 %s (%d,%d)", target_desc, x, y)
+        try:
+            ctx.click(x, y, button=button)
+        except TypeError:
+            try:
+                ctx.click(x, y)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点击失败: {e}")
+        except Exception as e:  # noqa: BLE001
+            return ActionOutcome(False, f"点击失败: {e}")
+        _safe_invalidate(ctx)
+        return ActionOutcome(True, f"点击 {target_desc} ({x},{y})")
+
+    def _do_call(self, ctx: Any, step: Any, act: Mapping[str, Any]) -> ActionOutcome:
+        name = str(act.get("name") or act.get("callback") or "").strip()
+        fn = self.callbacks.get(name)
+        if fn is None:
+            return ActionOutcome(False, f"回调不存在: {name}")
+        self._log(ctx, "info", "[流] 调用 %s（步骤 %s）", name, step.id)
+        try:
+            res = fn(ctx, step)
+        except Exception as e:  # noqa: BLE001
+            self._log(ctx, "warn", "[流] 回调 %s 异常: %s", name, e)
+            return ActionOutcome(False, f"回调 {name} 异常: {e}")
+        if isinstance(res, TaskResult):
+            ok = res.verb is Verb.DONE
+            msg = res.message or res.verb.value
+            return ActionOutcome(ok, msg, value=(res.message if ok else None))
+        if isinstance(res, Mapping):
+            ok = bool(res.get("ok", True))
+            msg = str(res.get("message", ""))
+            return ActionOutcome(ok, msg, value=res.get("value"))
+        if res is None:
+            return ActionOutcome(True, "")
+        ok = bool(res)
+        return ActionOutcome(ok, "" if ok else f"回调 {name} 返回 False")
+        # 注：成功时调用方会记录 [流] 完成；失败由 _run_step 记录 [未确认]
+
+    # ── 单步执行 ──────────────────────────────────────────────────────────
+    def _step_timeout(self, step: Any) -> float:
+        return float(step.timeout) if step.timeout is not None else self.default_timeout
+
+    def _step_poll(self, step: Any) -> float:
+        return float(step.poll_interval) if step.poll_interval is not None else self.default_poll
+
+    def _step_attempts(self, step: Any) -> int:
+        r = int(step.retry) if getattr(step, "retry", 0) else self.default_retry
+        return 1 + max(0, r)
+
+    def _run_step(self, ctx: Any, step: Any) -> StepOutcome:
+        timeout = self._step_timeout(step)
+        poll = self._step_poll(step)
+        attempts = self._step_attempts(step)
+        last_err = ""
+        for attempt in range(1, attempts + 1):
+            if ctx.should_stop():
+                return StepOutcome(False, "已取消", cancelled=True)
+            rec_spec = step.recognize
+            hit = self._wait_recognize(ctx, rec_spec, timeout, poll, step_id=step.id)
+            if not hit.ok:
+                if hit.desc == "已取消":
+                    return StepOutcome(False, "已取消", cancelled=True)
+                desc = describe(rec_spec)
+                last_err = f"没等到 {desc}"
+                self._log(ctx, "warn", "[未确认] 步骤 %s 没等到%s（超时 %.1fs）",
+                          step.id, desc, timeout)
+                if attempt < attempts:
+                    self._log(ctx, "warn", "[未确认] 步骤 %s 未就绪，重试 %d/%d",
+                              step.id, attempt, attempts - 1)
+                    ctx.sleep(poll)
+                    continue
+                return StepOutcome(False, last_err)
+            self._log(ctx, "info", "[流] 命中 %s: %s", step.id, hit.desc)
+            act_out = self._do_action(ctx, step, hit)
+            if not act_out.ok:
+                last_err = act_out.message or "动作失败"
+                self._log(ctx, "warn", "[未确认] 步骤 %s 动作失败：%s", step.id, last_err)
+                if attempt < attempts:
+                    self._log(ctx, "warn", "[未确认] 步骤 %s 动作未成功，重试 %d/%d",
+                              step.id, attempt, attempts - 1)
+                    ctx.sleep(poll)
+                    continue
+                return StepOutcome(False, f"动作失败: {last_err}")
+            if step.expect is not None:
+                exp = self._wait_recognize(ctx, step.expect, timeout, poll, step_id=step.id)
+                if not exp.ok:
+                    if exp.desc == "已取消":
+                        return StepOutcome(False, "已取消", cancelled=True)
+                    desc = describe(step.expect)
+                    last_err = f"点{step.id}后没确认到 {desc}"
+                    self._log(ctx, "warn", "[未确认] 点%s后没出现%s，重试%d",
+                              step.id, desc, attempt)
+                    if attempt < attempts:
+                        ctx.sleep(poll)
+                        continue
+                    return StepOutcome(False, last_err)
+                self._log(ctx, "info", "[确认] 点%s → 看到%s", step.id, exp.desc)
+            else:
+                self._log(ctx, "info", "[流] 步骤 %s 完成：%s", step.id,
+                          act_out.message or hit.desc)
+            return StepOutcome(True, act_out.message or hit.desc, value=act_out.value)
+        return StepOutcome(False, last_err or "失败")
+
+    # ── 流程执行 ──────────────────────────────────────────────────────────
+    def run(self, ctx: Any) -> TaskResult:
+        flow = self.flow
+        steps: Sequence[Any] = list(flow.steps)
+        by_id = {s.id: s for s in steps}
+        order = {s.id: i for i, s in enumerate(steps)}
+        stats: dict[str, Any] = {}
+        for s in steps:
+            if s.stats_key:
+                stats.setdefault(s.stats_key, "×")
+        idx: Optional[int] = 0
+        executed: list[dict[str, Any]] = []
+        steps_run = 0
+        max_steps = max(50, len(steps) * 20)
+        while idx is not None and steps_run < max_steps:
+            if ctx.should_stop():
+                msg = f"{flow.fail_prefix}{'被中断'}"
+                self._log(ctx, "warn", "[流] 中断：%s", msg)
+                return TaskResult.defer(60, msg, reason="cancelled", **stats)
+            step = steps[idx]
+            steps_run += 1
+            out = self._run_step(ctx, step)
+            executed.append({"id": step.id, "ok": bool(out.ok), "message": out.message})
+            if out.ok:
+                if step.stats_key:
+                    stats[step.stats_key] = out.value if out.value not in (None, "") else "✓"
+                self._log(ctx, "info", "[流] 步骤 %s ✓ %s", step.id, out.message or "")
+                target = step.branch.success
+                if target in ("end", "END"):
+                    idx = None
+                elif target:
+                    if target not in by_id:
+                        return self._fail(ctx, f"分支指向不存在的步骤: {target}", stats)
+                    idx = order[target]
+                else:
+                    idx = idx + 1 if idx + 1 < len(steps) else None
+            else:
+                if step.stats_key:
+                    stats[step.stats_key] = "×"
+                if out.cancelled:
+                    msg = f"{flow.fail_prefix}被中断"
+                    self._log(ctx, "warn", "[流] 中断：%s", msg)
+                    return TaskResult.defer(60, msg, reason="cancelled", **stats)
+                if step.optional:
+                    self._log(ctx, "info", "[流] 步骤 %s 可选，跳过（%s）", step.id, out.message)
+                    target = step.branch.success
+                    if target in ("end", "END"):
+                        idx = None
+                    elif target:
+                        if target not in by_id:
+                            return self._fail(ctx, f"分支指向不存在的步骤: {target}", stats)
+                        idx = order[target]
+                    else:
+                        idx = idx + 1 if idx + 1 < len(steps) else None
+                    continue
+                if step.branch.failure:
+                    target = step.branch.failure
+                    self._log(ctx, "warn", "[流] 步骤 %s 失败（%s）→ 失败分支 %s",
+                              step.id, out.message, target)
+                    if target in ("end", "END"):
+                        return self._fail(ctx, f"步骤 {step.id}: {out.message}", stats)
+                    if target not in by_id:
+                        return self._fail(ctx, f"分支指向不存在的步骤: {target}", stats)
+                    idx = order[target]
+                    continue
+                return self._fail(ctx, f"步骤 {step.id}: {out.message}", stats)
+        if steps_run >= max_steps:
+            return self._fail(ctx, "步骤数超过上限（可能分支死循环）", stats)
+        if ctx.should_stop():
+            msg = f"{flow.fail_prefix}被中断"
+            return TaskResult.defer(60, msg, reason="cancelled", **stats)
+        msg = flow.done_message or f"{flow.name} 完成"
+        self._log(ctx, "info", "[流] 完成 %s：%s", flow.name, msg)
+        return TaskResult.done(msg, **stats)
+
+    def _fail(self, ctx: Any, message: str, stats: dict[str, Any]) -> TaskResult:
+        flow = self.flow
+        msg = f"{flow.fail_prefix}{message}" if flow.fail_prefix else f"{flow.name} 未完成：{message}"
+        self._log(ctx, "warn", "[流] 失败：%s", msg)
+        return TaskResult.defer(float(flow.defer_seconds), msg, **stats)
+
+
+# ── OCR 文本 / 数值匹配 ────────────────────────────────────────────────────
+def _match_ocr_text(items: Sequence[Any], spec: Mapping[str, Any]) -> Optional[Hit]:
+    kws = _keywords(spec.get("keywords"))
+    regex = spec.get("regex") or spec.get("pattern")
+    exclude = _keywords(spec.get("exclude"))
+    min_conf = float(spec.get("min_conf", 0.4))
+    fallback: Optional[Hit] = None
+    for it in items or []:
+        text = str(getattr(it, "text", "") or "")
+        try:
+            conf = float(getattr(it, "confidence", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            conf = 1.0
+        if conf < min_conf or not text:
+            continue
+        compact = "".join(text.split())
+        if any(e in text or e in compact for e in exclude):
+            continue
+        matched = False
+        if kws and any(k in text or k in compact for k in kws):
+            matched = True
+        if regex:
+            try:
+                if re.search(str(regex), text) or re.search(str(regex), compact):
+                    matched = True
+            except re.error:
+                pass
+        if not matched:
+            continue
+        center = _center_of(it)
+        box = _box_of(it)
+        desc = f"OCR「{text}」"
+        if center is not None:
+            desc += f" @{center[0]},{center[1]}"
+        hit = Hit(ok=True, kind="ocr_text", desc=desc, center=center, box=box,
+                  text=text, score=conf, raw=it)
+        if center is not None:
+            return hit
+        fallback = fallback or hit
+    return fallback
+
+
+def _match_numeric(items: Sequence[Any], spec: Mapping[str, Any]) -> Optional[Hit]:
+    pattern = spec.get("regex") or spec.get("pattern") or r"(-?\d+(?:\.\d+)?)"
+    min_conf = float(spec.get("min_conf", 0.4))
+    min_v = spec.get("min")
+    max_v = spec.get("max")
+    eq_v = spec.get("equals")
+    fallback: Optional[Hit] = None
+    for it in items or []:
+        text = str(getattr(it, "text", "") or "")
+        try:
+            conf = float(getattr(it, "confidence", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            conf = 1.0
+        if conf < min_conf or not text:
+            continue
+        m = re.search(str(pattern), text)
+        if not m:
+            continue
+        raw_num = m.group(1) if m.groups() else m.group(0)
+        try:
+            val = float(raw_num)
+        except (TypeError, ValueError):
+            continue
+        if min_v is not None and val < float(min_v):
+            continue
+        if max_v is not None and val > float(max_v):
+            continue
+        if eq_v is not None and val != float(eq_v):
+            continue
+        center = _center_of(it)
+        box = _box_of(it)
+        desc = f"OCR 数值 {val:g}（{text}）"
+        if center is not None:
+            desc += f" @{center[0]},{center[1]}"
+        hit = Hit(ok=True, kind="numeric", desc=desc, center=center, box=box,
+                  text=text, score=conf, value=val, raw=it)
+        if center is not None:
+            return hit
+        fallback = fallback or hit
+    return fallback
+
+
+# ── 对外入口 ───────────────────────────────────────────────────────────────
+def run_flow(ctx: Any, flow: Any, *, callbacks: Optional[Mapping[str, Callable[..., Any]]] = None,
+             state_detector: Optional[Callable[[Any], Any]] = None,
+             **runner_kwargs: Any) -> TaskResult:
+    """执行一条流程（flow 可为 Flow / dict / YAML 路径），返回 TaskResult。
+
+    - 成功：``TaskResult.done(flow.done_message 或 "<name> 完成")``，stats 含各 step.stats_key
+    - 失败/超时/取消：``TaskResult.defer(...)``，消息写明哪一步没确认到
+    """
+    if isinstance(flow, Mapping):
+        from .loaders import flow_from_dict
+        flow = flow_from_dict(flow)
+    elif isinstance(flow, str):
+        from .loaders import load_flow
+        flow = load_flow(flow)
+    runner = FlowRunner(flow, callbacks=callbacks, state_detector=state_detector,
+                        **runner_kwargs)
+    return runner.run(ctx)

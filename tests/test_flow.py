@@ -1,0 +1,536 @@
+"""测试：声明式流程引擎 bso_gi.flow（识别 / 动作 / 确认 / 分支 / 重试 / 可选 / 取消 / YAML / 样板）。
+
+用法：python tests/test_flow.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from types import SimpleNamespace
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+import tempdir as _td  # noqa: E402
+
+from bso_gi.actions import Actions  # noqa: E402
+from bso_gi.flow import (  # noqa: E402
+    Flow, FlowRunner, Step, flow_from_dict, load_flow, load_flow_text, load_flows_dir,
+    run_flow,
+)
+from bso_gi.tasks.base import TaskResult, Verb  # noqa: E402
+from bso_gi.tasks.builtin import get_actions, set_actions  # noqa: E402
+
+fails = 0
+
+
+def check(name, cond, detail=""):
+    global fails
+    if cond:
+        print(f"  ok    {name}")
+    else:
+        fails += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+def log_has(ctx, needle, level=None):
+    for lv, txt in ctx.log.lines:
+        if needle in txt and (level is None or lv == level):
+            return True
+    return False
+
+
+def log_text(ctx):
+    return "\n".join(f"{lv}: {txt}" for lv, txt in ctx.log.lines)
+
+
+class FakeLog:
+    def __init__(self):
+        self.lines = []
+
+    def _add(self, level, msg, *args):
+        try:
+            text = msg % args if args else str(msg)
+        except Exception:  # noqa: BLE001
+            text = str(msg)
+        self.lines.append((level, text))
+
+    def info(self, msg, *a):
+        self._add("info", msg, *a)
+
+    def action(self, msg, *a):
+        self._add("action", msg, *a)
+
+    def warn(self, msg, *a):
+        self._add("warn", msg, *a)
+
+    def debug(self, msg, *a):
+        self._add("debug", msg, *a)
+
+
+class FakeInput:
+    def __init__(self):
+        self.events = []
+
+    def key_press(self, vk, hold=0.03):
+        self.events.append(("press", int(vk)))
+
+    def type_text(self, text):
+        self.events.append(("type", str(text)))
+
+
+class FakeText:
+    def __init__(self, text, box=(0, 0, 10, 10), confidence=0.95):
+        self.text = text
+        self.box = tuple(box)
+        self.confidence = confidence
+        x, y, w, h = self.box
+        self.x, self.y, self.w, self.h = x, y, w, h
+
+
+class FakeFlowCtx:
+    """流程引擎测试用假 ctx：模板可见集合 / OCR 文本 / 状态 / 输入记录。"""
+
+    def __init__(self):
+        self.log = FakeLog()
+        self.input = FakeInput()
+        self.clicks = []
+        self.sleeps = []
+        self.shots = []
+        self.frames = 0
+        self.invalidations = 0
+        self.visible = set()
+        self.positions = {}
+        self.ocr_items = []
+        self.ocr_regions = []
+        self.current_state = "main_hud"
+        self.stop = False
+        self.after_click_visible = []
+        self.on_sleep = None
+
+    def add_template(self, name, center=(100, 100), score=0.95, visible=True):
+        self.positions[name] = tuple(center)
+        if visible:
+            self.visible.add(name)
+
+    def frame(self, force=False):
+        self.frames += 1
+        return SimpleNamespace(force=force)
+
+    def invalidate(self):
+        self.invalidations += 1
+
+    def _match(self, name):
+        if name not in self.visible or name not in self.positions:
+            return None
+        x, y = self.positions[name]
+        return SimpleNamespace(name=name, center=(int(x), int(y)), score=0.95,
+                               box=(int(x) - 5, int(y) - 5, 10, 10))
+
+    def find(self, name, **kw):
+        return self._match(name)
+
+    def find_on(self, frame, name, **kw):
+        return self._match(name)
+
+    def wait(self, name, timeout=1.0, threshold=0.85, **kw):
+        return self._match(name)
+
+    def read_text(self, region, min_conf=0.4):
+        self.ocr_regions.append(tuple(region) if region else None)
+        return [it for it in self.ocr_items if it.confidence >= min_conf]
+
+    def click(self, x, y, button="left", jitter=True):
+        self.clicks.append((int(x), int(y)))
+        if self.after_click_visible:
+            names = self.after_click_visible.pop(0)
+            for n in names or []:
+                self.visible.add(n)
+
+    def snapshot(self, tag="snap"):
+        self.shots.append(tag)
+        return f"/tmp/{tag}.png"
+
+    def should_stop(self):
+        return bool(self.stop)
+
+    def sleep(self, seconds):
+        self.sleeps.append(round(float(seconds), 3))
+        if self.on_sleep is not None:
+            self.on_sleep(seconds)
+
+
+set_actions(Actions())
+
+print("flow：基础识别 / 点击 / 日志")
+print("-" * 58)
+
+ctx = FakeFlowCtx()
+ctx.add_template("btn_a", (120, 240), 0.96)
+flow = flow_from_dict({
+    "name": "t_click",
+    "steps": [
+        {"id": "click_a", "recognize": {"type": "template", "name": "btn_a", "threshold": 0.8},
+         "action": {"type": "click"}},
+    ],
+})
+res = run_flow(ctx, flow)
+check("模板命中 → 结果 done", res.verb is Verb.DONE, f"{res.verb} {res.message}")
+check("点击落在模板中心 (120,240)", ctx.clicks == [(120, 240)], str(ctx.clicks))
+check("日志含 [流] 命中 + 模板名/坐标 + [流] 点击",
+      log_has(ctx, "[流] 命中 click_a") and log_has(ctx, "btn_a")
+      and log_has(ctx, "@120,240") and log_has(ctx, "[流] 点击"), log_text(ctx))
+check("动作后 invalidate（下一步识别用新帧）", ctx.invalidations >= 1)
+
+print("\nflow：识别超时 → defer 不执行动作")
+print("-" * 58)
+ctx = FakeFlowCtx()
+flow = flow_from_dict({
+    "name": "t_timeout",
+    "steps": [
+        {"id": "miss", "recognize": {"type": "template", "name": "not_here"},
+         "action": {"type": "click"}, "timeout": 0.08, "poll_interval": 0.01, "retry": 0},
+        {"id": "never", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "should_not"}},
+    ],
+})
+t0 = time.time()
+res = run_flow(ctx, flow, callbacks={"should_not": lambda c, s: ctx.clicks.append((-1, -1))})
+dt = time.time() - t0
+check("识别超时 → defer（不 done）", res.verb is Verb.DEFER, f"{res.verb} {res.message}")
+check("失败文案写明步骤与没等到什么",
+      "miss" in res.message and "没等到" in res.message and "not_here" in res.message,
+      res.message)
+check("没命中不点击、不进入下一步", ctx.clicks == [] and (-1, -1) not in ctx.clicks)
+check("日志有 [没找到] 等待重试 + [未确认]（超时）",
+      log_has(ctx, "[没找到] 模板 not_here，等待重试")
+      and log_has(ctx, "[未确认] 步骤 miss 没等到"), log_text(ctx))
+check("超时按配置收尾（<1s）", dt < 1.0, f"{dt:.2f}s")
+
+print("\nflow：expect 确认 → 失败重试 → 成功继续")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.add_template("src", (10, 20), 0.93)
+ctx.positions["target"] = (500, 600)
+# 第 1 次点击不出现 target；第 2 次点击后才出现
+ctx.after_click_visible = [[], ["target"]]
+flow = flow_from_dict({
+    "name": "t_retry",
+    "defaults": {"timeout": 0.08, "poll_interval": 0.01},
+    "steps": [
+        {"id": "confirm_me",
+         "recognize": {"type": "template", "name": "src"},
+         "action": {"type": "click"},
+         "expect": {"type": "template", "name": "target"},
+         "retry": 1},
+        {"id": "after", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "mark"}},
+    ],
+})
+called = []
+res = run_flow(ctx, flow, callbacks={"mark": lambda c, s: called.append("after") or True})
+check("第一次没确认 → 重试点击后确认 → 流程 done",
+      res.verb is Verb.DONE and len(ctx.clicks) == 2 and ctx.clicks == [(10, 20), (10, 20)],
+      f"{res.verb} {res.message} clicks={ctx.clicks}")
+check("重试后继续下一步 after", called == ["after"], str(called))
+check("日志有 [未确认] 点…后没出现…，重试1 + [确认] 点… → 看到模板 target",
+      log_has(ctx, "[未确认] 点confirm_me后没出现模板 target，重试1")
+      and log_has(ctx, "[确认] 点confirm_me → 看到模板 target"), log_text(ctx))
+
+print("\nflow：expect 一直不出现 → 重试耗尽 → defer，不进入下一步")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.add_template("src", (10, 20), 0.93)
+flow = flow_from_dict({
+    "name": "t_expect_fail",
+    "defaults": {"timeout": 0.06, "poll_interval": 0.01},
+    "steps": [
+        {"id": "confirm_fail",
+         "recognize": {"type": "template", "name": "src"},
+         "action": {"type": "click"},
+         "expect": {"type": "template", "name": "target"},
+         "retry": 1},
+        {"id": "should_not", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "mark"}},
+    ],
+})
+called = []
+res = run_flow(ctx, flow, callbacks={"mark": lambda c, s: called.append("bad") or True})
+check("重试耗尽 → defer（不假 done）", res.verb is Verb.DEFER and "confirm_fail" in res.message
+      and "target" in res.message, f"{res.verb} {res.message}")
+check("尝试次数 = 1+retry（点击 2 次），下一步未执行",
+      len(ctx.clicks) == 2 and called == [], f"clicks={ctx.clicks} called={called}")
+check("日志有 [未确认]（重试）", log_has(ctx, "[未确认] 点confirm_fail后没出现"), log_text(ctx))
+
+print("\nflow：optional 可选步骤失败 → 跳过继续")
+print("-" * 58)
+ctx = FakeFlowCtx()
+flow = flow_from_dict({
+    "name": "t_optional",
+    "defaults": {"timeout": 0.05, "poll_interval": 0.01},
+    "steps": [
+        {"id": "maybe", "recognize": {"type": "template", "name": "maybe_here"},
+         "action": {"type": "click"}, "optional": True, "retry": 0},
+        {"id": "then", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "mark"}},
+    ],
+})
+called = []
+res = run_flow(ctx, flow, callbacks={"mark": lambda c, s: called.append("then") or True})
+check("optional 步骤超时被跳过，后续步骤执行、流程 done",
+      res.verb is Verb.DONE and called == ["then"] and ctx.clicks == [],
+      f"{res.verb} {res.message} called={called}")
+check("日志有可选跳过", log_has(ctx, "可选，跳过"), log_text(ctx))
+
+print("\nflow：branch 成功/失败分支")
+print("-" * 58)
+ctx = FakeFlowCtx()
+called = []
+flow = flow_from_dict({
+    "name": "t_branch",
+    "defaults": {"timeout": 0.05, "poll_interval": 0.01},
+    "steps": [
+        {"id": "probe", "recognize": {"type": "template", "name": "absent"},
+         "action": {"type": "none"}, "branch": {"failure": "fallback"}},
+        {"id": "normal", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "mark_normal"}},
+        {"id": "fallback", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "mark_fallback"}, "branch": {"success": "end"}},
+        {"id": "after_fallback", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "mark_after"}},
+    ],
+})
+cbs = {
+    "mark_normal": lambda c, s: called.append("normal") or True,
+    "mark_fallback": lambda c, s: called.append("fallback") or True,
+    "mark_after": lambda c, s: called.append("after") or True,
+}
+res = run_flow(ctx, flow, callbacks=cbs)
+check("识别失败 → 走 failure 分支；success=end 结束；不跑中间/后续步骤",
+      res.verb is Verb.DONE and called == ["fallback"], f"{res.verb} {res.message} {called}")
+check("日志有失败分支跳转", log_has(ctx, "失败分支 fallback"), log_text(ctx))
+
+ctx = FakeFlowCtx()
+called = []
+flow = flow_from_dict({
+    "name": "t_branch_success",
+    "steps": [
+        {"id": "s1", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "a"}, "branch": {"success": "end"}},
+        {"id": "s2", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "b"}},
+    ],
+})
+res = run_flow(ctx, flow, callbacks={
+    "a": lambda c, s: called.append("a") or True,
+    "b": lambda c, s: called.append("b") or True,
+})
+check("success 分支指向 end → 跳过后续步骤", res.verb is Verb.DONE and called == ["a"], str(called))
+
+print("\nflow：动作类型（key / type_text / wait / snapshot / 显式模板&OCR click / call）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.add_template("explicit_btn", (7, 8), 0.9)
+ctx.ocr_items.append(FakeText("确认", (300, 400, 40, 20), 0.99))
+seen = []
+flow = flow_from_dict({
+    "name": "t_actions",
+    "steps": [
+        {"id": "key", "recognize": {"type": "always"}, "action": {"type": "key", "name": "escape"}},
+        {"id": "text", "recognize": {"type": "always"}, "action": {"type": "type_text", "text": "abc"}},
+        {"id": "wait", "recognize": {"type": "always"}, "action": {"type": "wait", "seconds": 0.3}},
+        {"id": "snap", "recognize": {"type": "always"}, "action": {"type": "snapshot", "name": "shot1"}},
+        {"id": "click_tpl", "recognize": {"type": "always"},
+         "action": {"type": "click", "template": "explicit_btn", "threshold": 0.8}},
+        {"id": "click_ocr", "recognize": {"type": "always"},
+         "action": {"type": "click", "ocr": {"keywords": ["确认"], "region": [280, 380, 120, 80], "min_conf": 0.5}}},
+        {"id": "call", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "cb"}},
+    ],
+})
+res = run_flow(ctx, flow, callbacks={"cb": lambda c, s: seen.append("cb") or True})
+check("全部动作步骤 done", res.verb is Verb.DONE, f"{res.verb} {res.message}")
+check("key 走 Actions（escape=VK 27）", ("press", 27) in ctx.input.events, str(ctx.input.events))
+check("type_text 调用 ctx.input.type_text", ("type", "abc") in ctx.input.events, str(ctx.input.events))
+check("wait 调用 ctx.sleep(0.3)", 0.3 in ctx.sleeps, str(ctx.sleeps))
+check("snapshot 记录 tag", ctx.shots == ["shot1"], str(ctx.shots))
+check("显式模板点击 (7,8) / OCR 点击文字框中心 (320,410)",
+      ctx.clicks == [(7, 8), (320, 410)], str(ctx.clicks))
+check("call 回调被调用", seen == ["cb"], str(seen))
+check("OCR 用了指定 region", (280, 380, 120, 80) in ctx.ocr_regions, str(ctx.ocr_regions))
+
+print("\nflow：识别类型 state / numeric / ocr_text(regex) / always")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.current_state = "home_hub"
+ctx.ocr_items = [FakeText("体力 150/200", (10, 10, 100, 20), 0.9),
+                 FakeText("订单看板", (500, 900, 80, 20), 0.95)]
+flow = flow_from_dict({
+    "name": "t_recognizers",
+    "steps": [
+        {"id": "st", "recognize": {"type": "state", "state": "home_hub"}, "action": {"type": "none"}},
+        {"id": "num", "recognize": {"type": "numeric", "region": [0, 0, 200, 60],
+                                    "regex": r"(\d+)/\d+", "min": 100, "max": 200},
+         "action": {"type": "none"}},
+        {"id": "re", "recognize": {"type": "ocr_text", "regex": r"订单\s*看板",
+                                   "region": [450, 850, 300, 100], "min_conf": 0.5},
+         "action": {"type": "none"}},
+        {"id": "any", "recognize": {"type": "any", "of": [
+            {"type": "template", "name": "nope"}, {"type": "always"}]}, "action": {"type": "none"}},
+        {"id": "all", "recognize": {"type": "all", "of": [
+            {"type": "state", "state": "home_hub"},
+            {"type": "ocr_text", "keywords": ["订单看板"]}]}, "action": {"type": "none"}},
+    ],
+})
+res = run_flow(ctx, flow, state_detector=lambda f: ctx.current_state)
+check("state / numeric(范围) / regex / any / all 全部识别命中", res.verb is Verb.DONE,
+      f"{res.verb} {res.message}")
+check("日志显示数值/状态/OCR 内容",
+      log_has(ctx, "OCR 数值 150") and log_has(ctx, "状态 home_hub")
+      and log_has(ctx, "OCR「订单看板」"), log_text(ctx))
+
+ctx = FakeFlowCtx()
+ctx.current_state = "main_hud"
+flow = flow_from_dict({"name": "t_numeric_fail", "defaults": {"timeout": 0.05},
+                       "steps": [{"id": "num", "recognize": {"type": "numeric",
+                                                             "region": [0, 0, 200, 60],
+                                                             "regex": r"(\d+)/\d+", "min": 300},
+                                  "action": {"type": "none"}}]})
+ctx.ocr_items = [FakeText("150/200", (0, 0, 100, 20), 0.9)]
+res = run_flow(ctx, flow)
+check("数值不在范围内 → 不算命中 → defer", res.verb is Verb.DEFER, f"{res.verb} {res.message}")
+
+print("\nflow：取消（cancel）/ 复用 TaskContext 状态")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.on_sleep = lambda s: setattr(ctx, "stop", True)
+flow = flow_from_dict({"name": "t_cancel", "defaults": {"timeout": 0.3, "poll_interval": 0.02},
+                       "steps": [{"id": "wait_forever",
+                                  "recognize": {"type": "template", "name": "absent"},
+                                  "action": {"type": "click"}}]})
+res = run_flow(ctx, flow)
+check("取消 → defer + reason=cancelled + 文案被中断",
+      res.verb is Verb.DEFER and res.reason == "cancelled" and "被中断" in res.message,
+      f"{res.verb} {res.reason} {res.message}")
+check("取消后没有点击", ctx.clicks == [])
+check("日志有 [流] 中断", log_has(ctx, "[流] 中断"), log_text(ctx))
+
+print("\nflow：YAML 加载（文本 / 文件 / 目录）")
+print("-" * 58)
+yaml_text = """
+name: yaml_demo
+description: 加载测试
+done_message: yaml 流程完成
+defaults: {timeout: 0.05, poll_interval: 0.01, retry: 0}
+steps:
+  - id: see
+    recognize: {type: ocr_text, keywords: ["开始旅程"], region: [0, 0, 400, 200], min_conf: 0.5}
+    action: {type: none}
+    stats_key: 看见开始
+  - id: click_ok
+    recognize: {type: template, name: ok_btn, threshold: 0.85}
+    action: {type: click}
+    expect: {type: template, name: next_btn, threshold: 0.85}
+    stats_key: 点确认
+"""
+flow = load_flow_text(yaml_text, source="<test>")
+check("load_flow_text：name/steps/defaults/done_message 正确",
+      isinstance(flow, Flow) and flow.name == "yaml_demo" and len(flow.steps) == 2
+      and flow.steps[0].recognize["type"] == "ocr_text"
+      and flow.steps[1].stats_key == "点确认" and flow.defaults["timeout"] == 0.05,
+      repr(flow))
+ctx = FakeFlowCtx()
+ctx.ocr_items = [FakeText("开始旅程", (200, 300, 120, 30), 0.95)]
+ctx.add_template("ok_btn", (50, 60), 0.9)
+ctx.add_template("next_btn", (70, 80), 0.9)
+res = run_flow(ctx, flow)
+check("YAML 流程运行 done，stats_key 记录 ✓",
+      res.verb is Verb.DONE and res.message == "yaml 流程完成"
+      and res.stats.get("看见开始") == "✓" and res.stats.get("点确认") == "✓",
+      f"{res.verb} {res.message} {res.stats}")
+check("YAML 命中 OCR 文字框后下一步点模板中心",
+      ctx.clicks == [(50, 60)], str(ctx.clicks))
+
+flows_dir = os.path.join(ROOT, "configs", "flows")
+sample = load_flow(os.path.join(flows_dir, "home_base.yaml"))
+all_flows = load_flows_dir(flows_dir)
+check("configs/flows/home_base.yaml 可加载并登记在目录里",
+      sample.name == "home_base" and "home_base" in all_flows and len(sample.steps) >= 10,
+      f"{sample.name} {len(sample.steps)}")
+check("home_base YAML 每步有 recognize/action，关键点击步有 expect 确认",
+      all(s.recognize and s.action for s in sample.steps)
+      and all(s.expect is not None for s in sample.steps if s.id in (
+          "enter_hub", "basket1", "basket2", "sell", "sell_orders", "farm", "collect",
+          "seed_manage", "seed_add", "seed_close")),
+      str([(s.id, s.expect is not None) for s in sample.steps]))
+check("home_base YAML 不含坐标兜底常量（流程里没有 point/fallback/坐标字段）",
+      "fallback" not in open(os.path.join(flows_dir, "home_base.yaml"), encoding="utf-8").read().lower()
+      and "point" not in open(os.path.join(flows_dir, "home_base.yaml"), encoding="utf-8").read().lower())
+
+print("\nflow：home_base 样板流程等价性（全部走模板/OCR + 回调）")
+print("-" * 58)
+ctx = FakeFlowCtx()
+for _name, _xy in {
+    "home_hub_title": (100, 45),
+    "home_hub_basket_buildings": (385, 730),
+    "home_hub_basket_ranch": (1675, 870),
+    "harvest_popup_close": (1815, 230),
+    "home_hub_sell": (305, 850),
+    "sell_page_title": (120, 48),
+    "sell_page_orders": (100, 1000),
+    "order_board_title": (160, 40),
+    "home_hub_farm": (1293, 985),
+    "home_collect_all": (1385, 930),
+    "home_seed_manage": (1595, 950),
+    "home_seed_add": (1699, 973),
+}.items():
+    ctx.add_template(_name, _xy, 0.95)
+calls = []
+
+
+def cb_goto_hub(c, step):
+    calls.append("goto_hub")
+    return True
+
+
+def cb_order_board(c, step):
+    calls.append("order_board")
+    return TaskResult.done("订单看板没有「材料不足」的订单")
+
+
+res = run_flow(ctx, sample, callbacks={"goto_hub": cb_goto_hub,
+                                      "order_board_and_back": cb_order_board})
+check("样板流程 done / 文案=家园基础流程完成",
+      res.verb is Verb.DONE and res.message == "家园基础流程完成",
+      f"{res.verb} {res.message}")
+expected_stats = {
+    "家园中枢": "✓", "篮1": "✓", "篮2": "✓", "货品出售": "✓",
+    "订单看板": "订单看板没有「材料不足」的订单", "耕作小屋": "✓",
+    "一键收取": "✓", "种子管理": "✓", "一键添加": "✓",
+}
+check("样板流程 stats 与旧任务字段等价（各步 ✓；订单看板保留子任务文案）",
+      all(res.stats.get(k) == v for k, v in expected_stats.items()),
+      str(res.stats))
+expected_clicks = [
+    (385, 730), (1815, 230), (1675, 870), (1815, 230),
+    (305, 850), (100, 1000), (1293, 985), (1385, 930),
+    (1815, 230), (1595, 950), (1699, 973),
+]
+check("每次点击都来自识别中心（篮1/弹窗/篮2/出售/订单看板/耕作/收取/种子管理/一键添加）",
+      ctx.clicks == expected_clicks, f"{ctx.clicks} != {expected_clicks}")
+check("回调按顺序调用：goto_hub → order_board",
+      calls == ["goto_hub", "order_board"], str(calls))
+check("最后关种子仓库 = escape(VK 27)，没有其它坐标兜底点击",
+      ("press", 27) in ctx.input.events and not any(
+          n in ctx.clicks for n in [(93, 1038), (578, 1006), (970, 500)]),
+      f"events={ctx.input.events} clicks={ctx.clicks}")
+check("日志有 [流] 命中 / [确认] / [流] 完成",
+      log_has(ctx, "[流] 命中 basket1") and log_has(ctx, "[确认] 点basket1 → 看到")
+      and log_has(ctx, "[确认] 点sell_orders → 看到模板 order_board_title")
+      and log_has(ctx, "[流] 完成 home_base"), log_text(ctx)[-2000:])
+
+print("-" * 58)
+print("全部通过" if fails == 0 else f"{fails} 个失败")
+sys.exit(0 if fails == 0 else 1)

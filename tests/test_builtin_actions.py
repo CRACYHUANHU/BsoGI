@@ -37,7 +37,7 @@ from bso_gi.actions import Actions  # noqa: E402
 from bso_gi.tasks.base import TaskContext  # noqa: E402
 from bso_gi.tasks.builtin import get_actions, set_actions  # noqa: E402
 from bso_gi.tasks.builtin.claim_rewards import ClaimRewardsTask  # noqa: E402
-from bso_gi.tasks.builtin.home_base import MENU_HUB, HomeBaseTask  # noqa: E402
+from bso_gi.tasks.builtin.home_base import HomeBaseTask  # noqa: E402
 from bso_gi.tasks.builtin.menu_roundtrip import MenuRoundTripTask  # noqa: E402
 from bso_gi.tasks.builtin.order_board import BTN_START, QTY_FIELD, OrderBoardTask  # noqa: E402
 from bso_gi.tasks.builtin.self_check import SelfCheckTask  # noqa: E402
@@ -274,164 +274,37 @@ check("common/ui.py back_to_main：走 get_actions().press(ctx, \"escape\")",
 
 # ════════════════════════════════════════════════════════════════════════
 print()
-print("home_base：进入中枢 / 模板+OCR 兜底 / 失败不报 done")
+print("home_base：声明式 Flow 样板任务（configs/flows/home_base.yaml）")
 print("-" * 56)
 
-from bso_gi.tasks.builtin.home_base import (  # noqa: E402
-    FARM_COLLECT_REGION, HUB_FARM_REGION, HUB_ORDERS_REGION, HUB_SELL_REGION,
-    SEED_ADD_REGION,
-)
+_flow_path = HomeBaseTask._flow_path()
+check("home_base：流程定义来自 configs/flows/home_base.yaml（可加载）",
+      bool(_flow_path) and _flow_path.endswith("home_base.yaml")
+      and os.path.exists(_flow_path), _flow_path)
+from bso_gi.flow import load_flow  # noqa: E402
+_hb_flow = load_flow(_flow_path)
+check("home_base：YAML 步骤齐全（两篮/出售/订单看板/耕作/收取/种子管理/种子添加/关种子页）",
+      all(sid in {s.id for s in _hb_flow.steps} for sid in (
+          "enter_hub", "basket1", "basket2", "sell", "sell_orders", "order_board",
+          "farm", "collect", "seed_manage", "seed_add", "seed_close")),
+      str([s.id for s in _hb_flow.steps]))
 
-
-def _ft(text, box, conf=0.9):
-    x, y, w, h = box
-    return SimpleNamespace(text=text, box=box, confidence=conf, x=x, y=y, w=w, h=h)
-
-
-def log_has(ctx, level, needle):
-    return any(lv == level and needle in txt for lv, txt in ctx.log.lines)
-
-
-class HomeFakeCtx(FakeCtx):
-    """按区域返回 OCR 文本的家园假 ctx（模板命中仍走 FakeCtx.found）。"""
-
-    def __init__(self, *, texts_by_region=None, **kw):
-        super().__init__(**kw)
-        self.texts_by_region = {tuple(k): list(v) for k, v in (texts_by_region or {}).items()}
-        self.regions_read = []
-
-    def read_text(self, region, **kw):
-        if region is None:
-            return []
-        key = tuple(region)
-        self.regions_read.append(key)
-        return list(self.texts_by_region.get(key, []))
-
-
-class HomeEntryInput(FakeInput):
-    """ESC 在「大世界 → ESC 菜单 → 家园中枢」之间切换；给 _goto_hub 测试用。"""
-
-    def __init__(self, ctx):
-        super().__init__()
-        self.ctx = ctx
-
-    def key_press(self, vk, hold=0.03):
-        super().key_press(vk, hold)
-        c = self.ctx
-        if int(vk) == 27:
-            if c.hub_open:
-                c.hub_open = False
-                c.world = True
-            elif c.menu_open:
-                c.menu_open = False
-            elif c.world:
-                c.menu_open = True
-
-
-class HomeEntryCtx(HomeFakeCtx):
-    """动态状态：一开始在大世界；ESC 开菜单；点菜单「家园」进入中枢。"""
-
-    def __init__(self, **kw):
-        super().__init__(**kw)
-        self.menu_open = False
-        self.hub_open = False
-        self.world = True
-        self.input = HomeEntryInput(self)
-
-    def has(self, name, **kw):
-        if name == "home_hub_title":
-            return self.hub_open
-        if name in ("menu_btn_home", "menu_btn_mail"):
-            return self.menu_open
-        if name == "hud_minimap":
-            return self.world and not self.menu_open and not self.hub_open
-        return super().has(name, **kw)
-
-    def click(self, x, y, button="left", jitter=True):
-        super().click(x, y, button, jitter)
-        if self.menu_open:
-            self.menu_open = False
-            self.hub_open = True
-
-
-# 12-16 实机修复：① 进不了家园中枢时不再盲点 → 明确 defer，不报 done
 ctx = FakeCtx()
 res = HomeBaseTask({}).run(ctx)
-check("home_base：进不了家园中枢 → defer（不再报 done）",
-      res.verb.value == "defer" and "没进入家园中枢" in res.message,
-      f"{res.verb.value} {res.message}")
-check("home_base：进不了中枢时所有步骤记 ×，不盲点 (93,1038)",
-      all(res.stats.get(k) == "×" for k in ("篮1", "篮2", "货品出售", "订单看板",
-                                            "耕作小屋", "一键收取", "种子管理", "一键添加"))
-      and (93, 1038) not in ctx.clicked, str(res.stats))
-check("home_base：进不了中枢时不盲点菜单坐标；ESC 仍走 escape（VK 27）",
-      MENU_HUB not in ctx.clicked
-      and presses(ctx) and all(p == ("press", 27, 0.03) for p in presses(ctx)),
-      str(presses(ctx)))
-check("home_base：失败留下 [家园] 日志（不再静默）",
-      log_has(ctx, "warn", "没能进入家园中枢"), str(ctx.log.lines[-3:]))
-
-# ② 大世界 → ESC 菜单 → 点菜单「家园」→ 中枢（验证不再盲按 ESC+盲点）
-found_all = {"home_hub_basket_buildings", "home_hub_basket_ranch", "home_hub_sell",
-             "home_hub_farm", "home_collect_all", "home_seed_manage", "order_board_title"}
-ctx = HomeEntryCtx(found=set(found_all),
-                   texts_by_region={SEED_ADD_REGION: [_ft("添加", (1672, 963, 50, 28), 0.46)]})
-res = HomeBaseTask({}).run(ctx)
-check("home_base：大世界先 ESC 开菜单 → 点「家园」→ 等 home_hub_title → 全流程 done",
-      res.verb.value == "done" and res.message == "家园基础流程完成"
-      and all(res.stats.get(k) == "✓" for k in ("篮1", "篮2", "货品出售",
-                                                "耕作小屋", "一键收取", "种子管理", "一键添加")),
-      f"{res.verb.value} {res.message} {res.stats}")
-check("home_base：进入中枢是「先开菜单再点」，且 ESC 只走 escape（VK 27）",
-      ctx.clicked[:1] == [MENU_HUB] and (93, 1038) in ctx.clicked
-      and presses(ctx) == [("press", 27, 0.03), ("press", 27, 0.03)],
-      f"clicks={ctx.clicked[:3]} presses={presses(ctx)}")
-check("home_base：没有走 ctx.input.hotkey 直调、日志有进入中枢与步骤点击",
-      all(e[0] != "hotkey" for e in ctx.input.events)
-      and log_has(ctx, "action", "点兜底 (578,1006)")
-      and log_has(ctx, "info", "进入家园中枢成功"),
-      str(ctx.log.lines[:4]))
-
-# ③ 已在中枢：不按 ESC 直接开始；模板缺失的按钮走 OCR 兜底
-ctx = HomeFakeCtx(
-    found={"home_hub_title", "home_hub_basket_buildings", "home_hub_basket_ranch",
-           "home_seed_manage", "order_board_title"},
-    texts_by_region={
-        HUB_SELL_REGION: [_ft("货品出售", (265, 825, 101, 35), 0.99)],
-        HUB_FARM_REGION: [_ft("进作小屋", (1252, 994, 72, 21), 0.94)],
-        FARM_COLLECT_REGION: [_ft("收取", (1370, 866, 64, 27), 0.95)],
-        SEED_ADD_REGION: [_ft("添加", (1672, 963, 50, 28), 0.46)],
-    })
-res = HomeBaseTask({}).run(ctx)
-check("home_base：已在中枢不按 ESC（只有最后关种子页 1 次 escape）",
-      presses(ctx) == [("press", 27, 0.03)], str(presses(ctx)))
-check("home_base：经营按钮模板没命中 → OCR 兜底点击，流程 done",
-      res.verb.value == "done" and all(res.stats.get(k) == "✓" for k in (
-          "篮1", "篮2", "货品出售", "耕作小屋", "一键收取", "种子管理", "一键添加")),
-      f"{res.verb.value} {res.message} {res.stats}")
-check("home_base：OCR 兜底点的是标签中心（出售 315,842 / 耕作 1288,1004 / 收取 1402,879 / 添加 1697,977）",
-      (315, 842) in ctx.clicked and (1288, 1004) in ctx.clicked
-      and (1402, 879) in ctx.clicked and (1697, 977) in ctx.clicked,
-      str(ctx.clicked))
-check("home_base：日志打出 OCR 兜底来源",
-      log_has(ctx, "action", "home_hub_sell 模板没命中，OCR 兜底")
-      and log_has(ctx, "action", "home_hub_farm 模板没命中，OCR 兜底")
-      and log_has(ctx, "action", "home_collect_all 模板没命中，OCR 兜底")
-      and log_has(ctx, "action", "种子管理点「一键添加」"),
-      str([x for x in ctx.log.lines if "OCR" in x[1]][:4]))
-
-# ④ 关键步骤失败（篮子/种子管理模板没命中）→ defer + 列出未完成步骤
-ctx = HomeFakeCtx(found={"home_hub_title", "order_board_title"})
-res = HomeBaseTask({}).run(ctx)
-check("home_base：关键步骤失败 → defer 并在文案列出未完成步骤（不报 done）",
+check("home_base：没进中枢/识别不到 → defer（不假 done），不盲点任何坐标",
       res.verb.value == "defer" and "家园流程未完成" in res.message
-      and "篮1" in res.message and "种子管理" in res.message
-      and res.stats.get("篮1") == "×" and res.stats.get("种子管理") == "×",
-      f"{res.verb.value} {res.message} {res.stats}")
-check("home_base：失败时每步都有 [家园] 警告日志",
-      log_has(ctx, "warn", "没找到 home_hub_basket_buildings")
-      and log_has(ctx, "warn", "没找到 home_seed_manage"),
-      str([x for x in ctx.log.lines if x[0] == "warn"][:4]))
+      and ("enter_hub" in res.message or "goto_hub" in res.message)
+      and ctx.clicked == [], f"{res.verb} {res.message} clicks={ctx.clicked}")
+check("home_base：ESC 仍走 escape（VK 27），失败日志可见",
+      presses(ctx) and all(p == ("press", 27, 0.03) for p in presses(ctx))
+      and any("没能进入家园中枢" in t for _, t in ctx.log.lines)
+      and any("[流]" in t for _, t in ctx.log.lines),
+      str(presses(ctx)) + " | " + str(ctx.log.lines[-4:]))
+check("home_base：流程 stats 含各步字段（失败记 ×）",
+      all(k in res.stats for k in ("家园中枢", "篮1", "篮2", "货品出售", "订单看板",
+                                   "耕作小屋", "一键收取", "种子管理", "一键添加")),
+      str(res.stats))
+
 
 # ════════════════════════════════════════════════════════════════════════
 print()

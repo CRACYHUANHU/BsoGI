@@ -45,6 +45,11 @@ log = logging.getLogger(__name__)
 #: ``open_game`` 就是用来拉起游戏 / 等窗口的——没窗口时不能先要求 App，否则一条龙第一步就死。
 _WINDOWLESS_TASK_NAMES = ("open_game",)
 
+#: screen_state 里算「还没进游戏」的状态（标题 / 加载 / 未知）；其它（main_hud、home_*、menu、mail…）算就绪
+_GAME_UNREADY_STATES = ("title", "loading", "unknown")
+#: 标题画面「开始旅程」OCR 关键词（与 launcher 保持一致）
+_START_JOURNEY_TEXTS = ("开始旅程", "始旅程", "開始旅程")
+
 
 # ── 默认依赖（测试可注入）────────────────────────────────────────────────────
 def _default_app_factory():
@@ -105,12 +110,23 @@ class TaskCoordinator:
         prepare: Optional[Callable[[Any], None]] = None,
         resident_retry_delay: float = 2.0,
         notifier: Any = None,
+        game_ready_timeout: float = 180.0,
+        game_ready_poll: float = 2.0,
+        game_ready_detector: Optional[Callable[[Any], Any]] = None,
+        game_ready_click_title: bool = True,
+        game_ready_defer_seconds: float = 120.0,
     ):
         self._app_factory = app_factory or _default_app_factory
         self._task_factory = task_factory or _default_task_factory
         self._tasks_provider = tasks_provider or _default_tasks_provider
         self._prepare = _default_prepare if prepare is None else prepare
         self._session_override = session
+        #: 需要窗口的任务开跑前，先确认游戏已进入屏幕（title/loading/unknown 不算就绪）
+        self.game_ready_timeout = max(0.0, float(game_ready_timeout))
+        self.game_ready_poll = max(0.05, float(game_ready_poll))
+        self.game_ready_detector = game_ready_detector
+        self.game_ready_click_title = bool(game_ready_click_title)
+        self.game_ready_defer_seconds = max(1.0, float(game_ready_defer_seconds))
         #: 通知中心（Notifier）；None = 进程级默认（bso_gi.notify.get_notifier()）
         self._notifier = notifier
         self._listeners: list[Callable[[SchedulerEvent], None]] = []
@@ -614,6 +630,136 @@ class TaskCoordinator:
             run_id=run_id,
         )
 
+    # ── 游戏就绪等待（标题/加载/unknown 不算就绪）────────────────────────
+    def _probe_game_state(self, ctx: Any) -> tuple[str, Any]:
+        """抓新帧并识别 screen_state；识别失败/抓不到帧 → ("unknown", frame)。"""
+        frame = None
+        try:
+            ctx.invalidate()
+            frame = ctx.frame(force=True)
+        except Exception:  # noqa: BLE001
+            try:
+                frame = ctx.grab_or_none()
+            except Exception:  # noqa: BLE001
+                frame = None
+        if self.game_ready_detector is not None:
+            try:
+                res = self.game_ready_detector(frame)
+                if isinstance(res, (tuple, list)):
+                    state = str(res[0] if res else "")
+                else:
+                    state = str(res or "")
+                return (state or "unknown"), frame
+            except Exception:  # noqa: BLE001
+                return "unknown", frame
+        if frame is None:
+            return "unknown", frame
+        try:
+            from ..vision.screen_state import detect_state
+            state = detect_state(frame)[0]
+            return (str(state) if state else "unknown"), frame
+        except Exception:  # noqa: BLE001
+            return "unknown", frame
+
+    def _try_click_start_journey(self, ctx: Any, frame: Any) -> bool:
+        """标题画面：只按 OCR 命中的「开始旅程」文字框中心点击（不写死坐标）。"""
+        if not self.game_ready_click_title:
+            return False
+        items: list[Any] = []
+        try:
+            ocr = getattr(ctx, "ocr", None)
+            if frame is not None and ocr is not None and getattr(ocr, "available", True):
+                items = list(ocr.read(frame, None, min_conf=0.5) or [])
+        except Exception:  # noqa: BLE001
+            items = []
+        if not items:
+            try:
+                items = list(ctx.read_text((0, 0, 1920, 1080), min_conf=0.5) or [])
+            except Exception:  # noqa: BLE001
+                items = []
+        for it in items:
+            text = str(getattr(it, "text", "") or "")
+            if not any(k in text for k in _START_JOURNEY_TEXTS):
+                continue
+            box = getattr(it, "box", None)
+            center = getattr(it, "center", None)
+            try:
+                if center is not None:
+                    cx, cy = int(center[0]), int(center[1])
+                elif box is not None and len(box) >= 4:
+                    cx, cy = int(box[0] + box[2] // 2), int(box[1] + box[3] // 2)
+                else:
+                    continue
+            except (TypeError, ValueError, IndexError):
+                continue
+            try:
+                ctx.click(cx, cy)
+                ctx.log.action("[等待] 标题画面：OCR 找到「开始旅程」(%d,%d)，点一下", cx, cy)
+            except Exception:  # noqa: BLE001
+                return False
+            try:
+                ctx.invalidate()
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        return False
+
+    def _wait_game_ready(self, ctx: Any, cancel_event: Any, task_name: str) -> tuple[bool, str]:
+        """轮询等游戏进入就绪画面；返回 (ready, last_state)。
+
+        - title / loading / unknown → 等待（每 game_ready_poll 秒抓新帧重试），最多 game_ready_timeout 秒；
+        - title 且 OCR 读到「开始旅程」→ 顺手点一下再继续等；
+        - 日志：[等待] 游戏还在 title，2 秒后重试 / [就绪] 游戏已进入 main_hud，开始 <task>。
+        """
+        timeout = self.game_ready_timeout
+        poll = self.game_ready_poll
+        start = time.time()
+        deadline = start + timeout
+        state = "unknown"
+        last_log_at = 0.0
+        last_logged_state = ""
+        attempt = 0
+        while True:
+            if cancel_event.is_set() or self._shutdown:
+                return False, state
+            attempt += 1
+            state, frame = self._probe_game_state(ctx)
+            if state not in _GAME_UNREADY_STATES:
+                msg = f"[就绪] 游戏已进入 {state}，开始 {task_name}"
+                try:
+                    ctx.log.info(msg)
+                except Exception:  # noqa: BLE001
+                    pass
+                log.info(msg)
+                return True, state
+            if state == "title":
+                try:
+                    self._try_click_start_journey(ctx, frame)
+                except Exception:  # noqa: BLE001
+                    pass
+            now = time.time()
+            remaining = deadline - now
+            if remaining <= 0:
+                msg = (f"[等待] 等不到游戏进入就绪（状态：{state}，已等 {now - start:.0f}s）")
+                try:
+                    ctx.log.warn(msg)
+                except Exception:  # noqa: BLE001
+                    pass
+                log.warning(msg)
+                return False, state
+            if attempt == 1 or state != last_logged_state or (now - last_log_at) >= max(1.0, poll):
+                wait_s = min(poll, remaining)
+                msg = (f"[等待] 游戏还在 {state}，{wait_s:.0f} 秒后重试"
+                       f"（已等 {now - start:.0f}s，任务 {task_name} 还没开始）")
+                try:
+                    ctx.log.info(msg)
+                except Exception:  # noqa: BLE001
+                    pass
+                log.info(msg)
+                last_log_at = now
+                last_logged_state = state
+            cancel_event.wait(min(poll, remaining))
+
     def _session_for(self, app: Any) -> Any:
         if self._session_cache is not None:
             return self._session_cache
@@ -812,13 +958,37 @@ class TaskCoordinator:
                 if job.kind == "resident":
                     task.next_run = time.time() + self.resident_retry_delay
                 continue
-            result = execute_task(
-                task, ctx, run_id=run_id, source=source,
-                cancel_event=job_cancel, pause_event=self._pause_event,
-                on_event=self._emit,
-                # 无窗口任务（open_game）不跑 back_to_main 之类的界面准备
-                prepare=(lambda c=ctx: self._prepare(c)) if needs_app else None,
-            )
+            not_ready = False
+            if needs_app:
+                ready, ready_state = self._wait_game_ready(ctx, job_cancel, task.name)
+                if not ready:
+                    if job_cancel.is_set() or self._shutdown:
+                        break
+                    not_ready = True
+            if not_ready:
+                # 等不到游戏进入就绪：不执行本任务，产出 defer（保留前面 open_game 的结果）
+                msg = f"等不到游戏进入就绪（状态：{ready_state}）"
+                with self._cond:
+                    self._last_error = msg
+                    self._bump_locked()
+                result = TaskResult.defer(self.game_ready_defer_seconds, msg,
+                                          reason="not_ready")
+                result.run_id = run_id
+                self._emit(SchedulerEvent(
+                    "start", task.name, f"开始 {task.label}（等待游戏就绪）",
+                    run_id=run_id, source=source, started_at=started_at))
+                self._emit(SchedulerEvent(
+                    "finish", task.name, f"defer {msg}", result,
+                    run_id=run_id, source=source, started_at=started_at,
+                    ended_at=time.time()))
+            else:
+                result = execute_task(
+                    task, ctx, run_id=run_id, source=source,
+                    cancel_event=job_cancel, pause_event=self._pause_event,
+                    on_event=self._emit,
+                    # 无窗口任务（open_game）不跑 back_to_main 之类的界面准备
+                    prepare=(lambda c=ctx: self._prepare(c)) if needs_app else None,
+                )
             ended_at = time.time()
             if job.kind == "resident":
                 try:
@@ -847,6 +1017,9 @@ class TaskCoordinator:
                 self._bump_locked()
             self._record_session(app, task, result, run_id, started_at, ended_at, source)
             results.append((task, result))
+            if not_ready:
+                # 游戏没就绪导致本任务 defer：后面的任务不再空等，直接结束本 job
+                break
             if job.kind in ("pipeline", "once") and job_cancel.is_set():
                 break
             if job.stop_on_failure and job.kind in ("pipeline", "once") \

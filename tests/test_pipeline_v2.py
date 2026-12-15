@@ -169,6 +169,7 @@ def make_coord(session, tasks_by_name=None, provider_tasks=None, events=None):
         on_event=(events.append if events is not None else None),
         prepare=lambda ctx: None,
         resident_retry_delay=0.2,
+        game_ready_detector=lambda frame: "main_hud",   # 假 ctx 不出帧：视为已进游戏
     )
     return coord, created, win
 

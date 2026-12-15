@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
@@ -228,7 +229,8 @@ class AttrWindowless(Task):
 
 
 def make_coord(session, tasks_by_name=None, events=None, provider_tasks=None,
-               win_ref=None):
+               win_ref=None, game_ready_detector=None, game_ready_timeout=180.0,
+               game_ready_poll=2.0, game_ready_click_title=True):
     """组一个 coordinator：app_factory 是计数用的 FakeApp，任务工厂查 tasks_by_name。"""
     created = []
     win = win_ref if win_ref is not None else [True]
@@ -249,6 +251,11 @@ def make_coord(session, tasks_by_name=None, events=None, provider_tasks=None,
         on_event=(events.append if events is not None else None),
         prepare=lambda ctx: None,      # 测试里不跑 back_to_main（不需要模板 / 画面）
         resident_retry_delay=0.2,
+        # 默认假 ctx 抓不到帧 → 注入「已就绪」，避免旧用例卡在就绪等待；新用例单独注入
+        game_ready_detector=game_ready_detector or (lambda frame: "main_hud"),
+        game_ready_timeout=game_ready_timeout,
+        game_ready_poll=game_ready_poll,
+        game_ready_click_title=game_ready_click_title,
     )
     return coord, created, win
 
@@ -702,6 +709,117 @@ check("needs_window=False 的任务先跑（无 capture），拉起窗口后 aft
       and len(created17) == 1 and created17[0].start_calls == 1,
       f"created={len(created17)} after={after17.done.is_set()}")
 coord.stop()
+
+# ── 14. 游戏就绪等待：title/loading 不跑需要窗口的任务，就绪后才继续 ─────
+print("\n游戏就绪等待（open_game 后还在 title → 不跑后续任务）")
+
+
+class _CapHandler(logging.Handler):
+    def __init__(self, sink):
+        super().__init__()
+        self.sink = sink
+
+    def emit(self, record):
+        try:
+            self.sink.append(record.getMessage())
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_cap = []
+_h = _CapHandler(_cap)
+_coord_logger = logging.getLogger("bso_gi.tasks.coordinator")
+_old_level = _coord_logger.level
+_coord_logger.setLevel(logging.INFO)
+_coord_logger.addHandler(_h)
+try:
+    # ① title → 不执行后续任务，等待后变 main_hud → 继续
+    s18 = SessionStore(path=os.path.join(TMP, "s18.jsonl"), keep=100)
+    ev18 = []
+    win18 = [False]
+    state18 = {"state": "title", "calls": 0}
+
+    def det18(frame):
+        state18["calls"] += 1
+        if state18["calls"] >= 4:
+            state18["state"] = "main_hud"
+        return state18["state"]
+
+    open18 = WindowlessOpenGame(win18)
+    after18 = Work("after", steps=1, delay=0.001)
+    coord, created18, win = make_coord(
+        s18, {"open_game": open18, "after": after18}, events=ev18, win_ref=win18,
+        game_ready_detector=det18, game_ready_timeout=2.0, game_ready_poll=0.02)
+    coord.run_pipeline(["open_game", "after"], source="pipeline", stop_on_failure=True)
+    ok18 = coord.wait_idle(5.0)
+    recs18 = s18.recent(10)
+    check("open_game 先跑完；title 期间后续任务不执行，等 main_hud 后才继续",
+          ok18 and open18.ran.is_set() and after18.done.is_set()
+          and [r.task for r in recs18] == ["open_game", "after"]
+          and all(r.verb == "done" for r in recs18),
+          f"recs={[(r.task, r.verb) for r in recs18]} calls={state18['calls']}")
+    check("等待日志 [等待] 游戏还在 title… + [就绪] 游戏已进入 main_hud，开始 after",
+          any("[等待] 游戏还在 title" in m for m in _cap)
+          and any("[就绪] 游戏已进入 main_hud，开始 after" in m for m in _cap),
+          str([m for m in _cap if "等待" in m or "就绪" in m][:4]))
+    coord.stop()
+
+    # ② 一直 title → 超时 defer（不假 done；保留 open_game 的结果；后续任务不执行）
+    _cap.clear()
+    s19 = SessionStore(path=os.path.join(TMP, "s19.jsonl"), keep=100)
+    ev19 = []
+    win19 = [False]
+    open19 = WindowlessOpenGame(win19)
+    after19 = Work("after", steps=1, delay=0.001)
+    coord, created19, win = make_coord(
+        s19, {"open_game": open19, "after": after19}, events=ev19, win_ref=win19,
+        game_ready_detector=lambda frame: "title",
+        game_ready_timeout=0.5, game_ready_poll=0.02)
+    coord.run_pipeline(["open_game", "after"], source="pipeline", stop_on_failure=False)
+    ok19 = coord.wait_idle(5.0)
+    recs19 = s19.recent(10)
+    pf19 = [e for e in ev19 if e.kind == "pipeline_finish"]
+    check("一直 title → 超时: 后续任务不执行，defer 不假成功",
+          ok19 and open19.ran.is_set() and not after19.done.is_set()
+          and [r.task for r in recs19] == ["open_game", "after"]
+          and recs19[0].verb == "done" and recs19[1].verb == "defer"
+          and "等不到游戏进入就绪" in recs19[1].message and "title" in recs19[1].message,
+          f"recs={[(r.task, r.verb, r.message) for r in recs19]}")
+    check("超时: last_error 记录原因 + pipeline_finish 保留 open_game(done) 与 after(defer)",
+          "等不到游戏进入就绪" in coord.last_error
+          and "title" in coord.last_error
+          and bool(pf19)
+          and [(r["task"], r["verb"]) for r in pf19[-1].stats.get("results", [])]
+          == [("open_game", "done"), ("after", "defer")],
+          f"last_error={coord.last_error!r} pf={[e.stats for e in pf19]}")
+    check("超时: 日志有 [等待] 与 [等待] 等不到游戏进入就绪",
+          any("[等待] 游戏还在 title" in m for m in _cap)
+          and any("等不到游戏进入就绪" in m for m in _cap),
+          str([m for m in _cap if "等待" in m][:4]))
+    coord.stop()
+
+    # ③ 已就绪 → 立即执行（不等待）
+    _cap.clear()
+    s20 = SessionStore(path=os.path.join(TMP, "s20.jsonl"), keep=100)
+    ev20 = []
+    win20 = [False]
+    open20 = WindowlessOpenGame(win20)
+    after20 = Work("after", steps=1, delay=0.001)
+    coord, created20, win = make_coord(
+        s20, {"open_game": open20, "after": after20}, events=ev20, win_ref=win20,
+        game_ready_detector=lambda frame: "main_hud",
+        game_ready_timeout=1.0, game_ready_poll=0.05)
+    coord.run_pipeline(["open_game", "after"], source="pipeline", stop_on_failure=True)
+    coord.wait_idle(5.0)
+    check("已就绪（main_hud）→ 后续任务立即执行；日志 [就绪]",
+          after20.done.is_set()
+          and any("[就绪] 游戏已进入 main_hud，开始 after" in m for m in _cap)
+          and not any("[等待] 游戏还在" in m for m in _cap),
+          str([m for m in _cap if "等待" in m or "就绪" in m][:4]))
+    coord.stop()
+finally:
+    _coord_logger.removeHandler(_h)
+    _coord_logger.setLevel(_old_level)
 
 # ── 13. 进程级单例 ──────────────────────────────────────────────────
 print("\n进程级单例")

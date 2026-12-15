@@ -626,6 +626,7 @@ with patched_app(harness), capture_logs("bso_gi.app"):
         session=RealSessionStore(path=os.path.join(TMP, "coord_session.jsonl"), keep=50),
         on_event=events.append,
         prepare=lambda ctx: None,
+        game_ready_detector=lambda frame: "main_hud",   # 窗口绑定测试不跑画面状态 OCR
     )
     t1 = ProbeTask("t1", run_log)
     t2 = ProbeTask("t2", run_log)

@@ -483,3 +483,37 @@ pvp_practice:
   desc: 多人对决页「练习赛」卡片
   threshold: 0.88
   scales: *id003
+
+# ── 2026-12-16 v5 录屏 / 截图裁出（home_base 声明式流程用）──────────────
+menu_btn_hub:
+  have: true
+  desc: ESC 菜单底部「家园中枢」入口（logs/lead_menu.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+sell_page_title:
+  have: true
+  desc: 货品出售页面左上角标题「货品出售」（logs/r8_sellpage.png 裁出）
+  threshold: 0.85
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+sell_page_orders:
+  have: true
+  desc: 货品出售页左下角「订单看板」按钮（logs/r8_sellpage.png 裁出）
+  threshold: 0.8
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
+home_seed_add:
+  have: true
+  desc: 种子仓库右下「一键添加」按钮（logs/rec/v5/f_114.png 裁出）
+  threshold: 0.8
+  scales:
+  - 0.9
+  - 1.0
+  - 1.1
