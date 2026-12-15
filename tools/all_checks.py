@@ -89,7 +89,7 @@ def main(argv=None) -> int:
               "tests/test_window_rule.py", "tests/test_key_modes.py",
               "tests/test_gamepad.py", "tests/test_device.py",
               "tests/test_versions.py", "tests/test_install_state.py",
-              "tests/test_elevation.py"):
+              "tests/test_elevation.py", "tests/test_order_board.py"):
         name = os.path.basename(t)
         checks.append((name, (lambda p=t: run(p))))
 
