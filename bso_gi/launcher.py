@@ -449,6 +449,24 @@ def launch_game(
     except Exception:  # noqa: BLE001
         ocr_results = []
     cx, cy, step_text = _find_start_game_button(img, ocr_results)
+    # 启动器主界面是慢慢渲染出来的（刚 ShowWindow 时可能还是空白/加载中）：
+    # OCR 没找到「启动游戏」就隔 1 秒重新抓图重试，最多 20 次；不要急着用经验坐标乱点。
+    for _try in range(5):
+        if "OCR" in step_text or "按钮 (" in step_text:
+            break
+        if mono() > deadline - 3.0:
+            break
+        sleeper(1.0)
+        try:
+            frame = _capture_frame(cap_factory, hwnd)
+            img = getattr(frame, "image", None)
+            try:
+                ocr_results = read_ocr(frame) or []
+            except Exception:  # noqa: BLE001
+                ocr_results = []
+            cx, cy, step_text = _find_start_game_button(img, ocr_results)
+        except Exception:  # noqa: BLE001
+            continue
     add(step_text)
     try:
         clicked_mode = _click_launcher_button(input_factory_fn, api_obj, hwnd, cx, cy, sleeper)
