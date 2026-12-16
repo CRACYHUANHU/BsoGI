@@ -10,6 +10,7 @@ ESC 菜单 → 邮件 → 全部领取（OCR 点提示文字关奖励弹窗）�
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 from ..base import Task, TaskContext, TaskResult
 from ..common.ui import back_to_main
@@ -18,6 +19,8 @@ from .activity_daily import box_center, pick_text_box
 
 # 菜单打开时可见的锚点（顶部信封图标）
 MENU_ANCHOR = "menu_btn_mail"
+MENU_ENVELOPE_REGION = (200, 75, 420, 80)
+MENU_TEXTS = ("任务", "成就", "背包", "家园中枢", "邮件")
 # 「获得」弹窗（中心标题 + 提示文字）
 REWARD_REGION = (520, 220, 880, 260)
 REWARD_TEXTS = ("点击下方空白处关闭", "获得", "恭喜获得")
@@ -34,23 +37,62 @@ class ClaimRewardsTask(Task):
         super().__init__(config)
         self.max_rounds = int(self.config.get("max_rounds", 12))
         self.confirm_wait = float(self.config.get("confirm_wait", 0.5))
+        self.page_timeout = float(self.config.get("page_timeout", 25.0))
+        self.poll_interval = float(self.config.get("poll_interval", 0.5))
         self._claimed = 0
 
     # ── 小工具 ────────────────────────────────────────────────────────
+    def _menu_visible(self, ctx: TaskContext) -> bool:
+        """当前画面是不是 ESC 菜单：模板 / 信封形状 / OCR 菜单文字，任一命中即可。"""
+        for name, thr in (("menu_btn_mail", 0.82), ("menu_btn_hub", 0.82),
+                          ("menu_btn_home", 0.82)):
+            try:
+                if ctx.has(name, threshold=thr):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            frame = ctx.grab_or_none()
+            if frame is not None and getattr(frame, "image", None) is not None:
+                from ...vision.shapes import find_envelope
+                if find_envelope(frame, region=MENU_ENVELOPE_REGION) is not None:
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            items = list(ctx.read_text((400, 940, 1480, 110), min_conf=0.4) or [])
+            if pick_text_box(items, MENU_TEXTS) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _wait_menu(self, ctx: TaskContext, timeout=None) -> bool:
+        """轮询等 ESC 菜单出现（不靠一次固定 sleep 判页面）。"""
+        total = float(self.page_timeout if timeout is None else timeout)
+        interval = max(0.05, float(self.poll_interval))
+        polls = max(1, int(round(total / interval)))
+        for _ in range(polls):
+            if ctx.should_stop():
+                return False
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if self._menu_visible(ctx):
+                return True
+            ctx.sleep(interval)
+        return False
+
     def _ensure_menu(self, ctx: TaskContext) -> bool:
-        """确保处在 ESC 菜单（能看到信封图标）。每次 ESC 后都确认菜单出现。"""
-        if ctx.has(MENU_ANCHOR, threshold=0.82):
+        """确保处在 ESC 菜单：先看画面，没有才按 ESC（最多 2 次），每次按完轮询等菜单出现。"""
+        if self._menu_visible(ctx):
             return True
         for attempt in range(2):
             if ctx.should_stop():
                 return False
             get_actions().press(ctx, "escape")
-            ctx.sleep(1.0)
-            ctx.invalidate() if hasattr(ctx, "invalidate") else None
-            if ctx.has(MENU_ANCHOR, threshold=0.82):
+            if self._wait_menu(ctx):
                 return True
-            ctx.log.warn("[未确认] 按 ESC 后没看到 ESC 菜单（%s）（第%d次）",
-                         MENU_ANCHOR, attempt + 1)
+            ctx.log.warn("[未确认] 按 ESC 后没看到 ESC 菜单（第%d次）", attempt + 1)
         return False
 
     def _dismiss_reward_popup(self, ctx: TaskContext, max_rounds: int = 3) -> int:
@@ -84,10 +126,25 @@ class ClaimRewardsTask(Task):
         return closed
 
     def _find_button(self, ctx: TaskContext, name: str, region=None):
+        """找按钮：模板命中，或 OCR 读到文字按钮（文字按钮 OCR 优先，模板失配换手段复核）。"""
         try:
-            return ctx.find(name, threshold=0.82, region=region)
+            m = ctx.find(name, threshold=0.82, region=region)
+        except Exception:  # noqa: BLE001
+            m = None
+        if m is not None:
+            return m
+        keywords = {"mail_claim_all": ("全部领取", "全部领")}.get(name)
+        if not keywords:
+            return None
+        try:
+            items = list(ctx.read_text(region or (0, 0, 1920, 1080), min_conf=0.4) or [])
         except Exception:  # noqa: BLE001
             return None
+        box = pick_text_box(items, keywords, exclude=("已领取",))
+        if box is None:
+            return None
+        cx, cy = box_center(box)
+        return SimpleNamespace(name=name, center=(cx, cy), score=0.9, box=box)
 
     def _click_and_confirm_button(self, ctx: TaskContext, btn: str, label: str,
                                   region=None) -> bool:
@@ -154,43 +211,19 @@ class ClaimRewardsTask(Task):
         ok = self._ensure_menu(ctx)
         return {"ok": ok, "message": "ESC 菜单已打开" if ok else "无法打开 ESC 菜单"}
 
-    def _wait_page(self, ctx: TaskContext, names, ocr_pairs=(), timeout: float = 3.0) -> bool:
-        import time
-        deadline = time.time() + max(0.1, timeout)
-        while time.time() < deadline:
-            if ctx.should_stop():
-                return False
-            if hasattr(ctx, "invalidate"):
-                ctx.invalidate()
-            for n in names:
-                try:
-                    if ctx.has(n, threshold=0.82):
-                        return True
-                except Exception:  # noqa: BLE001
-                    pass
-            for region, kws in ocr_pairs:
-                try:
-                    items = list(ctx.read_text(region, min_conf=0.4) or [])
-                    if pick_text_box(items, kws) is not None:
-                        return True
-                except Exception:  # noqa: BLE001
-                    pass
-            ctx.sleep(0.4)
-        return False
-
     def _cb_claim_mail(self, ctx: TaskContext, step) -> dict:
         """已在邮件页（YAML 的 open_mail 已确认 mail_claim_all）：全部领取 + ESC 回菜单。"""
         n = self._claim_mail(ctx)
         self._claimed += n
         get_actions().press(ctx, "escape")
-        ctx.sleep(0.8)
-        if hasattr(ctx, "invalidate"):
-            ctx.invalidate()
-        if not self._wait_page(ctx, (MENU_ANCHOR,), timeout=2.0):
+        if not self._wait_menu(ctx):
             if not self._ensure_menu(ctx):
-                return {"ok": False, "message": "关邮件后回不到 ESC 菜单"}
-        return {"ok": True, "value": "已点全部领取" if n else "点击失败",
-                "message": f"邮件领取 {n} 次"}
+                return {"ok": False, "message": "关邮件后回不到 ESC 菜单",
+                        "value": f"领取 {n} 次"}
+        if n <= 0:
+            return {"ok": False, "value": 0,
+                    "message": "点了「全部领取」但没确认到领取成功（按钮仍在/没找到按钮）"}
+        return {"ok": True, "value": f"领取 {n} 次", "message": f"邮件领取 {n} 次"}
 
     def _cb_claim_activity(self, ctx: TaskContext, step) -> dict:
         """已在活跃页（YAML 的 open_activity 已确认）：逐个领取 → ESC → 回主界面。"""
@@ -240,7 +273,9 @@ class ClaimRewardsTask(Task):
                 res.reason = "cancelled"
             return res
         if self._claimed == 0:
-            res.message = "没有可领取的奖励（或入口模板未采集）"
-        else:
-            res.message = f"共领取 {self._claimed} 次"
+            # 0 次领取不能判完成：入口/按钮/确认任一处没对上都要写明步骤，交回 defer
+            return TaskResult.defer(
+                1800.0, "邮件领取未完成：一次领取都没确认到"
+                        "（没找到「全部领取」或点后按钮没消失），不判完成", **res.stats)
+        res.message = f"共领取 {self._claimed} 次"
         return res

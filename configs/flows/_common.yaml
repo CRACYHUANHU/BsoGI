@@ -1,17 +1,7 @@
-# 通用流程中断项 / 轻推配置（load_flow 自动合并进同目录每个流程）
-#
-# - interrupts：等待 recognize / expect 期间，每轮先识别意外弹窗并处理（最多 max_times 次），
-#   处理完继续等原目标。
-# - nudge：expect 超时前先点一下空白处再重试（次数有限，日志 [轻推]）。
-# - blank_point：blank_click / nudge 用的安全空白点（可改；默认屏幕中下、避开弹窗标题/按钮）。
-blank_point: [960, 900]
 nudge:
   enabled: false
   max_times: 2
   wait: 0.4
-
-# 识别某步目标一直找不到（超过 after 秒）时的兜底轮：先试 popup_close 模板 → 点空白 → 按 ESC，
-# 关掉后重试原目标（最多 max_times 轮）。
 fallback:
   enabled: false
   after: 4.5
@@ -19,54 +9,74 @@ fallback:
   esc_max: 2
   esc_total: 4
   timeout_add: 4.5
-  # 不再默认点 popup_close：它匹配通用右上角 X（ESC 菜单/出售页/信件都命中），
-  # 实机会把正常页面关掉（02:22 日志连续点到 (1865,47)）；已知弹窗交给 interrupts 识别后关，
-  # 未知弹窗用 ESC / 点空白。需要时可在具体 flow 里显式配置 template: popup_close。
-  template: ""
-
+  template: ''
 interrupts:
-  - id: home_level_up
-    when:
-      type: any
-      of:
-        - {type: ocr_text, keywords: ["家园等级提升", "当前等级无新增效果", "升级奖励"], min_conf: 0.45}
-    then: {type: blank_click}
-    max_times: 5
-    log: 家园等级提升
-
-  - id: reward_popup
-    when:
-      type: any
-      of:
-        - {type: ocr_text, keywords: ["点击下方空白处关闭", "恭喜获得", "族得"], min_conf: 0.45}
-        - {type: ocr_text, regex: "^\\s*获得\\s*$", min_conf: 0.45}
-    then: {type: key, name: escape}
-    max_times: 30
-    log: 奖励弹窗
-
-  - id: monthly_card
-    when:
-      type: all
-      of:
-        - {type: ocr_text, keywords: ["月卡", "每日奖励"], min_conf: 0.45}
-        - {type: ocr_text, keywords: ["领取"], min_conf: 0.45}
-    then:
-      type: click
-      ocr: {keywords: ["领取"], min_conf: 0.45}
-    max_times: 5
-    log: 月卡/每日奖励弹窗
-
-  # 报刊/财经弹窗：左侧小报插图 +「财报」，三栏「今日集市行情 / 今日新闻 / 明日预告」，右上角 X。
-  # 没有该弹窗截图可裁模板，所以关弹窗顺序：popup_close 模板 → 右上角 OCR X → 点空白处。
-  - id: newspaper_popup
-    when:
-      type: any
-      of:
-        - {type: ocr_text, keywords: ["今日集市行情", "今日新闻", "明日预告", "财报"], min_conf: 0.45}
-    then:
-      type: close_popup
-      template: popup_close
-      threshold: 0.82
-      ocr_x_region: [900, 0, 1020, 720]
-    max_times: 10
-    log: 报刊/财经弹窗
+- id: home_level_up
+  when:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 家园等级提升
+      - 当前等级无新增效果
+      - 升级奖励
+      min_conf: 0.45
+  then:
+    type: blank_click
+  max_times: 5
+  log: 家园等级提升
+- id: reward_popup
+  when:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 点击下方空白处关闭
+      - 恭喜获得
+      - 族得
+      min_conf: 0.45
+    - type: ocr_text
+      regex: ^\s*获得\s*$
+      min_conf: 0.45
+  then:
+    type: key
+    name: escape
+  max_times: 5
+  log: 奖励弹窗
+- id: monthly_card
+  when:
+    type: all
+    of:
+    - type: ocr_text
+      keywords:
+      - 月卡
+      - 每日奖励
+      min_conf: 0.45
+    - type: ocr_text
+      keywords:
+      - 领取
+      min_conf: 0.45
+  then:
+    type: click
+    ocr:
+      keywords:
+      - 领取
+      min_conf: 0.45
+  max_times: 5
+  log: 月卡/每日奖励弹窗
+- id: newspaper_popup
+  when:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 今日集市行情
+      - 今日新闻
+      - 明日预告
+      - 财报
+      min_conf: 0.45
+  then:
+    type: blank_click
+    threshold: 0.82
+  max_times: 10
+  log: 报刊/财经弹窗

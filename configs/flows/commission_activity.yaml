@@ -4,7 +4,7 @@ done_message: 活跃流程完成
 fail_prefix: 委托/对决流程未完成：
 defer_seconds: 1800
 defaults:
-  timeout: 4.0
+  timeout: 30.0
   poll_interval: 0.4
   retry: 0
 steps:
@@ -28,27 +28,13 @@ steps:
       exclude:
       - 危机讨伐
       - 星协
-    - type: ocr_text
-      keywords:
-      - 委托
-      - 委 托
-      - 委讬
-      - 委拖
-      - 委托毛
-      min_conf: 0.3
-      exclude:
-      - 危机讨伐
-      - 星协
     - type: template
       name: commission_page
       threshold: 0.86
-      region:
-      - 0
-      - 0
-      - 320
-      - 90
-      optional: true
-  timeout: 30.0
+    - type: template
+      name: daily_commission_page
+      threshold: 0.85
+  timeout: 40.0
   retry: 0
 - id: crisis_phase
   recognize:
@@ -62,84 +48,51 @@ steps:
       - 委拖
       - 委托毛
       min_conf: 0.3
-    - type: ocr_text
-      keywords:
-      - 委托
-      - 委 托
-      - 委讬
-      - 委拖
-      - 委托毛
-      min_conf: 0.3
-      exclude:
-      - 危机讨伐
-      - 星协
     - type: template
       name: commission_page
       threshold: 0.86
-      region:
-      - 0
-      - 0
-      - 320
-      - 90
-      optional: true
   action:
     type: call
     name: crisis_phase
   expect:
     type: any
     of:
-    - &id001
-      type: ocr_text
+    - type: ocr_text
       keywords:
       - 家园中枢
       - 家园中
       - 离开家园
       min_conf: 0.3
-    - &id002
-      type: state
+    - type: state
       states:
       - main_hud
       - world
       - home_inside
       - home_hub
-    - type: ocr_text
-      keywords:
-      - 家园中枢
-      - 家园中
-      - 离开家园
-      min_conf: 0.3
     - type: template
       name: hud_minimap
       threshold: 0.8
-      region:
-      - 0
-      - 0
-      - 280
-      - 220
-      optional: true
-  timeout: 30.0
+  timeout: 40.0
   retry: 0
 - id: pvp_center
   recognize:
     type: any
     of:
-    - *id001
-    - *id002
     - type: ocr_text
       keywords:
       - 家园中枢
       - 家园中
       - 离开家园
       min_conf: 0.3
+    - type: state
+      states:
+      - main_hud
+      - world
+      - home_inside
+      - home_hub
     - type: template
       name: hud_minimap
       threshold: 0.8
-      region:
-      - 0
-      - 0
-      - 280
-      - 220
-      optional: true
   action:
     type: call
     name: pvp_center
@@ -153,23 +106,10 @@ steps:
       - 地区挑战
       - 地区挑
       min_conf: 0.3
-    - type: ocr_text
-      keywords:
-      - 多人对决
-      - 多人对
-      - 地区挑战
-      - 地区挑
-      min_conf: 0.3
     - type: template
-      name: pvp_center_card
+      name: pvp_practice
       threshold: 0.88
-      region:
-      - 1100
-      - 150
-      - 800
-      - 500
-      optional: true
-  timeout: 30.0
+  timeout: 40.0
   retry: 0
 - id: pvp_phase
   recognize:
@@ -183,44 +123,29 @@ steps:
       - 地区挑
       - 奇波对决
       min_conf: 0.3
-    - type: ocr_text
-      keywords:
-      - 多人对决
-      - 多人对
-      - 地区挑战
-      - 地区挑
-      min_conf: 0.3
     - type: template
-      name: pvp_center_card
+      name: pvp_practice
       threshold: 0.88
-      region:
-      - 1100
-      - 150
-      - 800
-      - 500
-      optional: true
   action:
     type: call
     name: pvp_phase
   expect:
     type: any
     of:
-    - *id001
-    - *id002
     - type: ocr_text
       keywords:
       - 家园中枢
       - 家园中
       - 离开家园
       min_conf: 0.3
+    - type: state
+      states:
+      - main_hud
+      - world
+      - home_inside
+      - home_hub
     - type: template
       name: hud_minimap
       threshold: 0.8
-      region:
-      - 0
-      - 0
-      - 280
-      - 220
-      optional: true
-  timeout: 30.0
+  timeout: 40.0
   retry: 0

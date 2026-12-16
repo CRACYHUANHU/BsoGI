@@ -315,7 +315,9 @@ ctx = FakeCtx()
 ok = ClaimRewardsTask({})._ensure_menu(ctx)
 check("claim_rewards._ensure_menu：找不到菜单时按 2 次 escape（VK 27）",
       ok is False and presses(ctx) == [("press", 27, 0.03)] * 2, str(presses(ctx)))
-check("claim_rewards._ensure_menu：每次按完睡 1.0s 不变", ctx.sleeps == [1.0, 1.0], str(ctx.sleeps))
+check("claim_rewards._ensure_menu：每次按完轮询等待约 25s（不是一次 1s 就判死）",
+      sum(ctx.sleeps) >= 2 * 24.0 and all(s == 0.5 for s in ctx.sleeps),
+      f"total={sum(ctx.sleeps)} n={len(ctx.sleeps)}")
 
 ctx = FakeCtx(found={"menu_btn_mail"})
 ok = ClaimRewardsTask({})._ensure_menu(ctx)
@@ -351,17 +353,45 @@ check("claim_rewards 关奖励弹窗：点 OCR 文字框中心 (940,575)，不�
       f"closed={closed_n} clicks={ctx.clicked}")
 
 # Flow YAML 的 call 名称必须能在回调表里找到（之前 claim_mail_flow 漏注册导致 mail 步直接 defer）
-# 这里用「所有入口模板都在」的假 ctx 走完整条 Flow：open_menu → open_mail → claim_mail →
-# open_activity → claim_activity → 回大世界；FakeCtx.find 永远 None，所以领取动作会报点击失败但流程本身跑通。
-ctx = FakeCtx(found={"menu_btn_mail", "mail_claim_all"})
+# 这里用「所有入口模板都在」的假 ctx 走完整条 Flow：open_menu → open_mail → claim_mail。
+# 模板 find 永远 None，但文字按钮「全部领取」由 OCR 读到并点击；点后该文字消失 → 确认领取 1 次。
+class ClaimFlowCtx(FakeCtx):
+    def __init__(self):
+        super().__init__(found={"menu_btn_mail"},
+                         texts=[SimpleNamespace(text="任务", box=(1320, 40, 60, 30), confidence=0.95),
+                                SimpleNamespace(text="全部领取", box=(1500, 700, 100, 30),
+                                                confidence=0.95)])
+        self.claimed_clicked = False
+
+    def read_text(self, region, **kw):
+        items = list(self._texts)
+        if self.claimed_clicked:
+            items = [t for t in items if "全部领取" not in getattr(t, "text", "")]
+        return items
+
+    def click(self, x, y, button="left", jitter=True):
+        super().click(x, y, button=button, jitter=jitter)
+        if abs(x - 1550) <= 60 and abs(y - 715) <= 30:
+            self.claimed_clicked = True
+
+
+ctx = ClaimFlowCtx()
 res = ClaimRewardsTask({}).run(ctx)
-check("claim_rewards Flow（只领邮件）：所有 call 回调已注册（不报「回调不存在」）→ done",
-      "回调不存在" not in res.message and res.verb.value == "done",
+check("claim_rewards Flow（只领邮件）：全部 call 回调已注册、OCR 点到「全部领取」并确认消失 → done",
+      "回调不存在" not in res.message and res.verb.value == "done"
+      and ctx.claimed_clicked and res.stats.get("邮件") == "领取 1 次"
+      and "共领取 1 次" in res.message,
+      f"{res.verb} {res.message} stats={res.stats} clicked={ctx.clicked}")
+check("claim_rewards Flow：只做邮件（没有活跃步骤/活跃统计）",
+      "活跃" not in res.stats and "活跃" not in res.message, str(res.stats))
+
+# 领取 0 次（点了按钮不消失 / 找不到按钮）→ 不假 done，返回 defer 并写明没确认到
+ctx = FakeCtx(found={"menu_btn_mail"},
+              texts=[SimpleNamespace(text="任务", box=(1320, 40, 60, 30), confidence=0.95)])
+res = ClaimRewardsTask({}).run(ctx)
+check("claim_rewards Flow：找不到「全部领取」→ 领取 0 次 → defer（不假 done）",
+      res.verb.value == "defer" and "全部领取" in res.message and res.stats.get("邮件") == "×",
       f"{res.verb} {res.message} stats={res.stats}")
-check("claim_rewards Flow：只做邮件（没有活跃步骤/活跃统计），没领到不假称领取成功",
-      "点击失败" in str(res.stats.get("邮件")) and "活跃" not in res.stats
-      and "活跃" not in res.message,
-      str(res.stats))
 
 # ════════════════════════════════════════════════════════════════════════
 print()
@@ -397,9 +427,10 @@ print("-" * 56)
 
 ctx = FakeCtx()
 ok = OrderBoardTask({})._goto_hub(ctx)
-check("order_board._goto_hub：一直不在中枢 → 4 次 escape（VK 27）并返回 False",
-      ok is False and presses(ctx) == [("press", 27, 0.03)] * 4 and ctx.sleeps == [1.0] * 4,
-      f"{presses(ctx)} {ctx.sleeps}")
+check("order_board._goto_hub：一直不在中枢 → 最多 2 次 escape（VK 27）、每次轮询等约 25s，返回 False",
+      ok is False and presses(ctx) == [("press", 27, 0.03)] * 2
+      and sum(ctx.sleeps) >= 2 * 24.0 and all(s == 0.5 for s in ctx.sleeps),
+      f"{presses(ctx)} total_sleep={sum(ctx.sleeps)}")
 
 
 class AppearAfterCtx(FakeCtx):
@@ -420,8 +451,8 @@ class AppearAfterCtx(FakeCtx):
 
 ctx = AppearAfterCtx("home_hub_title", appear_after=2)
 ok = OrderBoardTask({})._goto_hub(ctx)
-check("order_board._goto_hub：按 2 次 escape 后看到中枢 → 返回 True",
-      ok is True and presses(ctx) == [("press", 27, 0.03)] * 2, str(presses(ctx)))
+check("order_board._goto_hub：按 1 次 escape 后轮询看到中枢 → 返回 True（不重复按 ESC）",
+      ok is True and presses(ctx) == [("press", 27, 0.03)] * 1, str(presses(ctx)))
 
 class TplCtx(FakeCtx):
     """带模板匹配的假 ctx：用于 order_board._produce（数量条/开始按钮都由模板命中）。"""

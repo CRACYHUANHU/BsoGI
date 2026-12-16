@@ -327,6 +327,8 @@ class ActivityDailyTask(Task):
         # 领取确认：点完重新截图看按钮/盒子状态；没变就重试，仍不行就跳过并记日志
         self.claim_retries = max(0, int(self.config.get("claim_retries", 2)))
         self.confirm_wait = float(self.config.get("confirm_wait", 0.5))
+        self._last_claim: dict = {}
+        self._last_milestone: dict = {}
 
     # ── 识别小工具 ────────────────────────────────────────────────────
     def _find_all(self, ctx: TaskContext, name: str, region=None) -> list:
@@ -559,6 +561,8 @@ class ActivityDailyTask(Task):
             self._scroll_list(ctx, up=False, pages=1)
             ctx.sleep(0.5)
             pages += 1
+        self._last_claim = {"label": label, "claimed": claimed, "skipped": skipped,
+                            "tried": len(tried)}
         ctx.log.info("活跃[%s] 确认领取 %d 项（跳过 %d 项）", label, claimed, skipped)
         return claimed
 
@@ -609,11 +613,14 @@ class ActivityDailyTask(Task):
             ctx.log.warn("[没找到] 活跃度宝箱数字/颜色亮块，本轮不点宝箱（不盲点）",
                          MILESTONE_REGION)
         confirmed = 0
+        unconfirmed = 0
+        no_image = 0
         for num, x, y, source in points:
             if ctx.should_stop():
                 break
             img = self._grab_image(ctx)
             if img is None:
+                no_image += 1
                 ctx.log.warn("活跃[%s] 宝箱 %s：拿不到截图，跳过", label, num)
                 continue
             if not milestone_box_lit(img, x, y):
@@ -645,17 +652,24 @@ class ActivityDailyTask(Task):
             if ok:
                 confirmed += 1
                 self._log_activity_value(ctx, label)
+            elif not ctx.should_stop():
+                unconfirmed += 1
+        self._last_milestone = {"label": label, "recognized": bool(points),
+                                "confirmed": confirmed, "unconfirmed": unconfirmed,
+                                "no_image": no_image}
         ctx.log.info("活跃[%s] 活跃度宝箱确认领取 %d 个", label, confirmed)
         return confirmed
 
     def _switch_weekly(self, ctx: TaskContext) -> bool:
         """切到「周常活跃」tab：模板/OCR 命中才点；点后确认日常 tab 不再选中，失败等待重试。
 
-        没有命中就等待重试（最多约 3s），仍不行返回 False（调用方 defer），绝不盲点坐标。
+        轮询等待用 open_timeout（默认 30s，切页等待在 25–40s）；点周常 tab 最多 3 次，
+        确认到日常 tab 不再选中才返回 True（调用方 defer），绝不盲点坐标。
         """
-        for _attempt in range(4):
-            if ctx.should_stop():
-                return False
+        deadline = time.time() + max(0.1, self.open_timeout)
+        clicks = 0
+        poll = max(0.05, self.poll_interval)
+        while time.time() < deadline and not ctx.should_stop():
             m = None
             try:
                 m = ctx.find("activity_weekly_tab",
@@ -664,6 +678,10 @@ class ActivityDailyTask(Task):
             except Exception:  # noqa: BLE001
                 m = None
             if m is not None:
+                if clicks >= 3:
+                    ctx.log.warn("[未确认] 周常活跃 tab 点了 3 次仍未切过去")
+                    return False
+                clicks += 1
                 ctx.log.action("切到周常活跃 tab（模板 %.2f）",
                                float(getattr(m, "score", 0.0) or 0.0))
                 ctx.click_match(m)
@@ -671,14 +689,15 @@ class ActivityDailyTask(Task):
                 items = self._read_text(ctx, TAB_REGION)
                 box = pick_text_box(items, ("周常活跃",), exclude=("日常活跃",))
                 if box is not None:
+                    if clicks >= 3:
+                        ctx.log.warn("[未确认] 周常活跃 tab 点了 3 次仍未切过去")
+                        return False
+                    clicks += 1
                     cx, cy = box_center(box)
                     ctx.log.action("切到周常活跃 tab（OCR %d,%d）", cx, cy)
                     ctx.click(cx, cy)
                 else:
                     ctx.log.warn("[没找到] 周常活跃 tab（模板/OCR 都没命中），等待重试")
-                    ctx.sleep(self.poll_interval)
-                    ctx.invalidate()
-                    continue
             ctx.sleep(1.0)
             ctx.invalidate()
             # 确认：日常活跃选中态模板（activity_page）已消失；仍命中 = 还没切过去 → 重试
@@ -686,13 +705,14 @@ class ActivityDailyTask(Task):
             if not still_daily:
                 return True
             ctx.log.warn("[未确认] 点周常活跃后日常 tab 仍选中，等待重试")
-            ctx.sleep(self.poll_interval)
+            ctx.sleep(poll)
             ctx.invalidate()
         ctx.log.warn("[未确认] 切不到周常活跃 tab（日常 tab 仍选中 / 没找到入口）")
         return False
 
     def _close_page(self, ctx: TaskContext) -> bool:
-        """关活跃页：只点模板 activity_close；没有模板才 ESC（两个都确认页面已关）。"""
+        """关活跃页：模板 activity_close 或 OCR 右上角 X；都没有才按 ESC（限 2 次，每次都确认页面已关）。"""
+        esc_used = 0
         for attempt in range(3):
             if ctx.should_stop():
                 return False
@@ -703,14 +723,26 @@ class ActivityDailyTask(Task):
             except Exception:  # noqa: BLE001
                 m = None
             if m is not None:
-                ctx.log.action("关闭活跃页（右上角 X）")
+                ctx.log.action("关闭活跃页（右上角 X，模板 %.2f）",
+                               float(getattr(m, "score", 0.0) or 0.0))
                 ctx.click_match(m)
             else:
-                ctx.log.info("没找到活跃页关闭 X，按 ESC 关闭")
-                try:
-                    get_actions().press(ctx, "escape")
-                except Exception:  # noqa: BLE001
-                    pass
+                box = pick_text_box(self._read_text(ctx, (1760, 0, 160, 110)),
+                                    ("X", "×", "✕", "╳"))
+                if box is not None:
+                    cx, cy = box_center(box)
+                    ctx.log.action("关闭活跃页（右上角 OCR X %d,%d）", cx, cy)
+                    ctx.click(cx, cy)
+                elif esc_used < 2:
+                    esc_used += 1
+                    ctx.log.info("没找到活跃页关闭 X，按 ESC 关闭（第%d次，限 2 次）", esc_used)
+                    try:
+                        get_actions().press(ctx, "escape")
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    ctx.log.warn("[未确认] 找不到活跃页关闭入口（模板/OCR 都没命中），不再盲按 ESC")
+                    return False
             ctx.sleep(0.8)
             ctx.invalidate()
             if not self._is_activity_page(ctx):
@@ -729,13 +761,44 @@ class ActivityDailyTask(Task):
                 pass
         return {"ok": ok, "message": "已打开 F5 活跃页" if ok else "打不开 F5 活跃页"}
 
+    def _claim_result(self, ctx: TaskContext, label: str, n: int) -> dict:
+        """领取回调结果：0 项必须先区分「确实无可领」和「识别/确认失败」，后者 ok=False。"""
+        st = dict(getattr(self, "_last_claim", {}) or {})
+        if n > 0:
+            return {"ok": True, "value": n, "message": f"{label}领取 {n} 项"}
+        if not self._is_activity_page(ctx):
+            return {"ok": False, "value": 0,
+                    "message": f"{label}：没确认到活跃页（模板/OCR 都没命中），不判完成"}
+        if int(st.get("tried") or 0) > 0:
+            return {"ok": False, "value": 0,
+                    "message": f"{label}：看到 {st.get('tried')} 个领取按钮但都没确认领取成功，不判完成"}
+        return {"ok": True, "value": 0,
+                "message": f"{label}：已确认在活跃页，没有看到可领取按钮（确实无可领）"}
+
+    def _milestone_result(self, ctx: TaskContext, label: str, n: int) -> dict:
+        """宝箱回调结果：没识别到数字/亮块、拿不到截图、点了没确认，都不是「无可领」。"""
+        st = dict(getattr(self, "_last_milestone", {}) or {})
+        if n > 0:
+            return {"ok": True, "value": n, "message": f"{label}宝箱 {n} 个"}
+        if not st.get("recognized"):
+            return {"ok": False, "value": 0,
+                    "message": f"{label}：活跃度宝箱数字/亮块都没识别到，无法确认，不判完成"}
+        if int(st.get("no_image") or 0) > 0:
+            return {"ok": False, "value": 0,
+                    "message": f"{label}：拿不到截图确认宝箱亮/灰，不判完成"}
+        if int(st.get("unconfirmed") or 0) > 0:
+            return {"ok": False, "value": 0,
+                    "message": f"{label}：宝箱点了 {st.get('unconfirmed')} 个但都没确认领取成功，不判完成"}
+        return {"ok": True, "value": 0,
+                "message": f"{label}：已确认宝箱都不亮（已领/未达成），没有可领取的宝箱"}
+
     def _cb_daily(self, ctx: TaskContext, step) -> dict:
         n = self._claim_tab(ctx, "daily")
-        return {"ok": True, "value": n, "message": f"日常领取 {n} 项"}
+        return self._claim_result(ctx, "日常", n)
 
     def _cb_daily_boxes(self, ctx: TaskContext, step) -> dict:
         n = self._claim_milestones(ctx, "daily")
-        return {"ok": True, "value": n, "message": f"日常宝箱 {n} 个"}
+        return self._milestone_result(ctx, "日常", n)
 
     def _cb_weekly_tab(self, ctx: TaskContext, step) -> dict:
         ok = self._switch_weekly(ctx)
@@ -743,11 +806,11 @@ class ActivityDailyTask(Task):
 
     def _cb_weekly(self, ctx: TaskContext, step) -> dict:
         n = self._claim_tab(ctx, "weekly")
-        return {"ok": True, "value": n, "message": f"周常领取 {n} 项"}
+        return self._claim_result(ctx, "周常", n)
 
     def _cb_weekly_boxes(self, ctx: TaskContext, step) -> dict:
         n = self._claim_milestones(ctx, "weekly")
-        return {"ok": True, "value": n, "message": f"周常宝箱 {n} 个"}
+        return self._milestone_result(ctx, "周常", n)
 
     def _cb_close(self, ctx: TaskContext, step) -> dict:
         ok = self._close_page(ctx)
@@ -799,7 +862,7 @@ class ActivityDailyTask(Task):
         weekly_boxes = int(res.stats.get("weekly_boxes") or 0)
         total = daily + weekly + daily_boxes + weekly_boxes
         if total == 0:
-            res.message = "没有可领取的活跃奖励（可能已领完）"
+            res.message = "没有可领取的活跃奖励（已确认页面与宝箱都不亮/无领取按钮）"
         else:
             res.message = (f"活跃领取完成：日常 {daily} 项 + 宝箱 {daily_boxes} 个 / "
                            f"周常 {weekly} 项 + 宝箱 {weekly_boxes} 个")

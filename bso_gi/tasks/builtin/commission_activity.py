@@ -198,12 +198,12 @@ class CommissionActivityTask(Task):
         self.stats_click_delay = float(self.config.get("stats_click_delay", 0.9))
         self.stats_fallback_wait = float(self.config.get("stats_fallback_wait", 6.0))
         # 「不领取结算」后的「是否放弃领取奖励并结算？」确认框
-        self.giveup_timeout = float(self.config.get("giveup_timeout", 12.0))
+        self.giveup_timeout = float(self.config.get("giveup_timeout", 25.0))
         self.giveup_grace = float(self.config.get("giveup_grace", 1.5))
         # 阶段二：奇波对决
         self.match_timeout = float(self.config.get("match_timeout", 120.0))
         self.pvp_enter_timeout = float(self.config.get("pvp_enter_timeout", 60.0))
-        self.pvp_abandon_timeout = float(self.config.get("pvp_abandon_timeout", 15.0))
+        self.pvp_abandon_timeout = float(self.config.get("pvp_abandon_timeout", 30.0))
         self.pvp_end_timeout = float(self.config.get("pvp_end_timeout", 30.0))
         self.world_timeout = float(self.config.get("world_timeout", 30.0))
         self.abandon_pvp = bool(self.config.get("abandon_pvp", True))
@@ -921,7 +921,7 @@ class CommissionActivityTask(Task):
                 return False
             # 战斗统计面板已打开（OCR 总伤害/首领伤害）→ 按 ESC 关掉面板回结算页
             try:
-                if self._has_text_box(ctx, (0, 0, 1920, 1080), ("总伤害", "首领伤害")) is not None:
+                if self._has_text_box(ctx, (700, 0, 1300, 100), ("总伤害", "首领伤害")) is not None:
                     ctx.log.action("战斗统计面板已打开 → 按 ESC 关闭")
                     get_actions().press(ctx, "escape")
                     ctx.sleep(1.0)

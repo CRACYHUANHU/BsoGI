@@ -44,7 +44,8 @@ class OrderBoardTask(Task):
     def __init__(self, config=None):
         super().__init__(config)
         self.max_orders = int(self.config.get("max_orders", 3))
-        self.icon_dy = int(self.config.get("icon_dy", -125))
+        self.page_timeout = float(self.config.get("page_timeout", 25.0))
+        
         self.do_jump = bool(self.config.get("do_jump", True))
         self.do_produce = bool(self.config.get("produce", True))
         self.refresh_enabled = bool(self.config.get("refresh_enabled", True))
@@ -95,14 +96,52 @@ class OrderBoardTask(Task):
                 return have >= per * need
         return None
 
-    def _goto_hub(self, ctx: TaskContext) -> bool:
-        for _ in range(4):
-            if ctx.has("home_hub_title", threshold=0.82):
+    @staticmethod
+    def _at_hub(ctx: TaskContext) -> bool:
+        """是否在家园中枢：标题/中枢篮子模板任一到，或 OCR 读到「家园中枢」。"""
+        for name in ("home_hub_title", "home_hub_basket_buildings", "home_hub_basket_ranch"):
+            try:
+                if ctx.has(name, threshold=0.82):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            from .activity_daily import pick_text_box
+            items = list(ctx.read_text((0, 0, 900, 150), min_conf=0.3) or [])
+            if pick_text_box(items, ("家园中枢", "家园中")) is not None:
                 return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _wait_hub(self, ctx: TaskContext, timeout=None) -> bool:
+        """轮询等家园中枢出现（默认 page_timeout 25s）。"""
+        total = float(self.page_timeout if timeout is None else timeout)
+        interval = 0.5
+        polls = max(1, int(round(total / interval)))
+        for i in range(polls):
+            if ctx.should_stop():
+                return False
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if self._at_hub(ctx):
+                return True
+            if i + 1 < polls:
+                ctx.sleep(interval)
+        return self._at_hub(ctx)
+
+    def _goto_hub(self, ctx: TaskContext) -> bool:
+        """回到家园中枢：模板/OCR 任一确认；ESC 每次按完轮询等中枢出现（最多 2 次）。"""
+        if self._at_hub(ctx):
+            return True
+        for attempt in range(2):
+            if ctx.should_stop():
+                return False
             get_actions().press(ctx, "escape")
-            ctx.sleep(1.0)
-            ctx.invalidate()
-        return ctx.has("home_hub_title", threshold=0.82)
+            if self._wait_hub(ctx):
+                return True
+            ctx.log.warn("[未确认] 按 ESC 后没看到家园中枢（第%d次）", attempt + 1)
+        return self._at_hub(ctx)
 
     def _read_all(self, ctx: TaskContext):
         try:
@@ -157,7 +196,7 @@ class OrderBoardTask(Task):
 
     # ── 主流程 ────────────────────────────────────────────────────────
     # ── Flow 回调 ─────────────────────────────────────────────────────
-    def _wait_for(self, ctx: TaskContext, check, timeout: float = 3.0,
+    def _wait_for(self, ctx: TaskContext, check, timeout: float = 25.0,
                   interval: float = 0.4) -> bool:
         import time
         deadline = time.time() + max(0.1, float(timeout))
@@ -223,7 +262,7 @@ class OrderBoardTask(Task):
             if not clicked:
                 return {"ok": False, "message": "找不到订单看板按钮（模板/OCR 都不命中）"}
             ctx.sleep(1.0)
-            if not self._wait_for(ctx, lambda: self._on_order_board(ctx), 6.0):
+            if not self._wait_for(ctx, lambda: self._on_order_board(ctx), self.page_timeout):
                 return {"ok": False, "message": "没进入订单看板页面（模板/OCR 都没确认到）"}
             ctx.log.info("[确认] 点订单看板 → 看到订单看板页面")
         return {"ok": True, "message": "已进入订单看板"}
@@ -268,10 +307,9 @@ class OrderBoardTask(Task):
             cy = box[1] + box[3] // 2
             need = self._need_for(getattr(sh, "text", ""), counts, cx)
             key = f"订单{i}"
-            # 材料图标：以 OCR 命中的「材料不足」文字框为锚点，按配置的 icon_dy 偏移点图标
-            ctx.log.action("点订单%d材料图标（OCR「材料不足」锚点 %d,%d，icon_dy=%d）",
-                           i, cx, cy, self.icon_dy)
-            ctx.click(cx, cy + self.icon_dy)
+            # 材料入口：直接点 OCR 命中的「材料不足」文字框中心（不再用固定偏移）
+            ctx.log.action("点订单%d材料入口（OCR「材料不足」框中心 %d,%d）", i, cx, cy)
+            ctx.click(cx, cy)
             ctx.sleep(1.5)
             ctx.invalidate()
 
@@ -302,6 +340,11 @@ class OrderBoardTask(Task):
             ctx.invalidate()
             # 工作室 / 纺织铺 都是生产页（右下有「开始生产」+ 数量控件）；林果园是采集页（「收取」）
             prod_page = ctx.has_text((1480, 850, 420, 120), ("开始生产",), min_conf=0.4)
+            if not prod_page:
+                try:
+                    prod_page = ctx.find("workshop_start_btn", threshold=0.85) is not None
+                except Exception:  # noqa: BLE001
+                    prod_page = False
             collect_btn = None
             try:
                 collect_btn = ctx.find("home_collect_resource", threshold=0.85)
@@ -335,7 +378,20 @@ class OrderBoardTask(Task):
                 if click_if_found(ctx, "home_collect_resource", threshold=0.85):
                     ctx.sleep(1.5)
                     ctx.invalidate()
-                    if ctx.has("harvest_popup_close", threshold=0.85):
+                    popup_open = False
+                    try:
+                        popup_open = bool(ctx.has("harvest_popup_close", threshold=0.85))
+                    except Exception:  # noqa: BLE001
+                        popup_open = False
+                    if not popup_open:
+                        try:
+                            from .activity_daily import pick_text_box
+                            _items = list(ctx.read_text((0, 0, 1920, 1080), min_conf=0.3) or [])
+                            popup_open = pick_text_box(
+                                _items, ("收获物品", "获得", "恭喜获得")) is not None
+                        except Exception:  # noqa: BLE001
+                            popup_open = False
+                    if popup_open:
                         click_if_found(ctx, "harvest_popup_close", threshold=0.85)
                         ctx.sleep(1.2)
                         ctx.invalidate()
@@ -349,7 +405,7 @@ class OrderBoardTask(Task):
             get_actions().press(ctx, "escape")
             ctx.sleep(1.2)
             ctx.invalidate()
-            if not self._wait_for(ctx, lambda: ctx.has("order_board_title", threshold=0.82), 2.0):
+            if not self._wait_for(ctx, lambda: self._on_order_board(ctx), self.page_timeout):
                 ctx.log.warn("[未确认] 从「%s」ESC 后没回到订单看板", tag)
 
         # ── 领完产出 / 生产后：再试一次提交 ─────────────────────────────

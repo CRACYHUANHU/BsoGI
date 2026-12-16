@@ -4,7 +4,7 @@ done_message: 家园基础流程完成
 fail_prefix: 家园流程未完成：
 defer_seconds: 600
 defaults:
-  timeout: 8.0
+  timeout: 30.0
   poll_interval: 0.5
   retry: 0
 steps:
@@ -25,15 +25,22 @@ steps:
     - type: template
       name: home_hub_title
       threshold: 0.82
-      optional: true
   timeout: 30.0
   retry: 0
   stats_key: 家园中枢
 - id: basket1
   recognize:
-    type: template
-    name: home_hub_basket_buildings
-    threshold: 0.82
+    type: any
+    of:
+    - type: template
+      name: home_hub_basket_buildings
+      threshold: 0.82
+    - type: shape
+      kind: bright
+      near:
+      - 385
+      - 730
+      max_dist: 120
   action:
     type: click
   expect:
@@ -42,20 +49,17 @@ steps:
     - type: ocr_text
       keywords:
       - 收获物品
-      - 家园中枢
-      - 家园中
+      - 获得
+      - 恭喜获得
       min_conf: 0.3
     - type: template
       name: harvest_popup_close
       threshold: 0.85
-      optional: true
-    - type: template
-      name: home_hub_title
-      threshold: 0.82
-      optional: true
-  timeout: 15.0
+    - type: shape
+      kind: close_x
+  timeout: 40.0
   stats_key: 篮1
-  retry: 2
+  retry: 1
 - id: basket1_popup
   recognize:
     type: any
@@ -69,9 +73,10 @@ steps:
     - type: template
       name: harvest_popup_close
       threshold: 0.85
-      optional: true
+    - type: shape
+      kind: close_x
   action:
-    type: click
+    type: close_popup
   expect:
     type: any
     of:
@@ -83,10 +88,14 @@ steps:
     - type: template
       name: home_hub_title
       threshold: 0.82
-      optional: true
-  optional: true
-  timeout: 2.0
-  retry: 2
+    - type: template
+      name: home_hub_basket_buildings
+      threshold: 0.82
+    - type: template
+      name: home_hub_basket_ranch
+      threshold: 0.82
+  timeout: 30.0
+  retry: 1
 - id: basket1_back
   recognize:
     type: any
@@ -99,16 +108,23 @@ steps:
     - type: template
       name: home_hub_title
       threshold: 0.82
-      optional: true
   action:
     type: none
-  timeout: 15.0
+  timeout: 30.0
   retry: 0
 - id: basket2
   recognize:
-    type: template
-    name: home_hub_basket_ranch
-    threshold: 0.82
+    type: any
+    of:
+    - type: template
+      name: home_hub_basket_ranch
+      threshold: 0.82
+    - type: shape
+      kind: bright
+      near:
+      - 1675
+      - 870
+      max_dist: 120
   action:
     type: click
   expect:
@@ -117,20 +133,17 @@ steps:
     - type: ocr_text
       keywords:
       - 收获物品
-      - 家园中枢
-      - 家园中
+      - 获得
+      - 恭喜获得
       min_conf: 0.3
     - type: template
       name: harvest_popup_close
       threshold: 0.85
-      optional: true
-    - type: template
-      name: home_hub_title
-      threshold: 0.82
-      optional: true
-  timeout: 15.0
+    - type: shape
+      kind: close_x
+  timeout: 40.0
   stats_key: 篮2
-  retry: 2
+  retry: 1
 - id: basket2_popup
   recognize:
     type: any
@@ -144,9 +157,10 @@ steps:
     - type: template
       name: harvest_popup_close
       threshold: 0.85
-      optional: true
+    - type: shape
+      kind: close_x
   action:
-    type: click
+    type: close_popup
   expect:
     type: any
     of:
@@ -158,10 +172,14 @@ steps:
     - type: template
       name: home_hub_title
       threshold: 0.82
-      optional: true
-  optional: true
-  timeout: 2.0
-  retry: 2
+    - type: template
+      name: home_hub_basket_buildings
+      threshold: 0.82
+    - type: template
+      name: home_hub_basket_ranch
+      threshold: 0.82
+  timeout: 30.0
+  retry: 1
 - id: basket2_back
   recognize:
     type: any
@@ -174,10 +192,9 @@ steps:
     - type: template
       name: home_hub_title
       threshold: 0.82
-      optional: true
   action:
     type: none
-  timeout: 15.0
+  timeout: 30.0
   retry: 0
 - id: sell
   recognize:
@@ -187,101 +204,72 @@ steps:
       keywords:
       - 货品出售
       - 货品出
-      - 出售
       min_conf: 0.3
     - type: template
       name: home_hub_sell
-      threshold: 0.82
-      optional: true
+      threshold: 0.85
   action:
     type: click
   expect:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 我的背包
-      - 订单看板
-      - 订单看扳
-      - 订单看版
-      - 订单看
-      - 看板
-      - 按涨幅
-      min_conf: 0.3
-    - type: ocr_text
-      keywords:
-      - 我的背包
-      min_conf: 0.3
     - type: template
       name: sell_page_title
       threshold: 0.85
-      optional: true
-  timeout: 30.0
+    - type: template
+      name: sell_page_orders
+      threshold: 0.82
+    - type: ocr_text
+      keywords:
+      - 我的背包
+      - 按涨幅
+      min_conf: 0.3
+  timeout: 40.0
   stats_key: 货品出售
-  retry: 2
+  retry: 1
 - id: sell_orders
   recognize:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 订单看板
-      - 订单看扳
-      - 订单看版
-      - 订单看
-      - 看板
-      min_conf: 0.25
-    - type: ocr_text
-      keywords:
-      - 订单看板
-      - 订单看扳
-      - 订单看版
-      - 订单看
-      - 看板
-      min_conf: 0.25
     - type: template
       name: sell_page_orders
-      threshold: 0.8
-      optional: true
+      threshold: 0.82
+    - type: ocr_text
+      keywords:
+      - 订单看板
+      - 订单看
+      min_conf: 0.3
   action:
     type: click
   expect:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 订单看板
-      - 订单看扳
-      - 订单看版
-      - 订单看
-      - 看板
-      - 行商手记
-      - 丁单看板
-      min_conf: 0.25
     - type: template
       name: order_board_title
       threshold: 0.82
-      optional: true
-  timeout: 30.0
-  retry: 2
+    - type: ocr_text
+      keywords:
+      - 订单上限
+      - 提交材料
+      - 总刷新次数
+      - 材料不足
+      min_conf: 0.3
+  timeout: 40.0
+  retry: 1
 - id: order_board
   recognize:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 订单看板
-      - 订单看扳
-      - 订单看版
-      - 订单看
-      - 看板
-      - 行商手记
-      - 丁单看板
-      min_conf: 0.25
     - type: template
       name: order_board_title
       threshold: 0.82
-      optional: true
+    - type: ocr_text
+      keywords:
+      - 订单上限
+      - 提交材料
+      - 总刷新次数
+      - 材料不足
+      min_conf: 0.3
   action:
     type: call
     name: order_board_and_back
@@ -296,8 +284,7 @@ steps:
     - type: template
       name: home_hub_title
       threshold: 0.82
-      optional: true
-  timeout: 30.0
+  timeout: 40.0
   retry: 0
   stats_key: 订单看板
 - id: farm
@@ -311,57 +298,32 @@ steps:
       min_conf: 0.3
     - type: template
       name: home_hub_farm
-      threshold: 0.82
-      optional: true
+      threshold: 0.9
   action:
     type: click
   expect:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 一键收取
-      - 一键收
-      - 收取
-      - 种子管理
-      - 种子管
-      min_conf: 0.3
     - type: template
       name: home_collect_all
-      threshold: 0.8
-      optional: true
+      threshold: 0.85
     - type: template
       name: home_seed_manage
-      threshold: 0.82
-      optional: true
-  timeout: 30.0
+      threshold: 0.85
+  timeout: 40.0
   stats_key: 耕作小屋
-  retry: 2
+  retry: 1
 - id: collect
   recognize:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 一键收取
-      - 一键收
-      - 收取
-      min_conf: 0.3
-    - type: ocr_text
-      keywords:
-      - 一键收取
-      - 一键收
-      - 收取
-      min_conf: 0.3
     - type: template
       name: home_collect_all
-      threshold: 0.8
-      optional: true
+      threshold: 0.85
     - type: ocr_text
       keywords:
-      - 收获箱空空如也
-      - 空空如也
-      - 暂时还没有产物
+      - 一键收取
+      - 一键收
       min_conf: 0.3
   action:
     type: click
@@ -372,20 +334,16 @@ steps:
       keywords:
       - 收获物品
       - 获得
-      - 种子管理
-      - 种子管
+      - 恭喜获得
       min_conf: 0.3
     - type: template
       name: harvest_popup_close
       threshold: 0.85
-      optional: true
-    - type: template
-      name: home_seed_manage
-      threshold: 0.82
-      optional: true
-  timeout: 15.0
+    - type: shape
+      kind: close_x
+  timeout: 40.0
   stats_key: 一键收取
-  retry: 2
+  retry: 1
   skip_if:
     type: any
     of:
@@ -394,7 +352,6 @@ steps:
       - 收获箱空空如也
       - 空空如也
       - 暂时还没有产物
-      - 暂时还没有产物哦
       min_conf: 0.3
   skip_to: seed_manage
 - id: collect_popup
@@ -410,111 +367,103 @@ steps:
     - type: template
       name: harvest_popup_close
       threshold: 0.85
-      optional: true
+    - type: shape
+      kind: close_x
   action:
-    type: click
+    type: close_popup
   expect:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 种子管理
-      - 种子管
-      min_conf: 0.3
+    - type: template
+      name: home_collect_all
+      threshold: 0.85
     - type: template
       name: home_seed_manage
-      threshold: 0.82
-      optional: true
-  optional: true
-  timeout: 2.0
-  retry: 2
+      threshold: 0.85
+  timeout: 30.0
+  retry: 1
 - id: seed_manage
   recognize:
     type: any
     of:
+    - type: template
+      name: home_seed_manage
+      threshold: 0.85
     - type: ocr_text
       keywords:
       - 种子管理
       - 种子管
       min_conf: 0.3
-    - type: template
-      name: home_seed_manage
-      threshold: 0.82
-      optional: true
   action:
     type: click
   expect:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 一键添加
-      - 一键添
-      - 添加
-      - 添力口
-      min_conf: 0.3
-    - type: ocr_text
-      keywords:
-      - 一键添加
-      - 一键添
-      - 添加
-      - 添力口
-      min_conf: 0.2
     - type: template
       name: home_seed_add
-      threshold: 0.8
-      optional: true
-  timeout: 30.0
+      threshold: 0.95
+    - type: ocr_text
+      keywords:
+      - 种子仓库
+      - 优先播种高星种子
+      min_conf: 0.3
+  timeout: 40.0
   stats_key: 种子管理
-  retry: 2
+  retry: 1
 - id: seed_add
   recognize:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 一键添加
-      - 一键添
-      - 添加
-      - 添力口
-      min_conf: 0.3
-    - type: ocr_text
-      keywords:
-      - 一键添加
-      - 一键添
-      - 添加
-      - 添力口
-      - 汤加
-      min_conf: 0.2
     - type: template
       name: home_seed_add
-      threshold: 0.8
-      optional: true
+      threshold: 0.95
+    - type: ocr_text
+      keywords:
+      - 一键添加
+      - 一键添
+      exclude:
+      - 待添加
+      min_conf: 0.3
   action:
     type: click
   expect:
-    type: always
-    delay: 1.5
-  timeout: 15.0
+    type: frame_diff
+    region:
+    - 494
+    - 386
+    - 935
+    - 306
+    min_changed: 0.03
+  timeout: 25.0
   stats_key: 一键添加
-  retry: 2
+  retry: 1
 - id: seed_close
   recognize:
-    type: always
+    type: any
+    of:
+    - type: template
+      name: home_seed_add
+      threshold: 0.95
+    - type: ocr_text
+      keywords:
+      - 种子仓库
+      - 优先播种高星种子
+      min_conf: 0.3
   action:
     type: key
     name: escape
   expect:
     type: any
     of:
-    - type: ocr_text
-      keywords:
-      - 种子管理
-      - 种子管
-      min_conf: 0.3
+    - type: template
+      name: home_collect_all
+      threshold: 0.85
     - type: template
       name: home_seed_manage
-      threshold: 0.82
-      optional: true
-  timeout: 20.0
-  retry: 2
+      threshold: 0.85
+    - type: ocr_text
+      keywords:
+      - 耕作小屋
+      min_conf: 0.3
+  timeout: 30.0
+  retry: 1

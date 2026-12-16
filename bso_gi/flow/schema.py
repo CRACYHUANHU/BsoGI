@@ -242,7 +242,7 @@ class Flow:
     source: str = ""
     interrupts: list[Interrupt] = field(default_factory=list)
     nudge: dict[str, Any] = field(default_factory=dict)
-    blank_point: tuple[int, int] = (960, 900)
+    blank_point: Optional[tuple[int, int]] = None
     fallback: dict[str, Any] = field(default_factory=dict)
 
     def step_map(self) -> dict[str, Step]:

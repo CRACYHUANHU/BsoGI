@@ -33,9 +33,9 @@ def flow_from_dict(data: Mapping[str, Any], *, source: str = "") -> Flow:
         fallback = {}
     bp = data.get("blank_point")
     try:
-        blank_point = (int(bp[0]), int(bp[1])) if bp is not None else (960, 900)
+        blank_point = (int(bp[0]), int(bp[1])) if bp is not None else None
     except (TypeError, ValueError, IndexError):
-        blank_point = (960, 900)
+        blank_point = None
     flow = Flow(
         name=name,
         steps=steps,

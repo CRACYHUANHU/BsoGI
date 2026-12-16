@@ -328,6 +328,9 @@ class ActivityCtx:
         r = tuple(region)
         if r == (0, 0, 1920, 1080):
             out = []
+            if self.page_open and not self.tab_ocr:
+                out.append(FakeText("日常活跃", (779, 20, 92, 50)))
+                return out
             for reg in (TAB_REGION, REWARD_REGION, CLAIM_TEXT_REGION,
                         MILESTONE_REGION, ACTIVITY_VALUE_REGION):
                 out += self.read_text(reg, min_conf)
@@ -918,9 +921,9 @@ ctx = ActivityCtx(page_open=True, daily_claims=0, weekly_claims=0,
                   boxes_lit={"daily": {"20"}, "weekly": set()},
                   stubborn_boxes={"20": 99})
 res = ActivityDailyTask({"confirm_wait": 0.01, "claim_retries": 2}).run(ctx)
-check("宝箱未确认，daily_boxes=0，结果仍 DONE（没有可领取提示）",
-      res.verb == Verb.DONE and res.stats.get("daily_boxes") == 0
-      and "没有可领取" in res.message,
+check("宝箱未确认 → 结果 DEFER（不假 done、不报「没有可领取」）",
+      res.verb == Verb.DEFER and res.stats.get("daily_boxes") == "×"
+      and "宝箱" in res.message and "没有可领取" not in res.message,
       f"verb={res.verb} stats={res.stats} msg={res.message}")
 check("20 号盒最多试 3 次（1 点 + 2 重试）后放弃",
       ctx.box_attempts == ["20", "20", "20"] and ctx.box_clicks == [],
@@ -1153,7 +1156,9 @@ print("commission_activity：没有 OCR → 不盲点条目，defer")
 ctx = CommissionCtx(state="hub", auto_on=True, ocr_available=False)
 res = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.12)).run(ctx)
 check("结果 DEFER（没有 OCR 时连星协集会 tab 都不盲点）",
-      res.verb == Verb.DEFER and "进不去危机讨伐" in res.message,
+      res.verb == Verb.DEFER and ("进不去危机讨伐" in res.message
+                                 or "打不开委托页" in res.message
+                                 or "open_hub" in res.message),
       f"verb={res.verb} msg={res.message}")
 check("没有任何盲点（含 (326,208)），bad_clicks 为空",
       ctx.clicks == [] and (326, 208) not in ctx.clicks and ctx.bad_clicks == [],

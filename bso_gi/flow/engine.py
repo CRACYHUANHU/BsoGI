@@ -18,8 +18,8 @@ from ..tasks.base import TaskResult, Verb
 
 log = logging.getLogger(__name__)
 
-#: 默认识别超时 / 轮询间隔（可被 flow.defaults 或 step 覆盖）
-DEFAULT_TIMEOUT = 8.0
+#: 默认识别超时 / 轮询间隔（可被 flow.defaults 或 step 覆盖；切页等待 25–40s）
+DEFAULT_TIMEOUT = 30.0
 DEFAULT_POLL = 0.5
 #: 等待期间「[没找到]」日志的最小间隔（秒）
 MISS_LOG_INTERVAL = 3.0
@@ -125,6 +125,18 @@ def _center_of(obj: Any) -> Optional[tuple[int, int]]:
     return None
 
 
+def _spec_has_type(spec: Any, typ: str) -> bool:
+    """识别规格（含 any/all 嵌套）里是否出现某个 type。"""
+    if not isinstance(spec, Mapping):
+        return False
+    if str(spec.get("type") or "").strip().lower() == typ:
+        return True
+    for sub in spec.get("of") or []:
+        if _spec_has_type(sub, typ):
+            return True
+    return False
+
+
 def _keywords(value: Any) -> list[str]:
     if value is None:
         return []
@@ -164,6 +176,12 @@ def describe(spec: Optional[Mapping[str, Any]]) -> str:
     if t == "numeric":
         return "OCR 数值" + (f" /{spec.get('regex') or spec.get('pattern')}/"
                              if (spec.get("regex") or spec.get("pattern")) else "")
+    if t == "shape":
+        kind = spec.get("kind", "bright")
+        extra = f" near={spec.get('near')} max_dist={spec.get('max_dist')}" if spec.get("near") else ""
+        return f"形状 {kind}{extra}"
+    if t == "frame_diff":
+        return f"画面变化 {spec.get('region', '全屏')} ≥{spec.get('min_changed', 0.03):.0%}"
     if t == "always":
         d = spec.get("delay", spec.get("seconds"))
         return f"立即（延时 {d}s）" if d else "立即"
@@ -203,6 +221,8 @@ class FlowRunner:
         self._fallback_esc_used = 0
         self._ocr_frame_ref: Any = None
         self._ocr_cache: dict[tuple[Any, ...], list[Any]] = {}
+        # 动作前画面（frame_diff 期望用：点完后和这张图比变化）
+        self._pre_frame: Any = None
 
     # ── 日志 ──────────────────────────────────────────────────────────────
     @staticmethod
@@ -253,6 +273,10 @@ class FlowRunner:
                 return hit or Hit.miss(describe(spec))
             if t == "state":
                 return self._recognize_state(ctx, spec, frame)
+            if t == "shape":
+                return self._recognize_shape(ctx, spec, frame)
+            if t == "frame_diff":
+                return self._recognize_frame_diff(ctx, spec, frame)
             if t == "always":
                 delay = float(spec.get("delay", spec.get("seconds", 0)) or 0)
                 if delay > 0:
@@ -456,11 +480,10 @@ class FlowRunner:
                     m = wait(name, timeout=0.05, **kwargs)
                 except Exception:  # noqa: BLE001
                     m = None
-        low_relaxed = False
+        low_candidate = None
         if m is None:
-            # 模板只是参考，不是判决：严格阈值没命中时，先用放宽阈值定位候选，
-            # 并通过后续 expect / OCR / 颜色通道确认（不直接判“没有/跳过”）。
-            low_relaxed = True
+            # 模板只是参考不是判决：严格阈值没命中时用放宽阈值找候选，但低分候选
+            # 不单独成立（不点击/不判完成），交给 OCR / 形状 / 颜色或下一步画面确认。
             strict = float(kwargs.get("threshold", 0.82))
             relaxed = max(0.55, strict * 0.78)
             if relaxed < strict:
@@ -471,24 +494,28 @@ class FlowRunner:
                     if not callable(fn):
                         continue
                     try:
-                        m = fn(frame, name, **kw2) if fn_name == "find_on" else fn(name, **kw2)
+                        cand = fn(frame, name, **kw2) if fn_name == "find_on" else fn(name, **kw2)
                     except Exception:  # noqa: BLE001
-                        m = None
-                    if m is not None:
+                        cand = None
+                    if cand is not None:
+                        low_candidate = cand
                         break
-                if m is not None and callable(getattr(self, "_log", None)):
+                if low_candidate is not None:
                     self._log(ctx, "warn",
-                              "[复核] 模板 %s 严格阈值 %.2f 未命中，放宽到 %.2f 找到候选 "
-                              "score=%.2f @%s（继续用 expect/OCR/颜色确认）",
-                              name, strict, relaxed,
-                              float(getattr(m, "score", 0.0) or 0.0),
-                              _center_of(m))
+                              "[复核] 模板 %s 严格阈值 %.2f 未命中，低分候选 score=%.2f @%s"
+                              "（不单独作判决，换 OCR/形状/颜色或等画面确认）",
+                              name, strict,
+                              float(getattr(low_candidate, "score", 0.0) or 0.0),
+                              _center_of(low_candidate))
         if m is None:
-            return Hit.miss(describe(spec))
+            desc = describe(spec)
+            if low_candidate is not None:
+                desc += f" 低分候选 score={float(getattr(low_candidate, 'score', 0.0) or 0.0):.2f}"
+            return Hit.miss(desc)
         score = float(getattr(m, "score", 0.0) or 0.0)
         center = _center_of(m)
         box = _box_of(m)
-        desc = (f"模板 {name} (score={score:.2f}" + ("，低分复核" if low_relaxed else "") + ")")
+        desc = f"模板 {name} (score={score:.2f})"
         if center is not None:
             desc += f" @{center[0]},{center[1]}"
         return Hit(ok=True, kind="template", desc=desc, center=center, box=box,
@@ -559,9 +586,80 @@ class FlowRunner:
             return Hit.miss(f"状态 {state}（期望 {'/'.join(wanted)}）")
         return Hit(ok=True, kind="state", desc=f"状态 {state}", state=state)
 
+    def _recognize_shape(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        """颜色/形状定位（bso_gi.vision.shapes）：与 OCR/模板并列的读图手段。"""
+        try:
+            from ..vision import shapes as _sh
+        except Exception as e:  # noqa: BLE001
+            return Hit.miss(f"形状识别不可用: {e}")
+        if frame is None:
+            return Hit.miss(describe(spec))
+        kind = str(spec.get("kind") or "bright").strip().lower()
+        region = spec.get("region")
+        if region is not None:
+            region = tuple(int(v) for v in region)
+        try:
+            if kind in ("close_x", "close"):
+                hh = _sh.find_close_x(frame, region=region)
+                hits = [hh] if hh is not None else []
+            elif kind == "envelope":
+                hh = _sh.find_envelope(frame, region=region)
+                hits = [hh] if hh is not None else []
+            else:
+                near = spec.get("near")
+                hits = list(_sh.find_bright_targets(
+                    frame, region=region,
+                    near=tuple(int(v) for v in near) if near else None,
+                    max_dist=float(spec.get("max_dist", 120))) or [])
+        except Exception as e:  # noqa: BLE001
+            return Hit.miss(f"{describe(spec)} 识别异常: {e}")
+        if not hits:
+            return Hit.miss(describe(spec))
+        best = hits[0]
+        center = (int(best.center[0]), int(best.center[1]))
+        items = [Hit(ok=True, kind="shape", desc=h.describe(),
+                     center=(int(h.center[0]), int(h.center[1])), box=h.box,
+                     score=float(h.confidence), raw=h) for h in hits]
+        return Hit(ok=True, kind="shape",
+                   desc=f"形状 {kind} ({best.confidence:.2f}) @{center[0]},{center[1]}",
+                   center=center, box=best.box, score=float(best.confidence),
+                   raw=best, items=items)
+
+    def _recognize_frame_diff(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        """动作前后同一区域画面变化（截图对比）：确认点击真的让界面变了。"""
+        pre = getattr(self, "_pre_frame", None)
+        cur_img = getattr(frame, "image", None)
+        pre_img = getattr(pre, "image", None)
+        if cur_img is None or pre_img is None:
+            return Hit.miss(describe(spec))
+        try:
+            import numpy as _np
+            region = spec.get("region")
+            if region is not None:
+                rx, ry, rw, rh = [int(v) for v in region]
+                a = pre_img[ry:ry + rh, rx:rx + rw, :3]
+                b = cur_img[ry:ry + rh, rx:rx + rw, :3]
+            else:
+                a = pre_img[:, :, :3]
+                b = cur_img[:, :, :3]
+            if a.size == 0 or b.size == 0 or a.shape != b.shape:
+                return Hit.miss(describe(spec))
+            diff = _np.abs(a.astype("int16") - b.astype("int16")).max(axis=2)
+            changed = float((diff > int(spec.get("pixel_delta", 25))).mean())
+        except Exception as e:  # noqa: BLE001
+            return Hit.miss(f"{describe(spec)} 识别异常: {e}")
+        min_changed = float(spec.get("min_changed", 0.03))
+        if changed < min_changed:
+            return Hit.miss(f"画面变化 {changed:.1%}（需要 ≥{min_changed:.0%}）")
+        return Hit(ok=True, kind="frame_diff",
+                   desc=f"画面变化 {changed:.1%} ≥ {min_changed:.0%}", score=changed)
+
     # ── 中断 / 空白点击 ───────────────────────────────────────────────────
-    def _blank_xy(self, ctx: Any, act: Optional[Mapping[str, Any]] = None) -> tuple[int, int]:
-        """blank_click / nudge 的安全空白点：act.point → x/y_ratio → flow.blank_point。"""
+    def _blank_xy(self, ctx: Any, act: Optional[Mapping[str, Any]] = None) -> Optional[tuple[int, int]]:
+        """blank_click / nudge 的安全空白点：act.point → x/y_ratio → flow.blank_point → 当前帧均匀空白块。
+
+        所有来源都拿不到时返回 None：调用方不点击（绝不退到写死坐标）。
+        """
         act = act or {}
         pt = act.get("point")
         if pt is not None:
@@ -569,22 +667,47 @@ class FlowRunner:
                 return int(pt[0]), int(pt[1])
             except (TypeError, ValueError, IndexError):
                 pass
-        xr, yr = act.get("x_ratio"), act.get("y_ratio")
-        if xr is not None and yr is not None:
-            w, h = 1920, 1080
-            try:
-                frame = _fresh_frame(ctx)
-                img = getattr(frame, "image", None)
-                if img is not None and len(getattr(img, "shape", ())) >= 2:
-                    h, w = int(img.shape[0]), int(img.shape[1])
-            except Exception:  # noqa: BLE001
-                pass
-            return int(w * float(xr)), int(h * float(yr))
+        frame = None
         try:
-            bp = getattr(self.flow, "blank_point", None) or (960, 900)
-            return int(bp[0]), int(bp[1])
-        except (TypeError, ValueError, IndexError):
-            return 960, 900
+            frame = _fresh_frame(ctx)
+        except Exception:  # noqa: BLE001
+            frame = None
+        img = getattr(frame, "image", None)
+        w = h = 0
+        if img is not None and len(getattr(img, "shape", ())) >= 2:
+            h, w = int(img.shape[0]), int(img.shape[1])
+        xr, yr = act.get("x_ratio"), act.get("y_ratio")
+        if xr is not None and yr is not None and w > 0 and h > 0:
+            return int(w * float(xr)), int(h * float(yr))
+        bp = getattr(self.flow, "blank_point", None)
+        if bp is not None:
+            try:
+                return int(bp[0]), int(bp[1])
+            except (TypeError, ValueError, IndexError):
+                pass
+        # 无固定空白点：在当前帧中央/下半部找颜色最均匀的一块（截图判断）点它中心
+        try:
+            if img is not None and getattr(img, "size", 0) > 0 and w > 0 and h > 0:
+                import numpy as _np
+                patch = max(16, int(min(w, h) * 0.03))
+                step = max(16, patch)
+                y0 = int(h * 0.45)
+                y1 = max(y0 + patch, int(h * 0.90))
+                x0 = int(w * 0.15)
+                x1 = max(x0 + patch, int(w * 0.85))
+                best = None
+                for cy in range(y0 + patch // 2, y1 - patch // 2 + 1, step):
+                    for cx in range(x0 + patch // 2, x1 - patch // 2 + 1, step):
+                        blk = img[cy - patch // 2:cy + patch // 2,
+                                  cx - patch // 2:cx + patch // 2, :3]
+                        sd = float(_np.asarray(blk, dtype="float32").std())
+                        if best is None or sd < best[0]:
+                            best = (sd, cx, cy)
+                if best is not None:
+                    return int(best[1]), int(best[2])
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
     def _describe_interrupt_action(self, act: Mapping[str, Any], hit: Hit) -> str:
         t = str(act.get("type") or "").strip().lower()
@@ -694,7 +817,11 @@ class FlowRunner:
             _safe_invalidate(ctx)
             return "esc"
         # ESC 次数用尽仍未关掉：点空白处再试（nudge 语义）
-        x, y = self._blank_xy(ctx, cfg)
+        xy = self._blank_xy(ctx, cfg)
+        if xy is None:
+            self._log(ctx, "warn", "[兜底] 拿不到当前画面，找不到安全空白点（不盲点）")
+            return "blank_failed"
+        x, y = xy
         self._log(ctx, "action", "[兜底] 目标没出现，尝试点空白处 (%d,%d)", x, y)
         try:
             ctx.click(x, y)
@@ -770,7 +897,11 @@ class FlowRunner:
         if typ in ("", "none"):
             return ActionOutcome(True, "")
         if typ in ("blank_click", "click_blank"):
-            x, y = self._blank_xy(ctx, act)
+            xy = self._blank_xy(ctx, act)
+            if xy is None:
+                self._log(ctx, "warn", "[没找到] 拿不到当前画面，找不到安全空白点（不盲点）")
+                return ActionOutcome(False, "找不到安全空白点（没有画面）")
+            x, y = xy
             self._log(ctx, "action", "[流] 点击空白处 (%d,%d)", x, y)
             try:
                 ctx.click(x, y)
@@ -782,6 +913,50 @@ class FlowRunner:
                 pass
             _safe_invalidate(ctx)
             return ActionOutcome(True, f"点击空白处 ({x},{y})")
+        if typ == "click_shape":
+            w, h = 1920, 1080
+            frame = None
+            try:
+                frame = _fresh_frame(ctx)
+                img = getattr(frame, "image", None)
+                if img is not None and len(getattr(img, "shape", ())) >= 2:
+                    h, w = int(img.shape[0]), int(img.shape[1])
+            except Exception:  # noqa: BLE001
+                pass
+            kind = str(act.get("kind") or "bright")
+            hits = []
+            try:
+                from ..vision import shapes as _sh
+                if kind in ("close_x", "close"):
+                    hh = _sh.find_close_x(frame, region=act.get("region"))
+                    hits = [hh] if hh is not None else []
+                elif kind == "envelope":
+                    reg = act.get("region") or (200, 75, 420, 80)
+                    hh = _sh.find_envelope(frame, region=tuple(reg))
+                    hits = [hh] if hh is not None else []
+                else:
+                    near = act.get("near")
+                    hits = list(_sh.find_bright_targets(
+                        frame, near=tuple(near) if near else None,
+                        max_dist=float(act.get("max_dist", 120))) or [])
+            except Exception:  # noqa: BLE001
+                hits = []
+            if not hits:
+                self._log(ctx, "warn", "[没找到] 形状目标 %s（不盲点，等待重试/换手段）", kind)
+                return ActionOutcome(False, f"形状目标 {kind} 未命中")
+            best = hits[0]
+            x, y = int(best.center[0]), int(best.center[1])
+            self._log(ctx, "action", "[流] 形状定位 %s 命中 → 点 (%d,%d)、候选 %d 个", kind, x, y, len(hits))
+            try:
+                ctx.click(x, y)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点击失败: {e}")
+            try:
+                ctx.sleep(0.4)
+            except Exception:  # noqa: BLE001
+                pass
+            _safe_invalidate(ctx)
+            return ActionOutcome(True, f"形状点击 {kind} ({x},{y})")
         if typ == "close_popup":
             return self._do_close_popup(ctx, act)
         if typ == "click":
@@ -824,7 +999,10 @@ class FlowRunner:
         return ActionOutcome(False, f"未知动作类型: {typ}")
 
     def _do_close_popup(self, ctx: Any, act: Mapping[str, Any]) -> ActionOutcome:
-        """关弹窗：popup_close 模板 → OCR 右上角 X → 点空白处（都不写死坐标）。"""
+        """关弹窗：popup_close 模板 → 形状 close_x → OCR 右上角 X；都不命中就不点（不盲点）。"""
+        x: Optional[int] = None
+        y: Optional[int] = None
+        target = ""
         template = str(act.get("template") or "popup_close")
         spec: dict[str, Any] = {
             "type": "template", "name": template,
@@ -835,53 +1013,46 @@ class FlowRunner:
         hit = self._recognize(ctx, spec, _fresh_frame(ctx))
         if hit.ok and hit.center is not None:
             x, y = hit.center
-            self._log(ctx, "action", "[流] 关闭弹窗：点模板 %s (%d,%d)", template, x, y)
+            target = f"模板 {template} ({x},{y})"
+        if x is None:
+            hx = None
             try:
-                ctx.click(x, y)
-            except Exception as e:  # noqa: BLE001
-                return ActionOutcome(False, f"点击弹窗关闭模板失败: {e}")
-            try:
-                ctx.sleep(float(act.get("wait", 0.3) or 0.3))
+                from ..vision.shapes import find_close_x
+                frame = _fresh_frame(ctx)
+                hx = find_close_x(frame, region=act.get("shape_region"))
             except Exception:  # noqa: BLE001
-                pass
-            _safe_invalidate(ctx)
-            return ActionOutcome(True, f"关闭弹窗（模板 {template}）")
-        # OCR 找右上角 X / ×
-        xspec: dict[str, Any] = {
-            "type": "ocr_text",
-            "keywords": list(act.get("ocr_x", ["X", "×", "✕", "╳"])),
-            "min_conf": float(act.get("ocr_x_min_conf", 0.35)),
-        }
-        if act.get("ocr_x_region") is not None:
-            xspec["region"] = act["ocr_x_region"]
-        hit = self._recognize(ctx, xspec, _fresh_frame(ctx))
-        if hit.ok and hit.center is not None:
-            x, y = hit.center
-            self._log(ctx, "action", "[流] 关闭弹窗：点 OCR「%s」(%d,%d)",
-                      hit.text or "X", x, y)
-            try:
-                ctx.click(x, y)
-            except Exception as e:  # noqa: BLE001
-                return ActionOutcome(False, f"点击 OCR X 失败: {e}")
-            try:
-                ctx.sleep(float(act.get("wait", 0.3) or 0.3))
-            except Exception:  # noqa: BLE001
-                pass
-            _safe_invalidate(ctx)
-            return ActionOutcome(True, f"关闭弹窗（OCR {hit.text or 'X'}）")
-        # 最后兜底：点空白处
-        x, y = self._blank_xy(ctx, act)
-        self._log(ctx, "action", "[流] 关闭弹窗：没找到模板/OCR X，点空白处 (%d,%d)", x, y)
+                hx = None
+            if hx is not None:
+                x, y = int(hx.center[0]), int(hx.center[1])
+                target = f"形状 find_close_x ({x},{y}) conf={hx.confidence:.2f}"
+        if x is None:
+            xspec: dict[str, Any] = {
+                "type": "ocr_text",
+                "keywords": list(act.get("ocr_x", ["X", "×", "✕", "╳"])),
+                "min_conf": float(act.get("ocr_x_min_conf", 0.35)),
+            }
+            if act.get("ocr_x_region") is not None:
+                xspec["region"] = act["ocr_x_region"]
+            hit = self._recognize(ctx, xspec, _fresh_frame(ctx))
+            if hit.ok and hit.center is not None:
+                x, y = hit.center
+                target = f"OCR「{hit.text or 'X'}」({x},{y})"
+        if x is None or y is None:
+            self._log(ctx, "warn",
+                      "[没找到] 弹窗关闭入口（模板 %s / 形状 close_x / OCR X 都没命中），不盲点",
+                      template)
+            return ActionOutcome(False, "没找到弹窗关闭入口（模板/形状/OCR 都没确认到）")
+        self._log(ctx, "action", "[流] 关闭弹窗：%s", target)
         try:
-            ctx.click(x, y)
+            ctx.click(int(x), int(y))
         except Exception as e:  # noqa: BLE001
-            return ActionOutcome(False, f"点击空白处失败: {e}")
+            return ActionOutcome(False, f"点击弹窗关闭入口失败: {e}")
         try:
             ctx.sleep(float(act.get("wait", 0.3) or 0.3))
         except Exception:  # noqa: BLE001
             pass
         _safe_invalidate(ctx)
-        return ActionOutcome(True, "关闭弹窗（点空白处）")
+        return ActionOutcome(True, f"关闭弹窗（{target}）")
 
     def _do_click(self, ctx: Any, act: Mapping[str, Any], hit: Hit) -> ActionOutcome:
         center: Optional[tuple[int, int]] = None
@@ -968,7 +1139,7 @@ class FlowRunner:
             msg = str(res.get("message", ""))
             return ActionOutcome(ok, msg, value=res.get("value"))
         if res is None:
-            return ActionOutcome(True, "")
+            return ActionOutcome(False, f"回调 {name} 未返回结果（不默认成功）")
         ok = bool(res)
         return ActionOutcome(ok, "" if ok else f"回调 {name} 返回 False")
         # 注：成功时调用方会记录 [流] 完成；失败由 _run_step 记录 [未确认]
@@ -1023,7 +1194,11 @@ class FlowRunner:
         limit = int(n.get("max_times", 0) or 0)
         if not self._nudge_enabled() or self._nudges_used >= limit:
             return False
-        x, y = self._blank_xy(ctx, n)
+        xy = self._blank_xy(ctx, n)
+        if xy is None:
+            self._log(ctx, "warn", "[轻推] 找不到安全空白点（没有画面），不盲点")
+            return False
+        x, y = xy
         self._nudges_used += 1
         self._log(ctx, "warn", "[轻推] 页面没跳转，点空白处再试 (%d,%d)（第%d/%d次）",
                   x, y, self._nudges_used, limit)
@@ -1064,6 +1239,12 @@ class FlowRunner:
                 return StepOutcome(False, last_err)
             self._log(ctx, "info", "[流] 命中 %s: %s", step.id, hit.desc)
             self._emit_recognition(ctx, step.id, "recognize", hit)
+            self._pre_frame = None
+            if step.expect is not None and _spec_has_type(step.expect, "frame_diff"):
+                try:
+                    self._pre_frame = _fresh_frame(ctx)
+                except Exception:  # noqa: BLE001
+                    self._pre_frame = None
             act_out = self._do_action(ctx, step, hit)
             if not act_out.ok:
                 last_err = act_out.message or "动作失败"
@@ -1112,6 +1293,7 @@ class FlowRunner:
         self._fallback_esc_used = 0
         self._ocr_frame_ref = None
         self._ocr_cache = {}
+        self._pre_frame = None
         steps: Sequence[Any] = list(flow.steps)
         by_id = {s.id: s for s in steps}
         order = {s.id: i for i, s in enumerate(steps)}
