@@ -22,6 +22,12 @@ sys.path.insert(0, ROOT)
 
 from bso_gi.install_state import check_install
 
+# 测试只看假目录：不受本机真实运行的进程/游戏窗口影响
+import bso_gi.install_state as _ist
+import bso_gi.win32.window as _win
+_ist._proc_running = lambda *a, **k: False
+_win.find_game_window = lambda *a, **k: None
+
 fails = 0
 
 
