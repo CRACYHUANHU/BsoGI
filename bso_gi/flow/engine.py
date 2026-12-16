@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -960,7 +961,7 @@ class FlowRunner:
             _safe_invalidate(ctx)
             return ActionOutcome(True, f"形状点击 {kind} ({x},{y})")
         if typ == "close_popup":
-            return self._do_close_popup(ctx, act)
+            return self._do_close_popup(ctx, act, step)
         if typ == "click_tab":
             return self._do_click_tab(ctx, step, act, hit)
         if typ == "click":
@@ -1002,8 +1003,39 @@ class FlowRunner:
             return self._do_call(ctx, step, act)
         return ActionOutcome(False, f"未知动作类型: {typ}")
 
-    def _do_close_popup(self, ctx: Any, act: Mapping[str, Any]) -> ActionOutcome:
-        """关弹窗：popup_close 模板 → 形状 close_x → OCR 右上角 X；都不命中就不点（不盲点）。"""
+    @staticmethod
+    def _frame_image(frame: Any) -> Any:
+        return getattr(frame, "image", None) if frame is not None else None
+
+    @staticmethod
+    def _img_diff_ratio(a: Any, b: Any, pixel_delta: int = 25) -> float:
+        """两帧画面差异像素占比（0~1）；任一缺失返回 0，尺寸不同视为全变（1.0）。"""
+        if a is None or b is None:
+            return 0.0
+        try:
+            import numpy as _np
+            if a.shape[:2] != b.shape[:2]:
+                return 1.0
+            if getattr(a, "ndim", 2) == 2:
+                d = _np.abs(a.astype("int16") - b.astype("int16"))
+            else:
+                d = _np.abs(a[:, :, :3].astype("int16")
+                            - b[:, :, :3].astype("int16")).max(axis=2)
+            return float((d > int(pixel_delta)).mean())
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _popup_present(self, ctx: Any, spec: Any, frame: Any) -> bool:
+        """弹窗识别规格当前是否命中；spec 为空/always 时按「一直在」处理。"""
+        if not isinstance(spec, Mapping) or str(spec.get("type") or "").strip().lower() == "always":
+            return True
+        try:
+            return self._recognize(ctx, spec, frame).ok
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _locate_close_x(self, ctx: Any, act: Mapping[str, Any], frame: Any):
+        """在给定帧上找弹窗关闭 X：模板 popup_close → 形状 find_close_x → OCR X。"""
         x: Optional[int] = None
         y: Optional[int] = None
         target = ""
@@ -1014,15 +1046,13 @@ class FlowRunner:
         }
         if act.get("region") is not None:
             spec["region"] = act["region"]
-        hit = self._recognize(ctx, spec, _fresh_frame(ctx))
+        hit = self._recognize(ctx, spec, frame)
         if hit.ok and hit.center is not None:
             x, y = hit.center
             target = f"模板 {template} ({x},{y})"
         if x is None:
-            hx = None
             try:
                 from ..vision.shapes import find_close_x
-                frame = _fresh_frame(ctx)
                 hx = find_close_x(frame, region=act.get("shape_region"))
             except Exception:  # noqa: BLE001
                 hx = None
@@ -1037,26 +1067,156 @@ class FlowRunner:
             }
             if act.get("ocr_x_region") is not None:
                 xspec["region"] = act["ocr_x_region"]
-            hit = self._recognize(ctx, xspec, _fresh_frame(ctx))
+            hit = self._recognize(ctx, xspec, frame)
             if hit.ok and hit.center is not None:
                 x, y = hit.center
                 target = f"OCR「{hit.text or 'X'}」({x},{y})"
-        if x is None or y is None:
-            self._log(ctx, "warn",
-                      "[没找到] 弹窗关闭入口（模板 %s / 形状 close_x / OCR X 都没命中），不盲点",
-                      template)
-            return ActionOutcome(False, "没找到弹窗关闭入口（模板/形状/OCR 都没确认到）")
-        self._log(ctx, "action", "[流] 关闭弹窗：%s", target)
-        try:
-            ctx.click(int(x), int(y))
-        except Exception as e:  # noqa: BLE001
-            return ActionOutcome(False, f"点击弹窗关闭入口失败: {e}")
-        try:
-            ctx.sleep(float(act.get("wait", 0.3) or 0.3))
-        except Exception:  # noqa: BLE001
-            pass
-        _safe_invalidate(ctx)
-        return ActionOutcome(True, f"关闭弹窗（{target}）")
+        return x, y, target
+
+    def _do_close_popup(self, ctx: Any, act: Mapping[str, Any],
+                        step: Any = None) -> ActionOutcome:
+        """关弹窗（收获物品等）：弹窗稳定 ≥min_age 再点 X；点后等稳定并确认回上一页 ≥after_hold。
+
+        弹窗刚出现/开启动画期间就点 X 会让游戏崩（Player.log：PageHomeReapRewards.OnCloseBtn
+        KeyNotFoundException: key '0'）——所以点击前必须「连续 stable_need 帧相邻差异 < stable_diff」
+        且弹窗已连续出现 ≥min_age（默认 1.0s）；点后同样等画面稳定 + step.expect 命中并保持
+        ≥after_hold（默认 1.0s）才返回；弹窗消失又出现会重置计时/重新等稳定（最多 max_closes 次）。
+        关闭入口仍是 模板 popup_close → 形状 find_close_x → OCR X，都不命中不点（不盲点）。
+        """
+        popup_spec = act.get("recognize")
+        if popup_spec is None and step is not None:
+            popup_spec = getattr(step, "recognize", None)
+        expect_spec = act.get("expect")
+        if expect_spec is None and step is not None:
+            expect_spec = getattr(step, "expect", None)
+        has_popup_spec = (isinstance(popup_spec, Mapping)
+                          and str(popup_spec.get("type") or "").strip().lower() != "always")
+        poll = max(0.05, float(act.get("poll", 0.4) or 0.4))
+        stable_diff = float(act.get("stable_diff", 0.015))
+        stable_need = max(1, int(act.get("stable_need", 2) or 2))
+        min_age = max(0.0, float(act.get("min_age", 1.0)))
+        after_hold = max(0.0, float(act.get("after_hold", 1.0)))
+        wait_timeout = max(poll, float(act.get("wait_timeout", 12.0)))
+        confirm_timeout = max(poll, float(act.get("confirm_timeout", 10.0)))
+        max_closes = max(1, int(act.get("max_closes", 2) or 2))
+        pre_need = max(stable_need + 1, int(math.ceil(min_age / poll)) + 1)
+        hold_need = max(1, int(math.ceil(after_hold / poll)))
+        pre_max = max(pre_need, int(math.ceil(wait_timeout / poll)))
+        conf_max = max(hold_need, int(math.ceil(confirm_timeout / poll)))
+        template_name = str(act.get("template") or "popup_close")
+        last_reason = ""
+
+        def _present(frame: Any, post_click: bool = False) -> bool:
+            if not has_popup_spec:
+                return not post_click        # spec 为空/always：点后不再当弹窗存在
+            return self._popup_present(ctx, popup_spec, frame)
+
+        for attempt in range(1, max_closes + 1):
+            # ── 1) 等弹窗出现并稳定（开启动画中不点 X）──────────────────
+            self._log(ctx, "info",
+                      "[流] 关闭弹窗：等弹窗稳定（出现≥%.1fs 且连续 %d 帧差异<%.1f%%）再点 X",
+                      min_age, stable_need, stable_diff * 100.0)
+            prev_img = None
+            stable = 0
+            seen = 0
+            ready = False
+            for _ in range(pre_max):
+                if ctx.should_stop():
+                    return ActionOutcome(False, "已取消")
+                frame = _fresh_frame(ctx)
+                if not _present(frame):
+                    if seen > 0:
+                        self._log(ctx, "info", "[流] 弹窗消失 → 重新等它出现/稳定（第%d次）",
+                                  attempt)
+                    prev_img = None
+                    stable = 0
+                    seen = 0
+                    ctx.sleep(poll)
+                    continue
+                img = self._frame_image(frame)
+                if prev_img is not None and img is not None \
+                        and self._img_diff_ratio(prev_img, img) < stable_diff:
+                    stable += 1
+                else:
+                    stable = 0
+                if img is not None:
+                    prev_img = img
+                seen += 1
+                if seen >= pre_need and stable >= stable_need:
+                    ready = True
+                    break
+                ctx.sleep(poll)
+            if not ready:
+                self._log(ctx, "warn",
+                          "[未确认] 弹窗没稳定下来（%.0fs 内未满足稳定条件），不点 X（避免动画中关闭崩溃）",
+                          wait_timeout)
+                return ActionOutcome(False, "弹窗未稳定（动画中/没出现），不点关闭 X")
+            # ── 2) 在稳定帧上找 X 并点击 ────────────────────────────────
+            frame = _fresh_frame(ctx)
+            x, y, target = self._locate_close_x(ctx, act, frame)
+            if x is None or y is None:
+                self._log(ctx, "warn",
+                          "[没找到] 弹窗关闭入口（模板 %s / 形状 close_x / OCR X 都没命中），不盲点",
+                          template_name)
+                return ActionOutcome(False, "没找到弹窗关闭入口（模板/形状/OCR 都没确认到）")
+            self._log(ctx, "action", "[流] 关闭弹窗：%s（弹窗已稳定 ≥%.1fs）", target, min_age)
+            try:
+                ctx.click(int(x), int(y))
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点击弹窗关闭入口失败: {e}")
+            # ── 3) 点后等稳定 + 确认回到上一页 ≥ after_hold；弹窗又出现就重来 ──
+            prev_img = self._frame_image(frame)
+            stable = 0
+            hold = 0
+            confirmed = False
+            reopened = False
+            for _ in range(conf_max):
+                if ctx.should_stop():
+                    return ActionOutcome(False, "已取消")
+                ctx.sleep(poll)
+                frame = _fresh_frame(ctx)
+                img = self._frame_image(frame)
+                if prev_img is not None and img is not None \
+                        and self._img_diff_ratio(prev_img, img) < stable_diff:
+                    stable += 1
+                else:
+                    stable = 0
+                if img is not None:
+                    prev_img = img
+                if _present(frame, post_click=True):
+                    reopened = True
+                    break
+                expect_ok = True
+                if expect_spec is not None:
+                    try:
+                        expect_ok = self._recognize(ctx, expect_spec, frame).ok
+                    except Exception:  # noqa: BLE001
+                        expect_ok = False
+                if stable >= stable_need and expect_ok:
+                    hold += 1
+                    if hold >= hold_need:
+                        confirmed = True
+                        break
+                else:
+                    hold = 0
+            if confirmed:
+                self._log(ctx, "info",
+                          "[确认] 点 X 后画面稳定并回到上一页（保持≥%.1fs；弹窗已关）", after_hold)
+                _safe_invalidate(ctx)
+                return ActionOutcome(True, f"关闭弹窗（{target}）")
+            if reopened:
+                last_reason = "点 X 后弹窗还在/又出现"
+                self._log(ctx, "warn",
+                          "[未确认] 点 X 后弹窗还在/又出现 → 重新等稳定再关（第%d/%d次）",
+                          attempt, max_closes)
+                _safe_invalidate(ctx)
+                continue
+            last_reason = "点 X 后画面没稳定或没确认回到上一页"
+            self._log(ctx, "warn", "[未确认] %s（第%d/%d次）", last_reason, attempt, max_closes)
+            _safe_invalidate(ctx)
+            if not _present(_fresh_frame(ctx), post_click=True):
+                break       # 弹窗已关但 expect 没确认到：再点 X 无用，交给步骤重试/失败
+        return ActionOutcome(False, last_reason or "弹窗没关掉")
 
     @staticmethod
     def _frame_changed_ratio(before: Any, after: Any, region=None,

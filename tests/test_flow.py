@@ -1028,6 +1028,15 @@ check("home_base YAML：sell_orders 走 click_tab（点文字上方/旁边图标
       and int(_by_id["sell_orders"].action.get("max_clicks", 0)) == 3
       and _by_id["sell_orders"].retry == 0,
       str(_by_id["sell_orders"].action))
+check("home_base YAML：close_popup 弹窗稳定等待参数到位（出现≥0.8s、稳定帧≥2、点后保持≥1s）",
+      all(float((s.action or {}).get("min_age", 0)) >= 0.8
+          and float((s.action or {}).get("after_hold", 0)) >= 1.0
+          and int((s.action or {}).get("stable_need", 0)) >= 2
+          and float((s.action or {}).get("poll", 0)) >= 0.3
+          for s in sample.steps if (s.action or {}).get("type") == "close_popup")
+      and sum(1 for s in sample.steps if (s.action or {}).get("type") == "close_popup") >= 3,
+      str([(s.id, s.action.get("min_age"), s.action.get("after_hold"))
+           for s in sample.steps if (s.action or {}).get("type") == "close_popup"]))
 _common_ids = [i.id for i in sample.interrupts]
 check("_common.yaml 自动合并：所有流程带 interrupts（家园等级提升/奖励弹窗/月卡）",
       all(x in _common_ids for x in ("home_level_up", "reward_popup", "monthly_card"))
@@ -1202,6 +1211,103 @@ res = run_flow(ctx, flow)
 check("click_tab：文字框上方没有图标 → 不点文字（clicks 为空）→ defer",
       res.verb is Verb.DEFER and ctx.clicks == [] and log_has(ctx, "不点文字"),
       f"{res.verb} {res.message} clicks={ctx.clicks}")
+
+
+print("\nflow：close_popup 弹窗稳定等待（开启动画中不点 X；稳定后点；点后稳定且回上一页才继续）")
+print("-" * 58)
+
+ctx = FakeFlowCtx(image=make_scene(close_x=True, brights=(), envelope=False))
+ctx.ocr_items = [FakeText("收获物品", (940, 330, 120, 30), 0.95)]
+_state = {"anim": 5, "clicks_during_anim": 0}
+
+
+def _anim_sleep(_s):
+    if _state["anim"] > 0:
+        _state["anim"] -= 1
+        img = make_scene(close_x=True, brights=(), envelope=False)
+        img[200:520, 400:1300] = (30 + 35 * (_state["anim"] + 1), 80, 90)   # 动画帧每次不同
+        ctx.set_image(img)
+
+
+ctx.on_sleep = _anim_sleep
+
+
+def _popup_click_hook(x, y):
+    if _state["anim"] > 0:
+        _state["clicks_during_anim"] += 1
+    if (x, y) == CLOSE_X_POS:
+        # 点 X 后弹窗关闭 → 回到家园中枢
+        ctx.ocr_items = [FakeText("家园中枢", (41, 20, 160, 45), 0.95)]
+        ctx.set_image(make_scene(close_x=False, brights=(), envelope=False))
+
+
+ctx.click_hook = _popup_click_hook
+popup_flow = flow_from_dict({
+    "name": "t_close_stable",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01},
+    "steps": [
+        {"id": "popup", "recognize": {"type": "ocr_text", "keywords": ["收获物品"]},
+         "action": {"type": "close_popup", "min_age": 0.8, "after_hold": 1.0, "poll": 0.1,
+                    "stable_diff": 0.015, "stable_need": 2, "wait_timeout": 3.0,
+                    "confirm_timeout": 3.0},
+         "expect": {"type": "ocr_text", "keywords": ["家园中枢"]}},
+        {"id": "next", "recognize": {"type": "ocr_text", "keywords": ["家园中枢"]},
+         "action": {"type": "click"}},
+    ],
+})
+res = run_flow(ctx, popup_flow)
+_texts = [t for _, t in ctx.log.lines]
+
+
+def _log_i(needle):
+    for i, t in enumerate(_texts):
+        if needle in t:
+            return i
+    return 10 ** 9
+
+
+check("弹窗开启动画期间（画面还在变）不点 X；连续稳定后才点形状 find_close_x (1500,280)",
+      res.verb is Verb.DONE and _state["clicks_during_anim"] == 0
+      and ctx.clicks and ctx.clicks[0] == CLOSE_X_POS
+      and _log_i("等弹窗稳定") < _log_i("[流] 关闭弹窗：形状 find_close_x"),
+      f"{res.verb} {res.message} clicks={ctx.clicks} during={_state['clicks_during_anim']}")
+
+check("点 X 后等画面稳定并确认回到家园中枢 ≥1s，之后才跑下一步（确认日志在 next 命中前）",
+      len(ctx.clicks) == 2 and ctx.clicks[1] == (121, 42)
+      and _log_i("[确认] 点 X 后画面稳定并回到上一页") < _log_i("[流] 命中 next"),
+      f"clicks={ctx.clicks} logs={_texts[-8:]}")
+
+# 弹窗消失又出现 → 重置计时/重新等稳定再点；不在弹窗消失的那几帧点
+ctx = FakeFlowCtx(image=make_scene(close_x=True, brights=(), envelope=False))
+ctx.ocr_items = [FakeText("收获物品", (940, 330, 120, 30), 0.95)]
+_s2 = {"tick": 0, "clicked_present": None}
+
+
+def _sleep2(_s):
+    _s2["tick"] += 1
+    if _s2["tick"] in (2, 3):
+        ctx.ocr_items = []                               # 弹窗消失两帧
+    elif _s2["tick"] == 4:
+        ctx.ocr_items = [FakeText("收获物品", (940, 330, 120, 30), 0.95)]   # 又出现
+
+
+ctx.on_sleep = _sleep2
+
+
+def _click2(x, y):
+    if (x, y) == CLOSE_X_POS:
+        _s2["clicked_present"] = any(it.text == "收获物品" for it in ctx.ocr_items)
+        ctx.ocr_items = [FakeText("家园中枢", (41, 20, 160, 45), 0.95)]
+        ctx.set_image(make_scene(close_x=False, brights=(), envelope=False))
+
+
+ctx.click_hook = _click2
+res = run_flow(ctx, popup_flow)
+check("弹窗消失又出现 → 重新等稳定再点（日志有『弹窗消失 → 重新等它出现/稳定』，不在消失时点）",
+      res.verb is Verb.DONE and ctx.clicks and ctx.clicks[0] == CLOSE_X_POS
+      and _s2["clicked_present"] is True
+      and log_has(ctx, "弹窗消失 → 重新等它出现/稳定"),
+      f"{res.verb} {res.message} clicks={ctx.clicks} present={_s2['clicked_present']}")
 
 
 def _ocr_at(text, x, y):
