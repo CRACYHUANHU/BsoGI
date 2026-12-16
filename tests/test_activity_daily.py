@@ -2184,6 +2184,51 @@ if os.path.exists(_dlg_fp) and os.path.exists(_bat_fp):
           _task_p._pvp_in_battle(_bctx) is True,
           f"items={[(it.text, it.box) for it in _bat_items]}")
 
+print()
+print("activity_daily：中途回到大世界（不在活跃页）→ 回调重新按 F5 打开活跃页再继续（不干等 30s）")
+ctx = ActivityCtx(page_open=False, daily_claims=0, weekly_claims=1)
+res = ActivityDailyTask({})._cb_weekly_tab(ctx, None)
+check("weekly_tab：发现不在活跃页 → 重新按 F5 打开活跃页并切到周常（不再干等 30s）",
+      res.get("ok") is True and ctx.f5_presses == 1 and ctx.page_open is True
+      and ctx.tab == "weekly" and ctx.weekly_tab_clicks == 1
+      and any("重新按 F5 打开活跃页" in t for _, t in ctx.log.lines),
+      f"res={res} f5={ctx.f5_presses} page_open={ctx.page_open} tab={ctx.tab} clicks={ctx.weekly_tab_clicks}")
+
+ctx = ActivityCtx(page_open=False, daily_claims=0, weekly_claims=1)
+res = ActivityDailyTask({})._cb_weekly(ctx, None)
+check("weekly_claims：不在活跃页 → 重新 F5 打开 + 切周常 → 领到周常 1 项",
+      res.get("ok") is True and res.get("value") == 1 and ctx.f5_presses == 1
+      and ctx.tab == "weekly" and ctx.claimed == 1,
+      f"res={res} f5={ctx.f5_presses} tab={ctx.tab} claimed={ctx.claimed}")
+
+ctx = ActivityCtx(page_open=False, daily_claims=1, weekly_claims=0)
+res = ActivityDailyTask({})._cb_daily(ctx, None)
+check("daily_claims：不在活跃页 → 重新 F5 打开活跃页 → 领到日常 1 项",
+      res.get("ok") is True and res.get("value") == 1 and ctx.f5_presses == 1
+      and ctx.claimed == 1,
+      f"res={res} f5={ctx.f5_presses} claimed={ctx.claimed}")
+
+ctx = ActivityCtx(page_open=True, daily_claims=2, weekly_claims=1)
+res = ActivityDailyTask({})._cb_weekly(ctx, None)
+check("weekly_claims 在活跃页但还在日常 tab → 先切周常再领（不误领日常、不按 F5）",
+      res.get("ok") is True and res.get("value") == 1 and ctx.tab == "weekly"
+      and ctx.f5_presses == 0 and ctx.claimed == 1 and len(ctx.daily_left) == 2,
+      f"res={res} f5={ctx.f5_presses} tab={ctx.tab} claimed={ctx.claimed} daily_left={len(ctx.daily_left)}")
+
+ctx = ActivityCtx(page_open=False)
+res = ActivityDailyTask({})._cb_close(ctx, None)
+check("close_page：已经不在活跃页 → 直接完成，不按 ESC",
+      res.get("ok") is True and ctx.input.presses == [],
+      f"res={res} presses={ctx.input.presses}")
+
+from bso_gi.flow import load_flow as _load_flow
+_ad = _load_flow(os.path.join(ROOT, "configs", "flows", "activity_daily.yaml"))
+_ad_steps = {st.id: st for st in _ad.steps}
+check("activity_daily YAML：daily_claims/daily_boxes/weekly_tab/weekly_claims/weekly_boxes recognize=always（回调先确保在活跃页/周常页）",
+      all((_ad_steps[i].recognize or {}).get("type") == "always"
+          for i in ("daily_claims", "daily_boxes", "weekly_tab", "weekly_claims", "weekly_boxes")),
+      str({i: (_ad_steps[i].recognize or {}).get("type") for i in _ad_steps}))
+
 print("--------------------------------------------------------------")
 if fails == 0:
     print("all ok")

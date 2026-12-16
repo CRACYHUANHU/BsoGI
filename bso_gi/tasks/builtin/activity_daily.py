@@ -721,6 +721,9 @@ class ActivityDailyTask(Task):
 
     def _close_page(self, ctx: TaskContext) -> bool:
         """关活跃页：模板 activity_close 或 OCR 右上角 X；都没有才按 ESC（限 2 次，每次都确认页面已关）。"""
+        if not self._is_activity_page(ctx):
+            ctx.log.info("当前不在活跃页 → 无需关闭（不按 ESC）")
+            return True
         esc_used = 0
         for attempt in range(3):
             if ctx.should_stop():
@@ -759,6 +762,39 @@ class ActivityDailyTask(Task):
             ctx.log.warn("[未确认] 关活跃页后仍在活跃页，重试第 %d 次", attempt + 1)
         ctx.log.warn("[未确认] 关活跃页失败（仍在活跃页）")
         return False
+
+    # ── 页面恢复（中途回到大世界 → 重新按 F5 打开活跃页）─────────────────
+    def _ensure_activity_page(self, ctx: TaskContext) -> bool:
+        """不在活跃页（例如被误关回大世界）→ 重新按 F5 / 打开活跃页再继续。"""
+        if self._is_activity_page(ctx):
+            return True
+        ctx.log.warn("当前不在活跃页（可能回到大世界）→ 重新按 F5 打开活跃页")
+        ok = self._open_activity(ctx)
+        if ok:
+            ctx.log.info("[确认] 重新打开活跃页成功")
+        else:
+            ctx.log.warn("[未确认] 重新按 F5 没打开活跃页")
+        return ok
+
+    def _ensure_weekly_page(self, ctx: TaskContext) -> bool:
+        """不在活跃页 → 重新打开并切到周常 tab；在活跃页但还在日常 tab → 切周常。"""
+        if not self._is_activity_page(ctx):
+            ctx.log.warn("当前不在活跃页（可能回到大世界）→ 重新按 F5 打开活跃页")
+            if not self._open_activity(ctx):
+                ctx.log.warn("[未确认] 重新按 F5 没打开活跃页")
+                return False
+            ctx.log.info("[确认] 重新打开活跃页成功")
+            if not self._switch_weekly(ctx):
+                ctx.log.warn("重新打开活跃页后没切到周常活跃 tab")
+                return False
+            return True
+        try:
+            daily_selected = bool(self._find_all(ctx, "activity_page", region=TAB_REGION))
+        except Exception:  # noqa: BLE001
+            daily_selected = False
+        if daily_selected:
+            return self._switch_weekly(ctx)
+        return True
 
     # ── Flow 回调 / 主流程 ────────────────────────────────────────────
     def _cb_open(self, ctx: TaskContext, step) -> dict:
@@ -802,22 +838,34 @@ class ActivityDailyTask(Task):
                 "message": f"{label}：已确认宝箱都不亮（已领/未达成），没有可领取的宝箱"}
 
     def _cb_daily(self, ctx: TaskContext, step) -> dict:
+        if not self._ensure_activity_page(ctx):
+            return {"ok": False, "value": 0, "message": "不在活跃页且重新按 F5 打开失败"}
         n = self._claim_tab(ctx, "daily")
         return self._claim_result(ctx, "日常", n)
 
     def _cb_daily_boxes(self, ctx: TaskContext, step) -> dict:
+        if not self._ensure_activity_page(ctx):
+            return {"ok": False, "value": 0, "message": "不在活跃页且重新按 F5 打开失败"}
         n = self._claim_milestones(ctx, "daily")
         return self._milestone_result(ctx, "日常", n)
 
     def _cb_weekly_tab(self, ctx: TaskContext, step) -> dict:
+        if not self._ensure_activity_page(ctx):
+            return {"ok": False, "message": "不在活跃页且重新按 F5 打开失败"}
         ok = self._switch_weekly(ctx)
         return {"ok": ok, "message": "已切到周常活跃" if ok else "切不到周常活跃 tab"}
 
     def _cb_weekly(self, ctx: TaskContext, step) -> dict:
+        if not self._ensure_weekly_page(ctx):
+            return {"ok": False, "value": 0,
+                    "message": "不在周常活跃页（重新打开/切周常失败）"}
         n = self._claim_tab(ctx, "weekly")
         return self._claim_result(ctx, "周常", n)
 
     def _cb_weekly_boxes(self, ctx: TaskContext, step) -> dict:
+        if not self._ensure_weekly_page(ctx):
+            return {"ok": False, "value": 0,
+                    "message": "不在周常活跃页（重新打开/切周常失败）"}
         n = self._claim_milestones(ctx, "weekly")
         return self._milestone_result(ctx, "周常", n)
 

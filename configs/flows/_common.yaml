@@ -39,8 +39,7 @@ interrupts:
       regex: ^\s*获得\s*$
       min_conf: 0.45
   then:
-    type: key
-    name: escape
+    type: reward_popup_close
   max_times: 5
   log: 奖励弹窗
 - id: monthly_card

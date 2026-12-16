@@ -572,6 +572,104 @@ check("max_times=2 → 只处理 2 次弹窗，之后放行超时 → defer（�
       and sum(1 for _, t in ctx.log.lines if "[中断]" in t and "家园等级提升" in t) == 2,
       f"{res.verb} clicks={ctx.clicks} logs={log_text(ctx)}")
 
+print("\nflow：奖励弹窗中断（reward_popup_close）——有「点击下方空白处关闭」点提示文字，不按 ESC")
+print("-" * 58)
+ctx = FakeFlowCtx()
+ctx.ocr_items = [FakeText("点击下方空白处关闭", (820, 560, 240, 30), 0.99)]
+ctx.positions["target_after_popup"] = (900, 300)
+
+
+def _hook_hint(x, y):
+    if (x, y) == (940, 575):
+        ctx.ocr_items = []
+        ctx.visible.add("target_after_popup")
+
+
+ctx.click_hook = _hook_hint
+flow = flow_from_dict({
+    "name": "t_reward_popup_hint",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "interrupts": [{"when": {"type": "ocr_text", "keywords": ["点击下方空白处关闭", "恭喜获得"]},
+                     "then": {"type": "reward_popup_close"}, "max_times": 5, "log": "奖励弹窗"}],
+    "steps": [{"id": "target", "recognize": {"type": "template", "name": "target_after_popup"},
+               "action": {"type": "none"}}],
+})
+res = run_flow(ctx, flow)
+check("奖励弹窗有提示文字 → 点提示文字中心 (940,575) 关闭（不按 ESC）→ 原目标出现 → done",
+      res.verb is Verb.DONE and ctx.clicks.count((940, 575)) == 1
+      and not any(e[0] == "press" for e in ctx.input.events)
+      and any("奖励弹窗：点提示文字「点击下方空白处关闭」(940,575) 关闭（不按 ESC）" in t
+              for _, t in ctx.log.lines)
+      and any("[确认] 奖励弹窗已关闭（点提示文字" in t for _, t in ctx.log.lines),
+      f"{res.verb} {res.message} clicks={ctx.clicks} events={ctx.input.events}")
+
+print("\nflow：奖励弹窗中断——没有提示文字/关闭 X → 确认是弹窗后只按 1 次 ESC，抓新帧确认消失")
+ctx = FakeFlowCtx(image=make_scene(close_x=False, brights=(), envelope=False))
+ctx.ocr_items = [FakeText("恭喜获得", (800, 200, 200, 50), 0.99)]
+ctx.positions["target_after_popup"] = (900, 300)
+
+
+def _hook_esc(vk, hold):
+    if vk == 27 and ctx.ocr_items:
+        ctx.ocr_items = []
+        ctx.visible.add("target_after_popup")
+
+
+ctx.input.on_key = _hook_esc
+flow = flow_from_dict({
+    "name": "t_reward_popup_esc",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "interrupts": [{"when": {"type": "ocr_text", "keywords": ["点击下方空白处关闭", "恭喜获得"]},
+                     "then": {"type": "reward_popup_close"}, "max_times": 5, "log": "奖励弹窗"}],
+    "steps": [{"id": "target", "recognize": {"type": "template", "name": "target_after_popup"},
+               "action": {"type": "none"}}],
+})
+res = run_flow(ctx, flow)
+_presses = [e for e in ctx.input.events if e[0] == "press"]
+check("没有提示文字/关闭 X → 确认当前画面是弹窗后只按 1 次 ESC，新帧确认弹窗消失（不连按两次）→ done",
+      res.verb is Verb.DONE and len(_presses) == 1 and _presses[0][1] == 27
+      and any("确认当前画面是弹窗后按 1 次 ESC" in t for _, t in ctx.log.lines)
+      and any("[确认] 奖励弹窗已关闭（ESC 后抓新帧确认弹窗消失，只按 1 次）" in t
+              for _, t in ctx.log.lines)
+      and not any("[未确认] 按 1 次 ESC 后奖励弹窗仍在" in t for _, t in ctx.log.lines),
+      f"{res.verb} presses={_presses} logs={log_text(ctx)[-500:]}")
+
+print("\nflow：奖励弹窗 ESC 没关掉 → 本轮不再按（限 1 次/轮），下一轮重新抓帧确认后才再按")
+ctx = FakeFlowCtx(image=make_scene(close_x=False, brights=(), envelope=False))
+ctx.ocr_items = [FakeText("恭喜获得", (800, 200, 200, 50), 0.99)]
+ctx.positions["target_after_popup"] = (900, 300)
+_esc_state = {"n": 0}
+
+
+def _hook_esc2(vk, hold):
+    if vk == 27 and ctx.ocr_items:
+        _esc_state["n"] += 1
+        if _esc_state["n"] >= 2:      # 第 1 次 ESC 没生效（弹窗还在），第 2 次才关掉
+            ctx.ocr_items = []
+            ctx.visible.add("target_after_popup")
+
+
+ctx.input.on_key = _hook_esc2
+flow = flow_from_dict({
+    "name": "t_reward_popup_esc_retry",
+    "defaults": {"timeout": 0.3, "poll_interval": 0.01, "retry": 0},
+    "interrupts": [{"when": {"type": "ocr_text", "keywords": ["点击下方空白处关闭", "恭喜获得"]},
+                     "then": {"type": "reward_popup_close"}, "max_times": 5, "log": "奖励弹窗"}],
+    "steps": [{"id": "target", "recognize": {"type": "template", "name": "target_after_popup"},
+               "action": {"type": "none"}}],
+})
+res = run_flow(ctx, flow)
+_presses = [e for e in ctx.input.events if e[0] == "press"]
+check("ESC 第 1 次没关掉 → 本轮不再按（日志『本轮不再按（不连按）』）；下一轮重新确认后第 2 次 ESC 才关掉 → done",
+      res.verb is Verb.DONE and len(_presses) == 2
+      and any("[未确认] 按 1 次 ESC 后奖励弹窗仍在 → 本轮不再按（不连按）" in t for _, t in ctx.log.lines)
+      and any("[中断] 处理后画面仍有该弹窗 → 本轮不连按" in t for _, t in ctx.log.lines)
+      and sum(1 for _, t in ctx.log.lines
+              if "确认当前画面是弹窗后按 1 次 ESC" in t) == 2
+      and any("[确认] 奖励弹窗已关闭（ESC 后抓新帧确认弹窗消失，只按 1 次）" in t
+              for _, t in ctx.log.lines),
+      f"{res.verb} presses={_presses} logs={log_text(ctx)[-700:]}")
+
 print("\nflow：nudge（expect 超时前点空白再重试）")
 print("-" * 58)
 ctx = FakeFlowCtx()
@@ -1025,6 +1123,10 @@ check("各 flow 模板恢复为并列候选（home/claim/activity/order/commissi
            for name, f in all_flows.items()}))
 _rp = next(i for i in sample.interrupts if i.id == "reward_popup")
 check("_common reward_popup 的 ESC 限次（≤5）", _rp.max_times <= 5, str(_rp.max_times))
+check("_common reward_popup 中断改用 reward_popup_close（点提示文字/关闭 X/确认后才 1 次 ESC），不是直接 key escape",
+      str((getattr(_rp, "then", {}) or {}).get("type")) == "reward_popup_close"
+      and str((getattr(_rp, "then", {}) or {}).get("name", "")) != "escape",
+      str(getattr(_rp, "then", None)))
 check("home_base YAML：sell_orders 走 click_tab（点文字上方/旁边图标；≤2s 短确认、最多 3 次、不干等 expect）",
       str((_by_id["sell_orders"].action or {}).get("type")) == "click_tab"
       and float(_by_id["sell_orders"].action.get("verify_timeout", 9)) <= 2.0

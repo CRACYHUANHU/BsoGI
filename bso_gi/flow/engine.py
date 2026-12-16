@@ -772,6 +772,17 @@ class FlowRunner:
             if not out.ok:
                 self._log(ctx, "warn", "[中断] 处理失败（%s）：%s", label, out.message)
             _safe_invalidate(ctx)
+            # 处理后再抓新帧确认弹窗是否真的消失；没消失交给下一轮重新确认（不在同一帧连按第二次）
+            still = None
+            try:
+                ctx.sleep(0.25)
+                verify_frame = _fresh_frame(ctx)
+                still = self._recognize(ctx, intr.when, verify_frame)
+            except Exception:  # noqa: BLE001
+                still = None
+            if still is not None and still.ok:
+                self._log(ctx, "warn", "[中断] 处理后画面仍有该弹窗 → 本轮不连按，下一轮重新抓帧确认（步骤 %s）",
+                          step_id)
             self._log(ctx, "debug", "中断处理完成，继续等原目标（步骤 %s）", step_id)
             return True
         return False
@@ -964,6 +975,8 @@ class FlowRunner:
             return ActionOutcome(True, f"形状点击 {kind} ({x},{y})")
         if typ == "close_popup":
             return self._do_close_popup(ctx, act, step)
+        if typ == "reward_popup_close":
+            return self._do_reward_popup_close(ctx)
         if typ == "click_tab":
             return self._do_click_tab(ctx, step, act, hit)
         if typ == "click":
@@ -1176,6 +1189,100 @@ class FlowRunner:
             if not _present(_fresh_frame(ctx), post_click=True):
                 break       # 弹窗已关但 expect 没确认到：再点 X 无用，交给步骤重试/失败
         return ActionOutcome(False, last_reason or "弹窗没关掉")
+
+    @staticmethod
+    def _ocr_box(items, keywords):
+        for it in items or []:
+            txt = str(getattr(it, "text", "") or "")
+            if not any(k in txt for k in keywords):
+                continue
+            box = getattr(it, "box", None)
+            if box is not None and len(box) >= 4:
+                return (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+        return None
+
+    @staticmethod
+    def _has_reward_popup(items) -> bool:
+        for it in items or []:
+            txt = str(getattr(it, "text", "") or "")
+            if ("点击下方空白处关闭" in txt or "恭喜获得" in txt or "族得" in txt
+                    or txt.strip() == "获得"):
+                return True
+        return False
+
+    def _do_reward_popup_close(self, ctx: Any) -> ActionOutcome:
+        """关「获得」奖励弹窗（中断用）：提示文字 → 关闭 X → 都没有才确认后按 1 次 ESC 并抓新帧确认。
+
+        优先不按 ESC（活跃页上 ESC 会把活跃页一起关掉）；ESC 只在没有提示文字/关闭 X 时，
+        且按前先抓新帧确认当前画面确实是弹窗；按后 invalidate + 抓新帧确认弹窗消失，不连按
+        （同一帧连按两次 ESC 会把活跃页一起关掉）。
+        """
+        def _scan():
+            _safe_invalidate(ctx)
+            try:
+                return list(ctx.read_text((0, 0, 1920, 1080), min_conf=0.35) or [])
+            except Exception:  # noqa: BLE001
+                return []
+
+        items = _scan()
+        if not self._has_reward_popup(items):
+            return ActionOutcome(True, "当前画面不是奖励弹窗（无需处理）")
+        # ① 点「点击下方空白处关闭」提示文字
+        hint = self._ocr_box(items, ("点击下方空白处关闭",))
+        if hint is not None:
+            cx, cy = hint[0] + hint[2] // 2, hint[1] + hint[3] // 2
+            self._log(ctx, "action", "奖励弹窗：点提示文字「点击下方空白处关闭」(%d,%d) 关闭（不按 ESC）",
+                      cx, cy)
+            try:
+                ctx.click(cx, cy)
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点奖励弹窗提示文字失败: {e}")
+            ctx.sleep(0.6)
+            after = _scan()
+            if not self._has_reward_popup(after):
+                self._log(ctx, "info", "[确认] 奖励弹窗已关闭（点提示文字，新帧确认弹窗消失）")
+                return ActionOutcome(True, "奖励弹窗已关闭（点提示文字）")
+            self._log(ctx, "warn", "[未确认] 点提示文字后奖励弹窗仍在 → 本轮不连点，下一轮重新抓帧确认")
+            return ActionOutcome(False, "点提示文字后奖励弹窗仍在")
+        # ② 弹窗关闭 X（模板 popup_close → 形状 find_close_x → OCR X）
+        try:
+            frame = _fresh_frame(ctx)
+            x, y, target = self._locate_close_x(ctx, {"template": "popup_close"}, frame)
+        except Exception:  # noqa: BLE001
+            x = y = None
+            target = ""
+        if x is not None and y is not None:
+            self._log(ctx, "action", "奖励弹窗：点关闭 X %s (%d,%d)（不按 ESC）", target, int(x), int(y))
+            try:
+                ctx.click(int(x), int(y))
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点奖励弹窗关闭 X 失败: {e}")
+            ctx.sleep(0.6)
+            after = _scan()
+            if not self._has_reward_popup(after):
+                self._log(ctx, "info", "[确认] 奖励弹窗已关闭（点关闭 X，新帧确认弹窗消失）")
+                return ActionOutcome(True, "奖励弹窗已关闭（点关闭 X）")
+            self._log(ctx, "warn", "[未确认] 点关闭 X 后奖励弹窗仍在 → 本轮不连点，下一轮重新抓帧确认")
+            return ActionOutcome(False, "点关闭 X 后奖励弹窗仍在")
+        # ③ 没有提示文字 / X：确认当前画面确实是弹窗后，按 1 次 ESC，再抓新帧确认
+        confirm_items = _scan()
+        if not self._has_reward_popup(confirm_items):
+            self._log(ctx, "info", "奖励弹窗：再抓一帧已看不到弹窗文字 → 不按 ESC")
+            return ActionOutcome(True, "奖励弹窗已消失（无需 ESC）")
+        self._log(ctx, "action", "奖励弹窗：无提示文字/关闭 X，确认当前画面是弹窗后按 1 次 ESC")
+        try:
+            from ..tasks.builtin import get_actions
+            get_actions().press(ctx, "escape")
+        except Exception as e:  # noqa: BLE001
+            return ActionOutcome(False, f"按 ESC 关奖励弹窗失败: {e}")
+        _safe_invalidate(ctx)
+        ctx.sleep(0.7)
+        after = _scan()
+        if not self._has_reward_popup(after):
+            self._log(ctx, "info", "[确认] 奖励弹窗已关闭（ESC 后抓新帧确认弹窗消失，只按 1 次）")
+            return ActionOutcome(True, "奖励弹窗已关闭（ESC）")
+        self._log(ctx, "warn", "[未确认] 按 1 次 ESC 后奖励弹窗仍在 → 本轮不再按（不连按），下一轮重新抓帧确认")
+        return ActionOutcome(False, "按 1 次 ESC 后奖励弹窗仍在（本轮不连按）")
 
     def _do_click_tab(self, ctx: Any, step: Any, act: Mapping[str, Any],
                       hit: Hit) -> ActionOutcome:
