@@ -1175,25 +1175,41 @@ check("_back_to_world：MVP 结算页还在 → 一次 ESC 都不按、返回 Fa
 
 
 class MvpFrameCtx:
-    """脚本化画面（帧序列）：每步 = ocr 文本 + 静态图 + anim（该步有多少帧动画）。"""
+    """脚本化画面（帧序列）：每步 = ocr 文本 + 静态图 + anim / anim_forever / hold（虚拟秒后自动切下一步）。"""
 
     def __init__(self, steps):
         self.steps = list(steps)
         self.idx = 0
+        self.t = 0.0
+        self._enter_t = 0.0
         self.log = FakeLog()
         self.input = FakeInput(self)
         self.clicks = []
+        self.click_times = []
         self.stop = False
         self.anim_left = int(self.steps[0].get("anim", 0))
         self.clicked_during_anim = False
         self.grab_calls = 0
         self._tick = 0
 
+    def _advance_ready(self):
+        while self.idx + 1 < len(self.steps):
+            hold = self.steps[self.idx].get("hold")
+            if not hold:
+                break
+            if self.t - self._enter_t < float(hold):
+                break
+            self.idx += 1
+            self._enter_t = self.t
+            self.anim_left = int(self.steps[self.idx].get("anim", 0))
+
     def _img(self):
+        self._advance_ready()
         return self.steps[self.idx]["image"]
 
     def grab_or_none(self):
         self.grab_calls += 1
+        self._advance_ready()
         base = self._img().copy()
         step = self.steps[self.idx]
         if step.get("anim_forever") or self.anim_left > 0:
@@ -1205,6 +1221,7 @@ class MvpFrameCtx:
         return SimpleNamespace(image=base, offset=(0, 0))
 
     def frame(self, force=False):
+        self._advance_ready()
         return SimpleNamespace(image=self._img().copy(), offset=(0, 0))
 
     def grab(self):
@@ -1217,7 +1234,8 @@ class MvpFrameCtx:
         return self.stop
 
     def sleep(self, seconds):
-        pass
+        self.t += float(seconds)     # 虚拟时钟：测试里不真等，按秒推进画面
+        self._advance_ready()
 
     def snapshot(self, tag="snap"):
         return tag
@@ -1232,14 +1250,18 @@ class MvpFrameCtx:
         return None
 
     def click(self, x, y, button="left", jitter=True):
+        self._advance_ready()
         if self.anim_left > 0:
             self.clicked_during_anim = True
         self.clicks.append((int(x), int(y)))
+        self.click_times.append(round(self.t, 2))
         if self.idx + 1 < len(self.steps):
             self.idx += 1
+            self._enter_t = self.t
             self.anim_left = int(self.steps[self.idx].get("anim", 0))
 
     def read_text(self, region, min_conf=0.4):
+        self._advance_ready()
         rx, ry, rw, rh = [int(v) for v in region]
         out = []
         for it in self.steps[self.idx]["ocr"]:
@@ -1274,7 +1296,7 @@ ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=
 check("画面一直动但 OCR 稳定：MVP 出现后等固定时间就点 (1505,480)；委托页连续 2 次 OCR 确认即通过",
       ok is True and ctx.clicks == [(1505, 480)]
       and _has_log(ctx, "info", "[复核] 第1/4次")
-      and _has_log(ctx, "info", "连续 2 次 OCR 无 MVP")
+      and _has_log(ctx, "info", "连续 2 次 OCR 看到下一画面锚点")
       and not _has_log(ctx, "warn", "还在动") and not _has_log(ctx, "warn", "未稳定"),
       f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
 
@@ -1295,7 +1317,8 @@ ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim": 0},
                    {"ocr": [FakeText("其他界面", (500, 500, 100, 30), 0.9)],
                     "image": _blank, "anim": 0}])
 ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=0.6,
-                                 poll_interval=0.05, mvp_max_clicks=1)
+                                 poll_interval=0.05, mvp_max_clicks=1,
+                                 mvp_anchor_timeout=0.3)
                             )._wait_stats_and_return(ctx)
 check("一帧没有 MVP、也没出现委托/大世界/家园锚点 → 不算离开（返回 False、不 ESC）",
       ok is False and ctx.clicks == [(1505, 480)] and ctx.input.presses == [],
@@ -1316,6 +1339,62 @@ check("MVP 默认参数：出现后等 1.0–1.5s 再点（mvp_click_delay≈1.2
       1.0 <= _task.mvp_click_delay <= 1.5 and _task.mvp_confirm_need == 2
       and _task.mvp_max_clicks == 4,
       f"delay={_task.mvp_click_delay} need={_task.mvp_confirm_need} max={_task.mvp_max_clicks}")
+
+print()
+print("commission_activity：录屏证据（logs/rec_mvp 1fps）——点 MVP 下方空白后是加载画面（近 10s 无锚点）")
+_load_items = [FakeText("加载中...", (900, 900, 120, 30), 0.5)]
+_crisis_items = [FakeText("危机讨伐", (41, 23, 160, 45), 0.95)]
+
+# ① MVP → 点下方空白 → 加载画面（无 MVP 无锚点，虚拟 10s）→ 危机讨伐页锚点
+ctx = MvpFrameCtx([
+    {"ocr": _mvp_items, "image": _blank, "anim_forever": True},
+    {"ocr": _load_items, "image": _blank, "hold": 10.0, "anim_forever": True},
+    {"ocr": _crisis_items, "image": _blank},
+])
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=5.0,
+                                 mvp_anchor_timeout=20.0)
+                            )._wait_stats_and_return(ctx)
+check("点后进入加载画面（近 10s 无 MVP 无锚点）：不判失败、不点任何东西，加载完出现危机讨伐锚点即通过",
+      ok is True and ctx.clicks == [(1505, 480)] and len(ctx.click_times) == 1
+      and ctx.click_times[0] < 1.0
+      and _has_log(ctx, "info", "MVP 已消失（点击生效）")
+      and _has_log(ctx, "info", "加载画面无 MVP/无锚点期间不点任何东西"),
+      f"ok={ok} clicks={ctx.clicks} times={ctx.click_times} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# ② 加载画面期间若 MVP 又回来 → 再点一次下方空白；之后锚点出现才通过
+ctx = MvpFrameCtx([
+    {"ocr": _mvp_items, "image": _blank},
+    {"ocr": _load_items, "image": _blank, "hold": 3.0},
+    {"ocr": _mvp_items, "image": _blank},
+    {"ocr": _crisis_items, "image": _blank},
+])
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=5.0,
+                                 mvp_anchor_timeout=20.0)
+                            )._wait_stats_and_return(ctx)
+check("加载后 MVP 又回来 → 再点第 2 次下方空白（不 ESC），锚点出现才通过",
+      ok is True and ctx.clicks == [(1505, 480), (1505, 480)]
+      and ctx.click_times[1] >= 3.0 and ctx.input.presses == [],
+      f"ok={ok} clicks={ctx.clicks} times={ctx.click_times} presses={ctx.input.presses}")
+
+# ③ 锚点集合：委托页 / 奇波对决中心 / 大世界 HUD / 家园中枢 / 离开家园
+for _name, _pos in (
+        ("地区委托", (785, 1036, 100, 30)),
+        ("星协集会", (1023, 1041, 147, 36)),
+        ("危机讨伐", (41, 23, 160, 45)),
+        ("主线委托", (45, 25, 100, 40)),
+        ("日常委托", (45, 25, 100, 40)),
+        ("多人对决", (1577, 177, 66, 22)),
+        ("地区挑战", (1219, 177, 78, 22)),
+        ("家园中枢", (1770, 700, 100, 30)),
+        ("离开家园", (1770, 810, 100, 30))):
+    _items = [FakeText(_name, _pos, 0.95)]
+    ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank},
+                       {"ocr": _items, "image": _blank}])
+    ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
+                                )._wait_stats_and_return(ctx)
+    check(f"下一画面锚点「{_name}」：MVP 消失后只需等锚点，连续 2 次 OCR 看到即通过",
+          ok is True and ctx.clicks == [(1505, 480)],
+          f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
 
 print()
 print("commission_activity（合并）：对决回大世界后直接接 F5 活跃领取")

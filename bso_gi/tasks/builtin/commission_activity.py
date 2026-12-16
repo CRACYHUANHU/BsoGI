@@ -203,6 +203,8 @@ class CommissionActivityTask(Task):
         self.mvp_click_delay = float(self.config.get("mvp_click_delay", 1.2))
         self.mvp_max_clicks = max(1, int(self.config.get("mvp_max_clicks", 4)))
         self.mvp_confirm_need = max(1, int(self.config.get("mvp_confirm_need", 2)))
+        # 点 MVP 下方空白后先可能是加载画面（近 10s 无 MVP 无锚点）：等锚点 25–40s，期间不点
+        self.mvp_anchor_timeout = float(self.config.get("mvp_anchor_timeout", 30.0))
         # 「不领取结算」后的「是否放弃领取奖励并结算？」确认框
         self.giveup_timeout = float(self.config.get("giveup_timeout", 25.0))
         self.giveup_grace = float(self.config.get("giveup_grace", 1.5))
@@ -699,14 +701,15 @@ class CommissionActivityTask(Task):
         return None
 
     # ── MVP 结算页：点 MVP 下方空白＝继续（不点「战斗统计」）──────────────────
-    def _mvp_text_box(self, ctx: TaskContext):
-        """MVP 结算页的「MVP」文字框（OCR 常把金色大字读成 AIP/ALP/TVP/TOVTP/ETZP）。
+    def _mvp_text_box(self, ctx: TaskContext, items=None):
+        """MVP 结算页的「MVP」文字框（OCR 常把金色大字读成 AIP/ATP/ALP/TVP/TOVTP/ETZP）。
 
-        位置限定在画面中上部（两份实测：MVP≈(1382,309,247,87) 读 AIP；
+        位置限定在画面中上部（实测：MVP≈(1382,309,247,87) 读 AIP/ATP；
         MVP≈(373,359,86,34) 读 TOVTP/TVP），文本形态：含 MVP 或 2–6 个大写字母+P。
         找不到返回 None（表示当前不是 MVP 结算页）。
         """
-        items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+        if items is None:
+            items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
         lo, hi = MVP_Y_RANGE
         best = None
         for it in items:
@@ -764,24 +767,37 @@ class CommissionActivityTask(Task):
             return int(x), int(y)
         return None
 
-    def _at_after_mvp(self, ctx: TaskContext) -> bool:
-        """离开 MVP 结算页后的下一画面锚点：大世界 HUD / 委托页 / 星协集会 / 危机讨伐 / 家园中枢。"""
+    def _at_after_mvp(self, ctx: TaskContext, items=None) -> bool:
+        """离开 MVP 结算页后的下一画面锚点。
+
+        锚点集合（用户 17:xx 录屏证据）：委托页（地区委托/星协集会/危机讨伐/主线委托/日常委托
+        /委托标题/commission_page 模板）、奇波对决中心（多人对决/地区挑战）、大世界 HUD、
+        家园中枢/离开家园。加载画面（无 MVP 无锚点）不算，但也不算失败。
+        """
+        if items is None:
+            items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+        texts = " ".join(self._compact(getattr(it, "text", "") or "") for it in (items or []))
+        if any(k in texts for k in ("地区委托", "星协集会", "危机讨伐", "主线委托",
+                                    "日常委托", "多人对决", "地区挑战",
+                                    "家园中枢", "家园中", "离开家园")):
+            return True
         try:
             if self._at_world(ctx):
                 return True
-            if self._at_hub(ctx):
-                return True
-            if self._at_region_list(ctx):
-                return True
-            if self._at_crisis_list(ctx):
+            if self._has_text_box(ctx, HUB_TITLE_REGION, ("委托",),
+                                  exclude=("危机讨伐", "星协")) is not None:
                 return True
         except Exception:  # noqa: BLE001
             pass
-        try:
-            if self._has_text_box(ctx, (0, 0, 900, 150), ("家园中枢", "家园中")) is not None:
-                return True
-        except Exception:  # noqa: BLE001
-            pass
+        for name, region in (("hud_minimap", (0, 0, 280, 220)),
+                             ("commission_page", HUB_TITLE_REGION),
+                             ("daily_commission_page", HUB_TITLE_REGION),
+                             ("pvp_center_card", PVP_CENTER_REGION)):
+            try:
+                if self._find_template(ctx, name, region) is not None:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
         return False
 
     def _wait_settle(self, ctx: TaskContext) -> bool:
@@ -977,39 +993,47 @@ class CommissionActivityTask(Task):
     def _wait_stats_and_return(self, ctx: TaskContext) -> bool:
         """MVP 结算页推进：只点 MVP 下方空白（＝继续），**绝不点「战斗统计」/「返回」/ESC**。
 
-        - MVP 页有常驻动画/粒子（整帧像素差永远 ≥1.5%），不能拿整帧静止当判据：MVP 出现后
-          等固定 mvp_click_delay（默认 1.2s）就点它下方空白；点后按 OCR 判通过：
-          连续 mvp_confirm_need（默认 2）次抓帧「看不到 MVP」且出现下一画面锚点
-          （大世界 HUD / 委托页 / 星协集会 / 危机讨伐 / 家园中枢）才返回 True。
-        - 只要 OCR 还看到 MVP（金色大字常读成 AIP/ATP/ALP/TVP/TOVTP）就再点，最多 4 次；
-          每次点击/复核都写日志；到上限仍见 MVP 只等待，绝不按 ESC；一帧没有 MVP 不算过。
+        截图点击流程（不看整帧像素差）：
+        - OCR 还看到 MVP（金色大字常读成 AIP/ATP/ALP/TVP/TOVTP）→ 等固定 mvp_click_delay
+          （约 1.2s）再抓新帧，仍看到 MVP 就点它下方空白（避开战斗统计/返回，最多 4 次）。
+        - 点后抓新帧：OCR **不再见 MVP** 即认为这次点击生效 → 进入「等下一画面锚点」阶段；
+          中间可能是**加载画面**（无 MVP、无锚点、持续近 10s）——加载画面期间不点任何东西、
+          不判失败，只等锚点（mvp_anchor_timeout 默认 30s，25–40s 档）。
+        - 锚点：委托页（地区委托/星协集会/危机讨伐/主线委托/日常委托/委托标题/模板）、
+          奇波对决中心（多人对决/地区挑战）、大世界 HUD、家园中枢/离开家园；连续
+          mvp_confirm_need 次 OCR 看到锚点才返回 True。
+        - 等待锚点期间若 OCR 又看到 MVP（真的还在/又回来）→ 回去再点下方空白（≤4 次）。
         """
         started = time.time()
         deadline = started + max(0.1, self.return_timeout)
         poll = 0.4
         mvp_clicks = 0
         confirm_count = 0
+        anchor_deadline = None
         warned_cap = False
         last_progress_log = started
         ctx.log.info("结算页：等待 MVP 结算页（最多 %.1fs；只点 MVP 下方空白，不点「战斗统计」；"
-                     "MVP 出现后等 %.1fs 再点，点后连续 %d 次 OCR 无 MVP + 下一画面锚点才通过）",
-                     self.return_timeout, self.mvp_click_delay, self.mvp_confirm_need)
+                     "MVP 消失后等下一画面锚点 %.0fs，加载画面期间不点）",
+                     self.return_timeout, self.mvp_anchor_timeout)
         while time.time() < deadline:
             if ctx.should_stop():
                 return False
             if hasattr(ctx, "invalidate"):
                 ctx.invalidate()
-            mvp_box = self._mvp_text_box(ctx)
+            items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+            mvp_box = self._mvp_text_box(ctx, items=items)
             if time.time() - last_progress_log >= 5.0:
                 last_progress_log = time.time()
-                ctx.log.info("结算页等待中：MVP=%s 下一画面=%s（已点 MVP 下方空白 %d 次；确认帧 %d/%d；"
-                             "已等 %.0fs）",
-                             mvp_box is not None,
-                             self._at_after_mvp(ctx) if mvp_box is None else False,
-                             mvp_clicks, confirm_count, self.mvp_confirm_need,
-                             time.time() - started)
+                anchor_now = (self._at_after_mvp(ctx, items=items)
+                              if (mvp_box is None and mvp_clicks > 0) else False)
+                ctx.log.info("结算页等待中：MVP=%s 下一画面锚点=%s（已点 MVP 下方空白 %d 次；"
+                             "锚点确认 %d/%d；已等 %.0fs）",
+                             mvp_box is not None, anchor_now, mvp_clicks,
+                             confirm_count, self.mvp_confirm_need, time.time() - started)
             if mvp_box is not None:
+                # MVP 还在（或又回来）→ 等固定时间后再点下方空白；不点战斗统计、不按 ESC
                 confirm_count = 0
+                anchor_deadline = None
                 if mvp_clicks >= self.mvp_max_clicks:
                     if not warned_cap:
                         warned_cap = True
@@ -1017,7 +1041,6 @@ class CommissionActivityTask(Task):
                                      mvp_clicks)
                     ctx.sleep(poll)
                     continue
-                # MVP 出现后等固定时间（1.0–1.5s）再点；不等整帧静止（常驻动画/粒子一直在动）
                 ctx.log.info("[流] MVP 已出现：等 %.1fs 后再点下方空白（第%d/%d次）",
                              self.mvp_click_delay, mvp_clicks + 1, self.mvp_max_clicks)
                 try:
@@ -1026,9 +1049,10 @@ class CommissionActivityTask(Task):
                     pass
                 if hasattr(ctx, "invalidate"):
                     ctx.invalidate()
-                mvp_box = self._mvp_text_box(ctx)
+                items2 = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+                mvp_box = self._mvp_text_box(ctx, items=items2)
                 if mvp_box is None:
-                    continue        # 等完画面已经离开 MVP → 回循环顶部按 OCR 判断
+                    continue        # 等完 MVP 已消失 → 回循环顶部进入等锚点
                 pt = self._mvp_blank_point(mvp_box)
                 if pt is None:
                     ctx.log.warn("[没找到] MVP 下方空白点（避开战斗统计/返回后无可点位置），等待重试")
@@ -1041,22 +1065,38 @@ class CommissionActivityTask(Task):
                 ctx.sleep(poll)
                 if hasattr(ctx, "invalidate"):
                     ctx.invalidate()
-                post_mvp = self._mvp_text_box(ctx)
-                ctx.log.info("[复核] 第%d/%d次点 MVP 下方空白 (%d,%d) → MVP 仍在=%s，下一画面锚点=%s",
-                             mvp_clicks, self.mvp_max_clicks, pt[0], pt[1],
-                             post_mvp is not None,
-                             self._at_after_mvp(ctx) if post_mvp is None else False)
+                items3 = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+                post_mvp = self._mvp_text_box(ctx, items=items3)
+                if post_mvp is None:
+                    ctx.log.info("[复核] 第%d/%d次点 MVP 下方空白 (%d,%d) → OCR 已看不到 MVP：点击生效，"
+                                 "进入等下一画面锚点（加载画面期间不点）",
+                                 mvp_clicks, self.mvp_max_clicks, pt[0], pt[1])
+                else:
+                    ctx.log.info("[复核] 第%d/%d次点 MVP 下方空白 (%d,%d) → OCR 仍见 MVP，稍后再点",
+                                 mvp_clicks, self.mvp_max_clicks, pt[0], pt[1])
                 continue
-            # OCR 看不到 MVP：连续 confirm_need 次「无 MVP + 下一画面锚点」才算离开
-            if not self._at_after_mvp(ctx):
-                confirm_count = 0
+            # OCR 看不到 MVP。还没点过 → 还没到 MVP 结算页（或初始加载）→ 继续等 MVP
+            if mvp_clicks <= 0:
                 ctx.sleep(poll)
                 continue
-            confirm_count += 1
-            if confirm_count >= self.mvp_confirm_need:
-                ctx.log.info("[确认] MVP 结算页已离开：连续 %d 次 OCR 无 MVP 且出现下一画面锚点"
-                             "（点了 %d 次 MVP 下方空白）", confirm_count, mvp_clicks)
-                return True
+            # 点过且 MVP 消失 → 等下一画面锚点（含加载画面；期间不点任何东西）
+            if anchor_deadline is None:
+                anchor_deadline = time.time() + max(0.1, self.mvp_anchor_timeout)
+                ctx.log.info("[流] MVP 已消失（点击生效）→ 等下一画面锚点（最多 %.0fs；"
+                             "加载画面无 MVP/无锚点期间不点任何东西）", self.mvp_anchor_timeout)
+            if self._at_after_mvp(ctx, items=items):
+                confirm_count += 1
+                if confirm_count >= self.mvp_confirm_need:
+                    ctx.log.info("[确认] 已离开 MVP 结算页：连续 %d 次 OCR 看到下一画面锚点"
+                                 "（点了 %d 次 MVP 下方空白）", confirm_count, mvp_clicks)
+                    return True
+                ctx.sleep(poll)
+                continue
+            confirm_count = 0
+            if time.time() >= anchor_deadline:
+                ctx.log.warn("[未确认] MVP 已消失但 %.0fs 内没等到下一画面锚点（加载画面/页面异常）",
+                             self.mvp_anchor_timeout)
+                return False
             ctx.sleep(poll)
         return False
 
