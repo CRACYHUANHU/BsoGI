@@ -337,16 +337,7 @@ steps:
   retry: 1
 - id: collect_check
   recognize:
-    type: any
-    of:
-    - type: template
-      name: home_collect_all
-      threshold: 0.85
-    - type: ocr_text
-      keywords:
-      - 一键收取
-      - 一键收
-      min_conf: 0.3
+    type: always
   action:
     type: call
     name: collect_check
