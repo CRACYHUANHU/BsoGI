@@ -395,26 +395,65 @@ class ScreenStateDetector:
         if not normalized:
             return None
 
-        for rule in rules:
-            hits: list[Evidence] = []
-            for r, text in normalized:
-                if float(r.confidence) < rule.min_conf:
-                    continue
-                for kw in rule.keywords:
-                    if kw.lower() in text:
-                        hits.append(Evidence(
-                            kind="ocr",
-                            name=kw,
-                            score=round(float(r.confidence), 4),
-                            threshold=float(rule.min_conf),
-                            box=tuple(int(v) for v in r.box),  # type: ignore[arg-type]
-                            text=str(r.text),
-                        ))
-                        break  # 一条 OCR 结果只记一次（命中第一个关键词）
-            if hits:
-                hits.sort(key=lambda e: e.score, reverse=True)
-                confidence = round(sum(e.score for e in hits) / len(hits), 4)
-                return rule.state, confidence, hits
+        def _match(norm):
+            for rule in rules:
+                hits: list[Evidence] = []
+                for r, text in norm:
+                    if float(r.confidence) < rule.min_conf:
+                        continue
+                    for kw in rule.keywords:
+                        if kw.lower() in text:
+                            hits.append(Evidence(
+                                kind="ocr",
+                                name=kw,
+                                score=round(float(r.confidence), 4),
+                                threshold=float(rule.min_conf),
+                                box=tuple(int(v) for v in r.box),  # type: ignore[arg-type]
+                                text=str(r.text),
+                            ))
+                            break  # 一条 OCR 结果只记一次（命中第一个关键词）
+                if hits:
+                    hits.sort(key=lambda e: e.score, reverse=True)
+                    confidence = round(sum(e.score for e in hits) / len(hits), 4)
+                    return rule.state, confidence, hits
+            return None
+
+        got = _match(normalized)
+        if got:
+            return got
+
+        # 全屏 OCR 没命中：右侧键位提示那一列字太小（离开家园/动作表情/唤回奇波/家园中枢），
+        # 把那一块裁出来放大 2 倍再读一次（同样按截图识别，不是新门槛）
+        img = getattr(frame, "image", None)
+        shape = getattr(img, "shape", None)
+        if shape is not None and len(shape) >= 2 and int(shape[1]) >= 1600:
+            h, w = int(shape[0]), int(shape[1])
+            x0, y0 = int(w * 0.83), int(h * 0.55)
+            crop = img[y0:int(h * 0.80), x0:w]
+            if getattr(crop, "size", 0):
+                try:
+                    import cv2 as _cv2
+                    from types import SimpleNamespace
+                    from ..capture.frame import Frame as _Frame
+                    big = _cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=_cv2.INTER_CUBIC)
+                    more = ocr.read(_Frame(image=big), None, min_conf=min_conf) or []
+                except Exception:  # noqa: BLE001
+                    more = []
+                norm2 = []
+                for r in more:
+                    text = str(getattr(r, "text", "")).replace(" ", "").lower()
+                    if not text:
+                        continue
+                    b = getattr(r, "box", None)
+                    try:
+                        box = (int(b[0] / 2 + x0), int(b[1] / 2 + y0),
+                               int(b[2] / 2), int(b[3] / 2))
+                    except Exception:  # noqa: BLE001
+                        box = (0, 0, 0, 0)
+                    norm2.append((SimpleNamespace(text=r.text, confidence=r.confidence, box=box), text))
+                got = _match(norm2)
+                if got:
+                    return got
         return None
 
     # ── 启发式（加载/启动画面）────────────────────────────────────────────
