@@ -1028,6 +1028,9 @@ check("home_base YAML：sell_orders 走 click_tab（点文字上方/旁边图标
       and int(_by_id["sell_orders"].action.get("max_clicks", 0)) == 3
       and _by_id["sell_orders"].retry == 0,
       str(_by_id["sell_orders"].action))
+check("home_base YAML：order_board 步骤 optional=true（订单看板失败不阻断后续耕作小屋/种子步骤）",
+      getattr(_by_id["order_board"], "optional", False) is True,
+      str(getattr(_by_id["order_board"], "optional", None)))
 check("home_base YAML：close_popup 参数到位（出现后等 1.0–1.5s 再点、点后 OCR 连续≥2 次确认、不靠整帧静止）",
       all(1.0 <= float((s.action or {}).get("min_age", 0)) <= 1.5
           and float((s.action or {}).get("after_hold", 0)) >= 1.0
@@ -1542,6 +1545,31 @@ check("家园等级提升弹窗被 [中断] 点空白关闭 → 继续原流程�
 check("日志含 [中断] 看到 家园等级提升 → 点空白处关闭",
       any("[中断] 看到 家园等级提升 → 点空白处关闭" in t for _, t in ctx.log.lines),
       log_text(ctx)[:1500])
+
+print("\nflow：home_base 订单看板失败不阻断后续（optional 步骤）→ 耕作小屋/一键收取/种子管理/一键添加 照做")
+print("-" * 58)
+ctx = HomeFlowCtx()
+
+
+def _cb_board_fail(c, _step):
+    c.calls.append("order_board")
+    c.advance_to(7)          # 订单看板失败后回到家园中枢（_goto_hub 恢复画面）
+    return TaskResult.defer(600, "订单看板未完成：步骤 process_orders: 不在订单看板（ESC 菜单）")
+
+
+res = run_flow(ctx, _fast_flow(sample), callbacks={
+    "goto_hub": lambda c, s: True, "order_board_and_back": _cb_board_fail})
+check("订单看板失败：流程继续 DONE、订单看板记 ×，后续 耕作小屋/一键收取/种子管理/一键添加 都 ✓",
+      res.verb is Verb.DONE and res.stats.get("订单看板") == "×"
+      and res.stats.get("耕作小屋") == "✓" and res.stats.get("一键收取") == "✓"
+      and res.stats.get("种子管理") == "✓" and res.stats.get("一键添加") == "✓"
+      and ctx.bad_clicks == []
+      and any("[流] 步骤 order_board 可选，跳过" in t for _, t in ctx.log.lines),
+      f"{res.verb} {res.message} stats={res.stats} bad={ctx.bad_clicks}")
+check("订单看板失败后仍点击了 耕作/收取/种子管理/一键添加（步骤顺序继续）",
+      FARM_BTN in ctx.clicks and COLLECT_BTN in ctx.clicks
+      and SEED_MANAGE_BTN in ctx.clicks and SEED_ADD_BTN in ctx.clicks,
+      f"clicks={ctx.clicks}")
 
 print("-" * 58)
 print("全部通过" if fails == 0 else f"{fails} 个失败")

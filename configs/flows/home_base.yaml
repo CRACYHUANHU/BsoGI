@@ -307,6 +307,7 @@ steps:
       threshold: 0.82
   timeout: 40.0
   retry: 0
+  optional: true
   stats_key: 订单看板
 - id: farm
   recognize:

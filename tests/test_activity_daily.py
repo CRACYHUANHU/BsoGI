@@ -14,10 +14,10 @@
 4. commission_activity：
    - 阶段一：ESC 菜单 → 委托 → 星协集会 → 危机讨伐 → 难度 II → OCR 点「被阻截的路线」
      → 单人挑战 → 开始委托 → 自动战斗 OFF 点开 / ON 不点 → 不领取结算
-     → MVP 结算页点 MVP 下方空白＝继续（绝不点「战斗统计」；没变化就重识别再点）
+     → MVP 结算页点人物/画面中央＝继续（绝不点「战斗统计」；MVP 还在就再点）
    - 阶段二：回大世界 → 再进委托 → 星协集会 → 奇波对决中心 → 多人对决 → 练习赛
      → 开始匹配 → 匹配成功 → 暂停 → 放弃对决 → 确认 → 退出挑战 → 回大世界
-   - MVP OCR 误读（AIP/TOVTP）也能认出；点下方空白后新帧确认 MVP 页消失；目标条目必须 OCR
+   - MVP OCR 误读（AIP/TOVTP）也能认出；点人物/画面中央后 MVP 消失即等下一画面锚点；目标条目必须 OCR
      看到才点（不盲点坐标）；没 OCR / 条目不存在 / 战斗超时 / 匹配超时 / 中途被停 → defer
 
 用法::
@@ -396,7 +396,7 @@ class CommissionCtx:
         # MVP 结算页：默认按 123317 帧实测（金色 MVP 被 OCR 读成 AIP，中心 (1505,352)）
         self.mvp_ocr = mvp_ocr or ("AIP", (1382, 309, 247, 87), 0.55)
         self.mvp_stubborn = int(mvp_stubborn)   # 前 N 次点空白画面不变（模拟点击没生效）
-        self.mvp_next_state = mvp_next_state    # 点 MVP 下方空白成功后切到的画面（默认危机讨伐页）
+        self.mvp_next_state = mvp_next_state    # 点人物中心成功后切到的画面（默认危机讨伐页）
         self.mvp_clicks = 0
         self._stop = False
         self.clicks = []
@@ -468,8 +468,9 @@ class CommissionCtx:
             self.stats_clicks += 1
         elif s == "result" and (_near(x, y, 1689, 964, 25) or _near(x, y, 1684, 962, 25)):
             self.return_clicks += 1
-        # MVP 下方空白（y>430）＝继续；mvp_stubborn 次点击画面不变（模拟没生效）
-        elif s == "result" and y > 430:
+        # MVP 结算页点人物/画面中央（960x540 合成图中心 (480,270)）＝继续；
+        # mvp_stubborn 次点击画面不变（模拟没生效）
+        elif s == "result":
             self.mvp_clicks += 1
             ok = True
             if self.mvp_stubborn > 0:
@@ -1008,7 +1009,7 @@ check("阶段一 + 阶段二完成并回到大世界",
 check("ESC：开菜单 + 返回后回大世界 + 再进菜单 = 3 次",
       ctx.input.presses.count(27) == 3, repr(ctx.input.presses))
 check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
-check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；MVP 结算页下方空白点 1 次",
+check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；MVP 结算页点人物/画面中央 1 次",
       ctx.auto_toggled == 1 and ctx.settlement_clicks == 1 and ctx.mvp_clicks == 1,
       f"auto={ctx.auto_toggled} settle={ctx.settlement_clicks} mvp={ctx.mvp_clicks}")
 check("绝不点「战斗统计」/「返回」：误触计数为 0",
@@ -1023,13 +1024,13 @@ check("不领取结算后 OCR 确认框：点「确认」(970,500) 不点「取�
       and _has_log(ctx, "info", "[确认框] 检测到确认框"),
       f"confirms={getattr(ctx, 'giveup_confirms', 0)} clicks={ctx.clicks}")
 check("MVP 结算页：点 MVP 下方空白 (1505,476) 推进（不是战斗统计/返回）",
-      ctx.mvp_clicks == 1 and (1505, 476) in ctx.clicks,
+      ctx.mvp_clicks == 1 and (480, 270) in ctx.clicks,
       f"mvp_clicks={ctx.mvp_clicks} clicks={ctx.clicks}")
 expected_clicks = [
-    # 阶段一：危机讨伐（不领取结算 → 确认放弃领取奖励并结算 → 点 MVP 下方空白续行）
+    # 阶段一：危机讨伐（不领取结算 → 确认放弃领取奖励并结算 → 点人物/画面中央续行）
     (1662, 866), (1096, 1059), (1269, 803), (90, 268), (326, 208),
     (1487, 901), (1575, 964), (1868, 52), (1051, 760), (970, 500),
-    (1505, 476),
+    (480, 270),
     # 阶段二：再进一次委托 → 奇波对决
     (1662, 866), (1096, 1059), (1356, 279), (1610, 188), (1738, 840),
     (964, 1049), (1865, 45), (1256, 680), (799, 821),
@@ -1048,7 +1049,7 @@ check("结果 DONE 且 auto_toggled == 0", res.verb == Verb.DONE and ctx.auto_to
 check("没有点自动开关坐标 (1868,52)", (1868, 52) not in ctx.clicks, str(ctx.clicks))
 
 print()
-print("commission_activity：不领取结算走 OCR 路径 + MVP 结算页点下方空白")
+print("commission_activity：不领取结算走 OCR 路径 + MVP 结算页点人物/画面中央")
 ctx = CommissionCtx(state="hub", auto_on=True, use_settle_template=False)
 res = CommissionActivityTask(FAST_CFG).run(ctx)
 check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}")
@@ -1057,7 +1058,7 @@ check("点的是「不领取结算」(1095,760) 而不是「领取结算」(1398
       and ctx.bad_clicks == [], f"clicks={ctx.clicks} bad={ctx.bad_clicks}")
 check("MVP 结算页点下方空白 (1505,476) 1 次；没点「战斗统计」(1768,157)/「返回」(1684,962)",
       ctx.mvp_clicks == 1 and ctx.stats_clicks == 0 and ctx.return_clicks == 0
-      and (1505, 476) in ctx.clicks and (1768, 157) not in ctx.clicks
+      and (480, 270) in ctx.clicks and (1768, 157) not in ctx.clicks
       and (1684, 962) not in ctx.clicks,
       f"mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} return={ctx.return_clicks} clicks={ctx.clicks}")
 check("OCR 路径同样过确认框：点「确认」(970,500) 不点「取消」",
@@ -1099,7 +1100,7 @@ check("OCR 把按钮读成「确 认」→ 归一化后仍能点 (970,500)",
       f"verb={res.verb} confirms={getattr(ctx, 'giveup_confirms', 0)} clicks={ctx.clicks}")
 
 print()
-print("commission_activity：没有二次确认框时（旧流程）不卡住，直接进 MVP 结算页点下方空白")
+print("commission_activity：没有二次确认框时（旧流程）不卡住，直接进 MVP 结算页点人物/画面中央")
 ctx = CommissionCtx(state="hub", auto_on=True, giveup_dialog=False)
 res = CommissionActivityTask(dict(FAST_CFG, giveup_timeout=0.2, giveup_grace=0.05)).run(ctx)
 check("结果 DONE 且没有点「确认」坐标", res.verb == Verb.DONE and (970, 500) not in ctx.clicks,
@@ -1107,7 +1108,7 @@ check("结果 DONE 且没有点「确认」坐标", res.verb == Verb.DONE and (9
 check("日志说明没看到确认框、继续后续步骤（带 [确认框] 前缀）",
       _has_log(ctx, "info", "没看到确认框"), "missing [确认框] info log")
 check("MVP 结算页仍然只点下方空白 (1505,476)，没点战斗统计",
-      ctx.mvp_clicks == 1 and (1505, 476) in ctx.clicks
+      ctx.mvp_clicks == 1 and (480, 270) in ctx.clicks
       and ctx.stats_clicks == 0 and (1772, 157) not in ctx.clicks,
       f"mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} clicks={ctx.clicks}")
 
@@ -1115,15 +1116,15 @@ print()
 print("commission_activity：MVP 结算页点空白没变化 → 重新识别再点（不点战斗统计）")
 ctx = CommissionCtx(state="hub", auto_on=True, mvp_stubborn=1)
 res = CommissionActivityTask(FAST_CFG).run(ctx)
-check("第 1 次点下方空白画面没变（MVP 仍在）→ 再点第 2 次成功：mvp_clicks=2、没点战斗统计",
+check("第 1 次点人物中心画面没变（MVP 仍在）→ 再点第 2 次成功：mvp_clicks=2、没点战斗统计",
       res.verb == Verb.DONE and ctx.mvp_clicks == 2 and ctx.stats_clicks == 0
-      and ctx.clicks.count((1505, 476)) == 2 and ctx.state == "world",
+      and ctx.clicks.count((480, 270)) == 2 and ctx.state == "world",
       f"verb={res.verb} mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} clicks={ctx.clicks}")
 
 ctx = CommissionCtx(state="hub", auto_on=True, mvp_ocr=("TOVTP", (373, 359, 86, 34), 0.52))
 res = CommissionActivityTask(FAST_CFG).run(ctx)
 check("OCR 把 MVP 读成 TOVTP（旧结算页位置 (373,359,86,34)）→ 仍认作 MVP 页并点其下方空白 (416,473)",
-      res.verb == Verb.DONE and ctx.mvp_clicks == 1 and (416, 473) in ctx.clicks
+      res.verb == Verb.DONE and ctx.mvp_clicks == 1 and (480, 270) in ctx.clicks
       and ctx.stats_clicks == 0 and ctx.return_clicks == 0 and ctx.bad_clicks == [],
       f"verb={res.verb} mvp={ctx.mvp_clicks} clicks={ctx.clicks} bad={ctx.bad_clicks}")
 
@@ -1135,11 +1136,33 @@ check("始终没变化 → 最多点 mvp_max_clicks=2 次，不点战斗统计�
       and ctx.return_clicks == 0 and (1772, 157) not in ctx.clicks
       and "结算页" in res.message,
       f"verb={res.verb} mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} msg={res.message}")
-check("_mvp_blank_point：点在 MVP 下方且避开「战斗统计」「返回」按钮区域",
-      CommissionActivityTask._mvp_blank_point((1382, 309, 247, 87)) == (1505, 476)
-      and CommissionActivityTask._mvp_blank_point((373, 359, 86, 34)) == (416, 473)
-      and not (1650 <= 1505 <= 1910 and 110 <= 476 <= 220),
-      str(CommissionActivityTask._mvp_blank_point((1382, 309, 247, 87))))
+_t = CommissionActivityTask({})
+_ctx960 = CommissionCtx(state="result")      # grab_or_none → 960x540 合成图
+_ctx1920 = SimpleNamespace(grab_or_none=lambda: SimpleNamespace(
+    image=np.zeros((1080, 1920, 3), np.uint8)))
+check("_mvp_click_point：点当前帧中心（960x540→(480,270)、1920x1080→(960,540)），不是 MVP 下方 (1505,476)、不在战斗统计区域",
+      _t._mvp_click_point(_ctx960) == (480, 270)
+      and _t._mvp_click_point(_ctx1920) == (960, 540)
+      and not (1650 <= 960 <= 1910 and 110 <= 540 <= 220)
+      and not (1450 <= 960 <= 1900 and 880 <= 540 <= 1020),
+      f"960={_t._mvp_click_point(_ctx960)} 1920={_t._mvp_click_point(_ctx1920)}")
+# 真实 MVP 帧：中心 (960,540) 落在人物身上（不在右上「战斗统计」/右下「返回」）
+import cv2 as _cv2
+for _tag, _rel in (
+        ("174450", "logs/frames/scheduler-flow-fail-commission_activity-crisis_phase-174450.png"),
+        ("125136", "logs/frames/scheduler-flow-fail-commission_activity-crisis_phase-125136.png"),
+        ("123317", "logs/frames/scheduler-flow-fail-commission_activity-crisis_phase-123317.png")):
+    _fp = os.path.join(ROOT, _rel)
+    if not os.path.exists(_fp):
+        continue
+    _img = _cv2.imread(_fp)
+    _c = SimpleNamespace(grab_or_none=lambda im=_img: SimpleNamespace(image=im))
+    _pt = _t._mvp_click_point(_c)
+    check(f"{_tag} 真实 MVP 帧：点画面中心 (960,540)（人物），不在战斗统计 (1650,110,260,110)/返回区域",
+          _pt == (960, 540) and _img is not None and _img.shape[:2] == (1080, 1920)
+          and not (1650 <= _pt[0] <= 1910 and 110 <= _pt[1] <= 220)
+          and not (1450 <= _pt[0] <= 1900 and 880 <= _pt[1] <= 1020),
+          f"pt={_pt} shape={None if _img is None else _img.shape}")
 
 print()
 print("commission_activity：125136 快照回归（MVP 仍在就继续点空白；不 ESC；稳定确认才判离开）")
@@ -1150,7 +1173,7 @@ res = CommissionActivityTask(FAST_CFG).run(ctx)
 esc = ctx.input.presses.count(27)
 check("125136 OCR「ATP」仍认作 MVP 页：第 1 次点空白后 MVP 还在 → 再点 (1505,480)（共 2 次）",
       res.verb == Verb.DONE and ctx.mvp_clicks == 2
-      and ctx.clicks.count((1505, 480)) == 2 and ctx.stats_clicks == 0
+      and ctx.clicks.count((480, 270)) == 2 and ctx.stats_clicks == 0
       and (1772, 157) not in ctx.clicks,
       f"verb={res.verb} mvp={ctx.mvp_clicks} clicks={ctx.clicks} msg={res.message}")
 check("MVP 阶段 0 次 ESC（全程 ESC 只有开菜单/回大世界 2 次）", esc == 2,
@@ -1294,7 +1317,7 @@ ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim_forever": True},
 ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
                             )._wait_stats_and_return(ctx)
 check("画面一直动但 OCR 稳定：MVP 出现后等固定时间就点 (1505,480)；委托页连续 2 次 OCR 确认即通过",
-      ok is True and ctx.clicks == [(1505, 480)]
+      ok is True and ctx.clicks == [(480, 270)]
       and _has_log(ctx, "info", "[复核] 第1/4次")
       and _has_log(ctx, "info", "连续 2 次 OCR 看到下一画面锚点")
       and not _has_log(ctx, "warn", "还在动") and not _has_log(ctx, "warn", "未稳定"),
@@ -1307,7 +1330,7 @@ ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim": 0},
 ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
                             )._wait_stats_and_return(ctx)
 check("点后动画/一帧没 MVP 但 MVP 又回来 → 仍继续点第 2 次；委托页连续 2 次 OCR 确认后才通过、没点战斗统计",
-      ok is True and ctx.clicks == [(1505, 480), (1505, 480)]
+      ok is True and ctx.clicks == [(480, 270), (480, 270)]
       and (1772, 157) not in ctx.clicks
       and _has_log(ctx, "info", "[复核] 第2/4次"),
       f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
@@ -1321,7 +1344,7 @@ ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=
                                  mvp_anchor_timeout=0.3)
                             )._wait_stats_and_return(ctx)
 check("一帧没有 MVP、也没出现委托/大世界/家园锚点 → 不算离开（返回 False、不 ESC）",
-      ok is False and ctx.clicks == [(1505, 480)] and ctx.input.presses == [],
+      ok is False and ctx.clicks == [(480, 270)] and ctx.input.presses == [],
       f"ok={ok} clicks={ctx.clicks} presses={ctx.input.presses}")
 
 # ④ MVP 一直在 → 默认最多点 4 次（每次点击/复核都有日志），不 ESC、不点战斗统计
@@ -1330,7 +1353,7 @@ ok = CommissionActivityTask(dict(FAST_CFG, return_timeout=0.5, poll_interval=0.0
                                  mvp_click_delay=0.05)
                             )._wait_stats_and_return(ctx)
 check("MVP 一直在 → 默认最多 4 次点空白（每次 [复核] 日志），之后只等待不按 ESC、不点战斗统计",
-      ok is False and len(ctx.clicks) == 4 and all(c == (1505, 480) for c in ctx.clicks)
+      ok is False and len(ctx.clicks) == 4 and all(c == (480, 270) for c in ctx.clicks)
       and (1772, 157) not in ctx.clicks and ctx.input.presses == []
       and _has_log(ctx, "info", "[复核] 第1/4次") and _has_log(ctx, "info", "[复核] 第4/4次"),
       f"ok={ok} clicks={ctx.clicks} presses={ctx.input.presses}")
@@ -1341,11 +1364,11 @@ check("MVP 默认参数：出现后等 1.0–1.5s 再点（mvp_click_delay≈1.2
       f"delay={_task.mvp_click_delay} need={_task.mvp_confirm_need} max={_task.mvp_max_clicks}")
 
 print()
-print("commission_activity：录屏证据（logs/rec_mvp 1fps）——点 MVP 下方空白后是加载画面（近 10s 无锚点）")
+print("commission_activity：录屏证据（logs/rec_mvp 1fps）——点人物中心后是加载画面（近 10s 无锚点）")
 _load_items = [FakeText("加载中...", (900, 900, 120, 30), 0.5)]
 _crisis_items = [FakeText("危机讨伐", (41, 23, 160, 45), 0.95)]
 
-# ① MVP → 点下方空白 → 加载画面（无 MVP 无锚点，虚拟 10s）→ 危机讨伐页锚点
+# ① MVP → 点人物/画面中央 → 加载画面（无 MVP 无锚点，虚拟 10s）→ 危机讨伐页锚点
 ctx = MvpFrameCtx([
     {"ocr": _mvp_items, "image": _blank, "anim_forever": True},
     {"ocr": _load_items, "image": _blank, "hold": 10.0, "anim_forever": True},
@@ -1355,13 +1378,13 @@ ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=
                                  mvp_anchor_timeout=20.0)
                             )._wait_stats_and_return(ctx)
 check("点后进入加载画面（近 10s 无 MVP 无锚点）：不判失败、不点任何东西，加载完出现危机讨伐锚点即通过",
-      ok is True and ctx.clicks == [(1505, 480)] and len(ctx.click_times) == 1
+      ok is True and ctx.clicks == [(480, 270)] and len(ctx.click_times) == 1
       and ctx.click_times[0] < 1.0
       and _has_log(ctx, "info", "MVP 已消失（点击生效）")
       and _has_log(ctx, "info", "加载画面无 MVP/无锚点期间不点任何东西"),
       f"ok={ok} clicks={ctx.clicks} times={ctx.click_times} logs={[t for _, t in ctx.log.lines][-4:]}")
 
-# ② 加载画面期间若 MVP 又回来 → 再点一次下方空白；之后锚点出现才通过
+# ② 加载画面期间若 MVP 又回来 → 再点一次人物/画面中央；之后锚点出现才通过
 ctx = MvpFrameCtx([
     {"ocr": _mvp_items, "image": _blank},
     {"ocr": _load_items, "image": _blank, "hold": 3.0},
@@ -1371,8 +1394,8 @@ ctx = MvpFrameCtx([
 ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=5.0,
                                  mvp_anchor_timeout=20.0)
                             )._wait_stats_and_return(ctx)
-check("加载后 MVP 又回来 → 再点第 2 次下方空白（不 ESC），锚点出现才通过",
-      ok is True and ctx.clicks == [(1505, 480), (1505, 480)]
+check("加载后 MVP 又回来 → 再点第 2 次人物/画面中央（不 ESC），锚点出现才通过",
+      ok is True and ctx.clicks == [(480, 270), (480, 270)]
       and ctx.click_times[1] >= 3.0 and ctx.input.presses == [],
       f"ok={ok} clicks={ctx.clicks} times={ctx.click_times} presses={ctx.input.presses}")
 
@@ -1393,7 +1416,7 @@ for _name, _pos in (
     ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
                                 )._wait_stats_and_return(ctx)
     check(f"下一画面锚点「{_name}」：MVP 消失后只需等锚点，连续 2 次 OCR 看到即通过",
-          ok is True and ctx.clicks == [(1505, 480)],
+          ok is True and ctx.clicks == [(480, 270)],
           f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
 
 print()

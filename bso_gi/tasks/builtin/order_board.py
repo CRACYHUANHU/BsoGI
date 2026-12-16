@@ -252,20 +252,136 @@ class OrderBoardTask(Task):
         if not self._goto_hub(ctx):
             return {"ok": False, "message": "不在家园中枢（先进入家园）"}
         if not self._on_order_board(ctx):
-            clicked = False
-            try:
-                clicked = bool(click_if_found(ctx, "home_hub_orders", threshold=0.82))
-            except Exception:  # noqa: BLE001
-                clicked = False
-            if not clicked:
-                clicked = self._click_hub_orders_ocr(ctx)
-            if not clicked:
+            if not self._enter_board_from_hub(ctx):
                 return {"ok": False, "message": "找不到订单看板按钮（模板/OCR 都不命中）"}
-            ctx.sleep(1.0)
             if not self._wait_for(ctx, lambda: self._on_order_board(ctx), self.page_timeout):
                 return {"ok": False, "message": "没进入订单看板页面（模板/OCR 都没确认到）"}
             ctx.log.info("[确认] 点订单看板 → 看到订单看板页面")
         return {"ok": True, "message": "已进入订单看板"}
+
+    def _at_esc_menu(self, ctx: TaskContext) -> bool:
+        """当前是否在 ESC 菜单（底部有 成就/背包/家园中枢/星愿之庭，或有 menu_btn 模板）。"""
+        for name in ("menu_btn_mail", "menu_btn_home", "menu_btn_activity",
+                     "menu_btn_commission", "menu_btn_hub"):
+            try:
+                if ctx.has(name, threshold=0.82):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            texts = ctx.read_text((0, 0, 1920, 1080), min_conf=0.35)
+        except Exception:  # noqa: BLE001
+            return False
+        joined = " ".join(str(getattr(t, "text", "") or "") for t in (texts or []))
+        return (("成就" in joined and "背包" in joined) or "星愿之庭" in joined
+                or "星临图志" in joined)
+
+    def _dismiss_by_ocr(self, ctx: TaskContext) -> bool:
+        """提示/确认/详情弹窗：按 OCR 点关闭类按钮（不按 ESC）。"""
+        try:
+            from .activity_daily import box_center, pick_text_box
+            items = list(ctx.read_text((0, 0, 1920, 1080), min_conf=0.35) or [])
+        except Exception:  # noqa: BLE001
+            return False
+        for kws in (("知道了", "我知道了", "关闭", "返回", "取消"),
+                    ("确定", "确认")):
+            box = pick_text_box(items, kws, exclude=("返回匹配", "退出挑战", "返回大世界"))
+            if box is not None:
+                cx, cy = box_center(box)
+                ctx.log.action("弹窗提示：按 OCR 点「%s」(%d,%d) 关闭（不按 ESC）", kws[0], cx, cy)
+                ctx.click(cx, cy)
+                return True
+        return False
+
+    def _enter_board_from_hub(self, ctx: TaskContext) -> bool:
+        """家园中枢 → 点「订单看板」按钮（模板 home_hub_orders 优先，OCR 兜底）。"""
+        clicked = False
+        try:
+            clicked = bool(click_if_found(ctx, "home_hub_orders", threshold=0.82))
+        except Exception:  # noqa: BLE001
+            clicked = False
+        if not clicked:
+            clicked = self._click_hub_orders_ocr(ctx)
+        if clicked:
+            ctx.sleep(1.0)
+        return clicked
+
+    def _click_hub_from_menu(self, ctx: TaskContext) -> bool:
+        """ESC 菜单里点「家园中枢」（OCR 优先，模板兜底；不按 ESC）。"""
+        try:
+            from .activity_daily import box_center, pick_text_box
+            items = list(ctx.read_text((400, 930, 800, 120), min_conf=0.35) or [])
+            box = pick_text_box(items, ("家园中枢", "家园中"))
+            if box is not None:
+                cx, cy = box_center(box)
+                ctx.log.action("ESC 菜单：点「家园中枢」OCR (%d,%d)（不按 ESC）", cx, cy)
+                ctx.click(cx, cy)
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            m = ctx.find("menu_btn_hub", threshold=0.82)
+        except Exception:  # noqa: BLE001
+            m = None
+        if m is not None:
+            ctx.log.action("ESC 菜单：点「家园中枢」模板 (%.2f)",
+                           float(getattr(m, "score", 0.0) or 0.0))
+            ctx.click_match(m)
+            return True
+        return False
+
+    def _return_to_board(self, ctx: TaskContext, rounds: int = 4) -> bool:
+        """回到订单看板（不把订单看板按 ESC 关成菜单）。
+
+        已在订单看板 → True；ESC 菜单 → 点「家园中枢」→「订单看板」（不按 ESC）；
+        有「返回/关闭」提示按钮 → 按 OCR 点；确认不在订单看板/菜单（生产/采集/详情页）
+        才按一次 ESC 回上一页，并重新确认。
+        """
+        for _ in range(max(1, int(rounds))):
+            if ctx.should_stop():
+                return False
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if self._on_order_board(ctx):
+                return True
+            if self._at_esc_menu(ctx):
+                ctx.log.info("当前是 ESC 菜单 → 点「家园中枢」再进订单看板（不按 ESC）")
+                if not self._click_hub_from_menu(ctx):
+                    return False
+                if not self._wait_for(ctx, lambda: self._at_hub(ctx), self.page_timeout):
+                    return False
+                if not self._enter_board_from_hub(ctx):
+                    return False
+                return self._wait_for(ctx, lambda: self._on_order_board(ctx), self.page_timeout)
+            if self._dismiss_by_ocr(ctx):
+                ctx.sleep(1.0)
+                continue
+            # 确认不在订单看板/ESC 菜单（生产、采集、详情页）→ 按一次 ESC 回上一页
+            ctx.log.info("当前不在订单看板（确认是生产/采集/详情页）→ 按 ESC 回上一页")
+            get_actions().press(ctx, "escape")
+            ctx.sleep(1.0)
+        return self._on_order_board(ctx)
+
+    def _material_icon_point(self, ctx: TaskContext, text_box):
+        """由 OCR「材料不足」文字框定位其上方材料图标中心（点图标，不点文字）。
+
+        实测 logs/lead_orders_page.png：材料不足框 (753,571,89,29)/(1053,571,...)/(1356,571,...)
+        → 材料图标中心约 (797,466)/(1093,466)/(1400,466)，即文字框顶边上方约 105px（按帧高缩放）。
+        """
+        try:
+            x, y, w, h = [int(v) for v in text_box[:4]]
+        except Exception:  # noqa: BLE001
+            return None
+        scale = 1.0
+        try:
+            frame = ctx.grab_or_none()
+            img = getattr(frame, "image", None) if frame is not None else None
+            if img is not None and len(getattr(img, "shape", ())) >= 2:
+                scale = float(img.shape[0]) / 1080.0
+        except Exception:  # noqa: BLE001
+            pass
+        gap = max(20, int(round(105 * scale)))
+        return (x + w // 2, y - gap)
 
     def _cb_process_orders(self, ctx: TaskContext, step) -> dict:
         try:
@@ -278,10 +394,48 @@ class OrderBoardTask(Task):
         self._process_message = msg
         return {"ok": True, "value": msg, "message": msg}
 
+    def _read_all_texts(self, ctx: TaskContext):
+        try:
+            return list(ctx.read_text((0, 0, 1920, 1080), min_conf=0.35) or [])
+        except Exception:  # noqa: BLE001
+            return []
+
+    @staticmethod
+    def _link_items(texts):
+        return [t for t in (texts or [])
+                if ("家园" in getattr(t, "text", "") and "-" in getattr(t, "text", ""))
+                or "工作室" in getattr(t, "text", "")]
+
     def _process_orders(self, ctx: TaskContext):
-        """订单看板页内循环：提交 → 缺料图标 → 详情跳转/生产/采集 → 刷新。返回最终文案或 None。"""
+        """订单看板页内循环：提交 → 点材料图标 → 详情跳转/生产/采集 → 刷新。
+
+        不按 ESC 关订单看板（ESC 会把订单看板关成 ESC 菜单）：
+        - 没出现「家园-」链接时先抓帧按 OCR 判断当前是什么页：还在订单看板 → 重新识别
+          材料不足框再点（最多 3 次）；ESC 菜单 → 不按 ESC，停止并交回；提示/详情页 →
+          再读一次 OCR，有提示按钮就按 OCR 点关闭（不 ESC）；其余不 ESC 停止。
+        - 从生产/采集页回订单看板走 _return_to_board（确认不在看板/菜单才按 ESC）。
+        返回最终文案或 None（None 时消息写在 self._process_message）。
+        """
         details: dict[str, str] = {}
+        if not self._on_order_board(ctx):
+            state = "ESC 菜单" if self._at_esc_menu(ctx) else "未知页面"
+            self._process_message = f"不在订单看板（当前是{state}），不按 ESC、不盲点"
+            ctx.log.warn("[未确认] 订单看板处理开始时不在订单看板（当前是%s）→ 不按 ESC，停止处理", state)
+            return None
         submitted = self._submit_orders(ctx)   # 材料已满的订单：直接提交
+        if ctx.should_stop():
+            return None
+        if not self._on_order_board(ctx):
+            # 提交后可能弹了确认/提示框：按 OCR 点掉它（不 ESC）
+            ctx.log.warn("[未确认] 提交订单后不在订单看板 → 按 OCR 找提示按钮（不 ESC）")
+            if self._dismiss_by_ocr(ctx):
+                ctx.sleep(1.0)
+                ctx.invalidate()
+            if not self._on_order_board(ctx):
+                state = "ESC 菜单" if self._at_esc_menu(ctx) else "未知页面"
+                self._process_message = f"提交订单后离开订单看板（{state}），不按 ESC"
+                ctx.log.warn("[未确认] %s", self._process_message)
+                return None
         texts = self._read_all(ctx)
         shorts = [t for t in texts if "材料不足" in getattr(t, "text", "")]
         counts = []
@@ -296,10 +450,15 @@ class OrderBoardTask(Task):
             return "订单看板没有「材料不足」的订单"
 
         produced = 0
-        refresh_candidates: list[int] = []   # 没材料、产不了 → 只刷这些卡（能提交的绝不刷）
+        refresh_candidates: list[int] = []
         for i, sh in enumerate(shorts[: self.max_orders], 1):
             if ctx.should_stop():
                 break
+            if not self._on_order_board(ctx):
+                state = "ESC 菜单" if self._at_esc_menu(ctx) else "未知页面"
+                self._process_message = f"处理订单{i}前已不在订单看板（{state}），不按 ESC"
+                ctx.log.warn("[未确认] %s", self._process_message)
+                return None
             box = getattr(sh, "box", None)
             if not box:
                 continue
@@ -307,30 +466,77 @@ class OrderBoardTask(Task):
             cy = box[1] + box[3] // 2
             need = self._need_for(getattr(sh, "text", ""), counts, cx)
             key = f"订单{i}"
-            # 材料入口：直接点 OCR 命中的「材料不足」文字框中心（不再用固定偏移）
-            ctx.log.action("点订单%d材料入口（OCR「材料不足」框中心 %d,%d）", i, cx, cy)
-            ctx.click(cx, cy)
-            ctx.sleep(1.5)
-            ctx.invalidate()
-
-            texts2 = self._read_all(ctx)
-            links = [t for t in texts2
-                     if ("家园" in getattr(t, "text", "") and "-" in getattr(t, "text", ""))
-                     or "工作室" in getattr(t, "text", "")]
-            if not links:
-                ctx.log.warn("[未确认] 点订单%d材料图标后没出现「家园-」跳转链接", i)
-                details[key] = "材料图标点了，但没找到跳转链接"
-                get_actions().press(ctx, "escape")
-                ctx.sleep(1.0)
+            icon_pt = self._material_icon_point(ctx, box)
+            if icon_pt is None:
+                details[key] = "找不到材料图标（材料不足文字框上方）"
+                continue
+            links = []
+            clicked_icon = 0
+            for attempt in range(1, 4):
+                if ctx.should_stop():
+                    break
+                clicked_icon += 1
+                ctx.log.action("点订单%d材料图标（「材料不足」框 (%d,%d) 上方图标 (%d,%d)，第%d次）",
+                               i, cx, cy, icon_pt[0], icon_pt[1], clicked_icon)
+                ctx.click(icon_pt[0], icon_pt[1])
+                ctx.sleep(1.5)
                 ctx.invalidate()
+                texts2 = self._read_all(ctx)
+                links = self._link_items(texts2)
+                if links:
+                    break
+                if self._at_esc_menu(ctx):
+                    self._process_message = f"点订单{i}材料图标后画面是 ESC 菜单（不按 ESC，停止处理）"
+                    ctx.log.warn("[未确认] 点订单%d材料图标后出现 ESC 菜单 → 不按 ESC，停止处理", i)
+                    return None
+                if self._on_order_board(ctx):
+                    ctx.log.warn("[未确认] 点订单%d材料图标后没出现「家园-」跳转链接（仍在订单看板）"
+                                 "→ 重新识别材料框再点（第%d次，不 ESC）", i, attempt)
+                    try:
+                        now_short = [t for t in texts2 if "材料不足" in getattr(t, "text", "")]
+                        if now_short:
+                            nb = getattr(now_short[min(i - 1, len(now_short) - 1)], "box", None)
+                            if nb:
+                                box = nb
+                                cx = box[0] + box[2] // 2
+                                cy = box[1] + box[3] // 2
+                                icon_pt = self._material_icon_point(ctx, box) or icon_pt
+                    except Exception:  # noqa: BLE001
+                        pass
+                    ctx.sleep(0.5)
+                    continue
+                # 不是订单看板也不是 ESC 菜单（详情/提示/切页）：等一会再按 OCR 读；有提示按钮就点（不 ESC）
+                ctx.sleep(0.6)
+                ctx.invalidate()
+                texts2 = self._read_all(ctx)
+                links = self._link_items(texts2)
+                if links:
+                    break
+                if self._dismiss_by_ocr(ctx):
+                    ctx.sleep(0.8)
+                    ctx.invalidate()
+                    if self._on_order_board(ctx):
+                        ctx.log.info("提示框已按 OCR 关闭 → 回到订单看板（不 ESC）")
+                    else:
+                        ctx.log.warn("[未确认] 按 OCR 点了提示按钮后仍不在订单看板")
+                break
+            if not links:
+                ctx.log.warn("[未确认] 点订单%d材料图标 %d 次后没出现「家园-」跳转链接；记录后继续（不 ESC）",
+                             i, clicked_icon)
+                details[key] = f"点了材料图标 {clicked_icon} 次没出现跳转链接"
+                if not self._on_order_board(ctx):
+                    state = "ESC 菜单" if self._at_esc_menu(ctx) else "未知页面"
+                    self._process_message = f"订单{i}材料图标处理后不在订单看板（{state}），不按 ESC"
+                    ctx.log.warn("[未确认] %s", self._process_message)
+                    return None
                 continue
             lk = links[0]
             lb = getattr(lk, "box", None)
             if not (self.do_jump and lb):
                 details[key] = f"找到链接未点: {getattr(lk, 'text', '')}"
-                get_actions().press(ctx, "escape")
-                ctx.sleep(1.0)
-                ctx.invalidate()
+                if not self._return_to_board(ctx):
+                    self._process_message = f"订单{i}找到链接未点后没能回到订单看板（不按 ESC 强关）"
+                    return None
                 continue
 
             ctx.log.action("点详情跳转链接「%s」(%d,%d)", getattr(lk, "text", ""),
@@ -402,18 +608,17 @@ class OrderBoardTask(Task):
                         refresh_candidates.append(cx)
                 else:
                     details[key] = f"{tag} → 非生产页（只记录，不点）"
-            get_actions().press(ctx, "escape")
-            ctx.sleep(1.2)
-            ctx.invalidate()
-            if not self._wait_for(ctx, lambda: self._on_order_board(ctx), self.page_timeout):
-                ctx.log.warn("[未确认] 从「%s」ESC 后没回到订单看板", tag)
+            if not self._return_to_board(ctx):
+                self._process_message = f"订单{i}处理后没能回到订单看板（不按 ESC 强关）"
+                ctx.log.warn("[未确认] %s", self._process_message)
+                return None
 
-        # ── 领完产出 / 生产后：再试一次提交 ─────────────────────────────
-        submitted += self._submit_orders(ctx)
-
+        # ── 领完产出 / 生产后：再试一次提交（仅在订单看板）────────────────
+        if self._on_order_board(ctx):
+            submitted += self._submit_orders(ctx)
         # ── 仍「材料不足」→ 点该卡右上角刷新图标（模板 order_refresh_icon）─────────
         refreshed = 0
-        if self.refresh_enabled and refresh_candidates:
+        if self._on_order_board(ctx) and self.refresh_enabled and refresh_candidates:
             for card_cx in refresh_candidates[: self.refresh_max_per_run]:
                 if ctx.should_stop():
                     break
@@ -450,7 +655,7 @@ class OrderBoardTask(Task):
                     ctx.log.warn("[未确认] 点刷新后总刷新次数未减少（%s → %s）", before, after)
                     details["刷新"] = "刷新未确认（次数未减少）"
                     break
-        elif self.refresh_enabled:
+        elif self.refresh_enabled and self._on_order_board(ctx):
             details["刷新"] = "没有需要刷新的订单（能提交/能生产的都保留）"
 
         msg = f"订单看板：提交 {submitted} 单，跳转 {len(shorts)} 张，生产 {produced} 张"

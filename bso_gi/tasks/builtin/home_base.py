@@ -219,12 +219,19 @@ class HomeBaseTask(Task):
         from .order_board import OrderBoardTask
 
         res = OrderBoardTask(self.config).run(ctx)
-        if getattr(res, "verb", None) is not Verb.DONE:
-            ctx.log.warn("[家园] 订单看板未完成：%s", getattr(res, "message", res))
-            return res
+        ok = getattr(res, "verb", None) is Verb.DONE
+        if not ok:
+            ctx.log.warn("[家园] 订单看板未完成（记录后继续后面的步骤）：%s",
+                         getattr(res, "message", res))
+        # 不管订单看板成没成，都回到家园中枢：后面的 耕作小屋/种子 步骤要在这里继续
         if not self._goto_hub(ctx):
             ctx.log.warn("[家园] 订单看板后没能回到家园中枢")
+            if not ok:
+                return res
             return False
+        if not ok:
+            ctx.log.info("[家园] 订单看板未完成，已回到家园中枢 → 继续后面的步骤")
+            return res
         return res
 
     @staticmethod
