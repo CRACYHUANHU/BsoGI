@@ -59,9 +59,9 @@ steps:
     of:
     - type: ocr_text
       keywords:
-      - 地区委托
-      - 星协集会
-      - 委托
+      - 危机讨伐
+      - 被阻截的路线
+      - 管管奇波
       min_conf: 0.3
   timeout: 40.0
   retry: 0

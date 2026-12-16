@@ -427,7 +427,7 @@ class CommissionCtx:
             elif self.state == "menu":
                 self.state = "world"
             elif self.state == "crisis_after":
-                self.state = "world"
+                self.state = "hub"        # 危机讨伐列表页按 1 次 ESC → 委托首页
 
     def _touch(self):
         if self.stop_state and self.state == self.stop_state:
@@ -444,7 +444,7 @@ class CommissionCtx:
         ok = False
         if s == "menu" and _near(x, y, 1662, 866):
             self.state = "hub"; ok = True
-        elif s in ("hub", "crisis_after") and _near(x, y, 1096, 1059, 20):
+        elif s == "hub" and _near(x, y, 1096, 1059, 20):
             self.state = "region"; ok = True
         elif s == "region" and _near(x, y, 1269, 803, 30):
             self.state = "crisis"; ok = True
@@ -570,7 +570,7 @@ class CommissionCtx:
             return out
         if r == ca.HUB_TITLE_REGION and s == "hub":
             return [FakeText("委托", (45, 25, 100, 40))]
-        if r == ca.BOTTOM_TAB_REGION and s in ("hub", "region", "crisis_after"):
+        if r == ca.BOTTOM_TAB_REGION and s in ("hub", "region"):
             return [FakeText("星协集会", (1023, 1041, 147, 36))]
         if r == ca.CRISIS_CARD_REGION and s == "region":
             return [FakeText("危机讨伐", (1204, 775, 131, 56))]
@@ -1016,8 +1016,8 @@ check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}"
 check("阶段一 + 阶段二完成并回到大世界",
       res.stats.get("crisis") is True and res.stats.get("pvp") is True and ctx.state == "world",
       f"state={ctx.state} stats={res.stats}")
-check("ESC：只在开头开菜单 1 次（讨伐完成已在委托页，不回大世界、不重进菜单）",
-      ctx.input.presses.count(27) == 1, repr(ctx.input.presses))
+check("ESC 只 2 次：开头开菜单 + 危机讨伐列表页 ESC 1 次回委托首页（不回大世界、不重进菜单）",
+      ctx.input.presses.count(27) == 2, repr(ctx.input.presses))
 check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
 check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；MVP 结算页点人物/画面中央 1 次",
       ctx.auto_toggled == 1 and ctx.settlement_clicks == 1 and ctx.mvp_clicks == 1,
@@ -1186,8 +1186,8 @@ check("125136 OCR「ATP」仍认作 MVP 页：第 1 次点空白后 MVP 还在 �
       and ctx.clicks.count((480, 270)) == 2 and ctx.stats_clicks == 0
       and (1772, 157) not in ctx.clicks,
       f"verb={res.verb} mvp={ctx.mvp_clicks} clicks={ctx.clicks} msg={res.message}")
-check("MVP 阶段 0 次 ESC（全程 0 次 ESC：已在委托/中枢直接进；讨伐完成不回大世界、不重进菜单）",
-      esc == 0, f"esc={esc} presses={ctx.input.presses}")
+check("125136：ESC 只 1 次（危机讨伐列表页回委托首页），MVP 阶段 0 次 ESC、不回大世界、不重进菜单",
+      esc == 1, f"esc={esc} presses={ctx.input.presses}")
 
 # 一帧看不到 MVP 但还没出现下一画面锚点（过渡帧）→ 不能判离开，也不按 ESC
 ctx = CommissionCtx(state="result", mvp_ocr=("ATP", (1380, 307, 251, 93), 0.61),
@@ -2230,7 +2230,7 @@ check("activity_daily YAML：daily_claims/daily_boxes/weekly_tab/weekly_claims/w
       str({i: (_ad_steps[i].recognize or {}).get("type") for i in _ad_steps}))
 
 print()
-print("commission_activity：讨伐完成已在委托页 → 不 ESC 回大世界；直接 星协集会 → 奇波对决中心")
+print("commission_activity：讨伐返回停在危机讨伐列表页 → ESC 1 次回委托首页 → 星协集会 → 奇波对决中心")
 
 
 def _flat_kw2(spec):
@@ -2248,26 +2248,27 @@ check("commission_activity.yaml：pvp_center recognize=always（不再等大世�
       (_steps2["pvp_center"].recognize or {}).get("type") == "always",
       str(_steps2["pvp_center"].recognize))
 _crisis_exp_kw = _flat_kw2(_steps2["crisis_phase"].expect)
-check("commission_activity.yaml：crisis_phase expect 改为委托页锚点（地区委托/星协集会/委托），不再等大世界",
-      any(k in _crisis_exp_kw for k in ("地区委托", "星协集会"))
+check("commission_activity.yaml：crisis_phase expect 改为危机讨伐列表页锚点（危机讨伐/被阻截的路线/管管奇波），不再等大世界",
+      any(k in _crisis_exp_kw for k in ("危机讨伐", "被阻截的路线", "管管奇波"))
       and not any(k in _crisis_exp_kw for k in ("家园中枢", "离开家园")),
       str(_crisis_exp_kw))
 
 ctx = CommissionCtx(state="crisis_after")
 ok = CommissionActivityTask(FAST_CFG)._pvp_center_env(ctx)
 _esc = ctx.input.presses.count(27)
-check("已在委托页（crisis_after）→ 直接点「星协集会」(1096,1059) →「奇波对决中心」卡片 (1356,279) → 奇波对决中心；不按 ESC",
-      ok is True and ctx.state == "pvp_center" and _esc == 0
+check("危机讨伐列表页（crisis_after）→ ESC 1 次到委托首页（hub）→ 点「星协集会」(1096,1059) →「奇波对决中心」卡片 (1356,279) → 奇波对决中心",
+      ok is True and ctx.state == "pvp_center" and _esc == 1
       and ctx.clicks == [(1096, 1059), (1356, 279)]
-      and any("已在委托页 → 直接点「星协集会」" in t for _, t in ctx.log.lines)
-      and not any("ESC 菜单 → 委托" in t for _, t in ctx.log.lines),
+      and any("当前在「危机讨伐」列表页 → 按 1 次 ESC 回「委托」首页" in t for _, t in ctx.log.lines)
+      and any("[确认] ESC 1 次 → 到「委托」首页" in t for _, t in ctx.log.lines)
+      and not any("当前不在委托页 → ESC 菜单 → 委托" in t for _, t in ctx.log.lines),
       f"ok={ok} state={ctx.state} esc={_esc} clicks={ctx.clicks}")
 
 ctx = CommissionCtx(state="crisis_after")
 res = CommissionActivityTask(FAST_CFG)._cb_pvp_center(ctx, None)
-check("_cb_pvp_center：crisis_after 直接进奇波对决中心（不再先 _open_hub 回大世界/重进菜单）",
+check("_cb_pvp_center：crisis_after → ESC 1 次回委托首页 → 星协集会 → 奇波对决中心（不重进菜单点委托/不回大世界）",
       res.get("ok") is True and ctx.state == "pvp_center"
-      and ctx.input.presses.count(27) == 0
+      and ctx.input.presses.count(27) == 1
       and (1662, 866) not in ctx.clicks,
       f"res={res} state={ctx.state} presses={ctx.input.presses} clicks={ctx.clicks}")
 
@@ -2277,8 +2278,134 @@ check("不在委托页（大世界）→ 才走 ESC 菜单 → 委托 → 星协
       ok is True and ctx.state == "pvp_center" and ctx.input.presses.count(27) == 1
       and (1662, 866) in ctx.clicks and (1096, 1059) in ctx.clicks
       and (1356, 279) in ctx.clicks
-      and any("当前不在委托页 → ESC 菜单 → 委托" in t for _, t in ctx.log.lines),
+      and any("当前不在委托页/危机讨伐页 → ESC 菜单 → 委托" in t for _, t in ctx.log.lines),
       f"ok={ok} state={ctx.state} presses={ctx.input.presses} clicks={ctx.clicks}")
+
+print()
+print("commission_activity：用户实拍图（危机讨伐列表页 / 委托首页）回归")
+_crisis_photo = os.path.join(ROOT, "logs", "real", "crisis_list_user.png")
+_home_photo = os.path.join(ROOT, "logs", "real", "commission_home_user.png")
+_cards_fp = os.path.join(ROOT, "logs", "frames",
+                         "scheduler-flow-fail-commission_activity-pvp_center-203847.png")
+if os.path.exists(_crisis_photo) and os.path.exists(_home_photo):
+    from devtools.frame_scan import ocr_items as _scan_ocr2
+    _crisis_items = _scan_ocr2(_crisis_photo, None, 0.3)
+    _home_items = _scan_ocr2(_home_photo, None, 0.3) + [
+        FakeText("星协集会", (1023, 1041, 147, 36), 0.95)]
+    _cards_items = (_scan_ocr2(_cards_fp, None, 0.3) if os.path.exists(_cards_fp) else []) or [
+        FakeText("危机讨伐", (1206, 758, 128, 54), 0.98),
+        FakeText("日渡尘影", (1602, 508, 138, 62), 0.95),
+        FakeText("委托", (41, 21, 106, 46), 0.96),
+        FakeText("星协集会", (1006, 1016, 177, 38), 0.93)]
+    _pvp_items = [FakeText("多人对决", (1577, 177, 66, 22), 0.95),
+                  FakeText("地区挑战", (1219, 177, 78, 22), 0.95)]
+
+    class _CrisisPhotoCtx:
+        """实拍图状态机：危机讨伐列表页 --ESC 1 次--> 委托首页 --点星协集会--> 三卡片页 --点奇波对决中心--> 对决中心。"""
+
+        def __init__(self):
+            self.log = FakeLog()
+            self.input = FakeInput(self)
+            self.template_dir = EMPTY_TPL
+            self.ocr = SimpleNamespace(available=True, is_real=True)
+            self.items = {"crisis_list": list(_crisis_items),
+                          "commission_home": list(_home_items),
+                          "cards": list(_cards_items),
+                          "pvp_center": list(_pvp_items)}
+            self.state = "crisis_list"
+            self.clicks = []
+            self.sleeps = []
+
+        def on_key(self, vk):
+            if vk == 27 and self.state == "crisis_list":
+                self.state = "commission_home"
+
+        def read_text(self, region, min_conf=0.4):
+            r = region or (0, 0, 1920, 1080)
+            rx, ry, rw, rh = [int(v) for v in r]
+            out = []
+            for it in self.items.get(self.state, []):
+                if getattr(it, "confidence", 1.0) < min_conf:
+                    continue
+                x, y, w, h = it.box[:4]
+                cx, cy = x + w // 2, y + h // 2
+                if rx <= cx <= rx + rw and ry <= cy <= ry + rh:
+                    out.append(it)
+            return out
+
+        def find(self, name, **kw):
+            if name == "pvp_center_card" and self.state == "cards":
+                return SimpleNamespace(name=name, center=(1352, 276), score=0.96,
+                                       box=(1252, 238, 200, 76))
+            return None
+
+        def find_on(self, frame, name, **kw):
+            return self.find(name)
+
+        def wait(self, name, **kw):
+            return self.find(name)
+
+        def has(self, name, **kw):
+            return self.find(name) is not None
+
+        def has_text(self, region, keywords, min_conf=0.4):
+            for it in self.read_text(region, min_conf):
+                if any(k in it.text for k in keywords):
+                    return it.text
+            return None
+
+        def grab_or_none(self):
+            return SimpleNamespace(image=None)
+
+        def frame(self, force=False):
+            return None
+
+        def sleep(self, seconds):
+            self.sleeps.append(round(float(seconds), 6))
+
+        def invalidate(self):
+            pass
+
+        def should_stop(self):
+            return False
+
+        def snapshot(self, tag="snap"):
+            return tag
+
+        def click(self, x, y, button="left", jitter=True):
+            self.clicks.append((int(x), int(y)))
+            if self.state == "commission_home" and abs(x - 1096) <= 25 and abs(y - 1059) <= 25:
+                self.state = "cards"
+            elif self.state == "cards" and abs(x - 1352) <= 25 and abs(y - 276) <= 25:
+                self.state = "pvp_center"
+
+        def click_match(self, m):
+            self.click(*m.center)
+
+    _task_photo = CommissionActivityTask(FAST_CFG)
+    _pctx_c = _CrisisPhotoCtx()
+    _pctx_c.state = "crisis_list"
+    check("实拍「危机讨伐」列表页（crisis_list_user.png）：认出危机讨伐页、不算委托首页/星协卡片页",
+          _task_photo._at_crisis_list(_pctx_c) is True
+          and _task_photo._at_commission_home(_pctx_c) is False
+          and _task_photo._at_region_list(_pctx_c) is False,
+          f"items={[(it.text, it.box) for it in _crisis_items][:8]}")
+    _pctx_h = _CrisisPhotoCtx()
+    _pctx_h.state = "commission_home"
+    check("实拍「委托」首页（commission_home_user.png）：认出委托首页（主线委托/日常委托/星协集会 tab），不算危机讨伐页",
+          _task_photo._at_commission_home(_pctx_h) is True
+          and _task_photo._at_crisis_list(_pctx_h) is False,
+          f"items={[(it.text, it.box) for it in _home_items][:8]}")
+
+    _pctx = _CrisisPhotoCtx()
+    ok = _task_photo._pvp_center_env(_pctx)
+    check("实拍图全链路：危机讨伐页 ESC 1 次 → 委托首页 → 点星协集会 (1096,1059) → 三卡片页 → 点奇波对决中心 (1352,276) → 多人对决/地区挑战",
+          ok is True and _pctx.state == "pvp_center"
+          and _pctx.input.presses == [27] and _pctx.clicks == [(1096, 1059), (1352, 276)]
+          and any("当前在「危机讨伐」列表页 → 按 1 次 ESC 回「委托」首页" in t for _, t in _pctx.log.lines)
+          and any("[确认] ESC 1 次 → 到「委托」首页" in t for _, t in _pctx.log.lines)
+          and any("点「奇波对决中心」卡片" in t for _, t in _pctx.log.lines),
+          f"ok={ok} state={_pctx.state} presses={_pctx.input.presses} clicks={_pctx.clicks} logs={[t for _, t in _pctx.log.lines][-5:]}")
 
 print("--------------------------------------------------------------")
 if fails == 0:

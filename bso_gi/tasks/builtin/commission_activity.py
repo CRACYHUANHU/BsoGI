@@ -363,10 +363,22 @@ class CommissionActivityTask(Task):
                                   exclude=("危机讨伐", "星协")) is not None
 
     def _at_region_list(self, ctx: TaskContext) -> bool:
-        """星协集会卡片页（危机讨伐卡片模板 / OCR「危机讨伐」）。"""
-        if self._find_template(ctx, "commission_crisis", CRISIS_CARD_REGION) is not None:
+        """星协集会三卡片页（模板 commission_crisis / pvp_center_card，或 OCR 危机讨伐/日渡尘影/奇波对决中心）。"""
+        if self._at_crisis_list(ctx):
+            return False        # 危机讨伐列表页不是星协集会卡片页
+        for name, region in (("commission_crisis", CRISIS_CARD_REGION),
+                             ("pvp_center_card", PVP_CENTER_REGION)):
+            if self._find_template(ctx, name, region) is not None:
+                return True
+        if self._has_text_box(ctx, CRISIS_CARD_REGION, ("危机讨伐",)) is not None:
             return True
-        return self._has_text_box(ctx, CRISIS_CARD_REGION, ("危机讨伐",)) is not None
+        try:
+            items = self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3)
+            if pick_text_box(items, ("危机讨伐", "日渡尘影", "奇波对决中心")) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def _at_crisis_list(self, ctx: TaskContext) -> bool:
         if self._find_template(ctx, "commission_crisis_title", CRISIS_TITLE_REGION) is not None:
@@ -1320,8 +1332,8 @@ class CommissionActivityTask(Task):
         items = self._read_text(ctx, PVP_TEAM_REGION)
         return pick_text_box(items, ("开始匹配",)) is not None
 
-    def _at_commission_page(self, ctx: TaskContext) -> bool:
-        """是否已在委托页：底部 地区委托/星协集会 tab，或委托首页/星协集会卡片页/危机讨伐页。"""
+    def _at_commission_home(self, ctx: TaskContext) -> bool:
+        """是否在「委托」首页：底部 地区委托/星协集会 tab，或 主线委托/日常委托/往厄残影 卡片，或 委托 标题。"""
         try:
             items = self._read_text(ctx, BOTTOM_TAB_REGION)
             if pick_text_box(items, ("地区委托", "星协集会", "地区委", "星协集")) is not None:
@@ -1329,7 +1341,14 @@ class CommissionActivityTask(Task):
         except Exception:  # noqa: BLE001
             pass
         try:
-            if self._at_hub(ctx) or self._at_region_list(ctx) or self._at_crisis_list(ctx):
+            full = self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3)
+            if pick_text_box(full, ("主线委托", "日常委托", "往厄残影",
+                                    "地区委托", "星协集会")) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._at_hub(ctx):
                 return True
         except Exception:  # noqa: BLE001
             pass
@@ -1342,15 +1361,34 @@ class CommissionActivityTask(Task):
         （203847 裁出的「奇波对决中心」卡片标题）在 PVP_CENTER_REGION 找；OCR 读到时优先点
         文字框中心。点了没反应就重新识别卡片再点（≤3 次），进入后确认顶部 多人对决/地区挑战。
         """
-        if not self._at_commission_page(ctx):
-            ctx.log.info("当前不在委托页 → ESC 菜单 → 委托")
+        if self._at_commission_home(ctx):
+            ctx.log.info("已在「委托」首页 → 直接点「星协集会」→「奇波对决中心」（不 ESC 回大世界）")
+        elif self._at_crisis_list(ctx):
+            # 讨伐结算后停在「危机讨伐」列表页 → 按 1 次 ESC 回「委托」首页（不 ESC 回大世界）
+            ctx.log.info("当前在「危机讨伐」列表页 → 按 1 次 ESC 回「委托」首页（不 ESC 回大世界）")
+            ctx.sleep(0.6)
+            try:
+                from . import get_actions
+                get_actions().press(ctx, "escape")
+            except Exception:  # noqa: BLE001
+                pass
+            ctx.sleep(0.8)
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if not self._wait_until(ctx, lambda: self._at_commission_home(ctx),
+                                    max(5.0, self.open_timeout)):
+                ctx.log.warn("按 1 次 ESC 后没确认到「委托」首页（地区委托/星协集会/主线委托/日常委托）；不再 ESC")
+                return False
+            ctx.log.info("[确认] ESC 1 次 → 到「委托」首页")
+        elif self._at_region_list(ctx):
+            ctx.log.info("已在星协集会三卡片页 → 直接点「奇波对决中心」")
+        else:
+            ctx.log.info("当前不在委托页/危机讨伐页 → ESC 菜单 → 委托")
             if not self._open_hub(ctx):
                 ctx.log.warn("不在委托页，ESC 菜单重进委托失败")
                 return False
-        else:
-            ctx.log.info("已在委托页 → 直接点「星协集会」→「奇波对决中心」（不 ESC 回大世界）")
         if not self._go_region_cards(ctx):
-            ctx.log.warn("没看到星协集会卡片")
+            ctx.log.warn("没看到星协集会三卡片页")
             return False
         for attempt in range(1, 4):
             if ctx.should_stop():
@@ -1763,7 +1801,7 @@ class CommissionActivityTask(Task):
             return False, "MVP 结算页一直没离开（只在点人物/画面中央，未按 ESC）"
         if self._is_final_settlement(ctx):
             return False, "最终结算页一直没离开（只点右下角「返回」，未按 ESC）"
-        ctx.log.info("危机讨伐结算完成：画面已在委托页 → 直接「星协集会 → 奇波对决中心」（不 ESC 回大世界）")
+        ctx.log.info("危机讨伐结算完成：已点「返回」（停在危机讨伐列表页）→ 下一步 ESC 1 次回「委托」首页 → 星协集会 → 奇波对决中心（不 ESC 回大世界）")
         return True, ""
 
 
