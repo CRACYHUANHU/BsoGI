@@ -869,19 +869,28 @@ class CommissionActivityTask(Task):
         return None, ""
 
     def _is_final_settlement(self, ctx: TaskContext, items=None) -> bool:
-        """是否最终结算页：有结算标记（pt 分数/完成委托/完成挑战/被阻截的路线/战斗统计/返回/SS）
-        且有右下「返回」按钮（OCR/模板/右下黄色按钮）。"""
+        """是否最终结算页（201500/182637：SS 徽章、900pt/9o0pt 分数、完成委托、360/270 秒内完成挑战、
+        被阻截的路线 难度、战斗统计、右下「返回」）。
+
+        只要结算标记在就算（不要求这一帧已经 OCR 到「返回」，返回按钮可能晚一点才渲染/OCR 到）；
+        委托页/奇波对决中心/大世界关键词也在时按下一画面算，不算最终结算页。
+        """
         if items is None:
             items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
         texts = " ".join(self._compact(getattr(it, "text", "") or "") for it in (items or []))
-        has_result = (bool(re.search(r"\d+\s*pt", texts, re.I))
-                      or any(k in texts for k in ("完成委托", "完成挑战", "被阻截的路线",
-                                                  "战斗统计", "返回"))
-                      or "SS" in texts.upper())
-        if not has_result:
+        if any(k in texts for k in ("地区委托", "星协集会", "危机讨伐", "主线委托",
+                                    "日常委托", "多人对决", "地区挑战",
+                                    "家园中枢", "家园中", "离开家园")):
             return False
-        pt, _how = self._final_return_point(ctx)
-        return pt is not None
+        if re.search(r"\d[0-9oOlI]{0,6}\s*pt\b", texts, re.I):
+            return True
+        if "完成挑战" in texts or "完成委托" in texts:
+            return True
+        if "被阻截的路线" in texts or "战斗统计" in texts:
+            return True
+        if re.search(r"(?<![A-Za-z])S{2,3}(?![A-Za-z])", texts):
+            return True
+        return False
 
     def _wait_next_after_return(self, ctx: TaskContext) -> bool:
         """点「返回」后抓帧确认进入下一画面（委托页/大世界/奇波对决中心等）；仍在最终结算页返回 False。"""
@@ -906,17 +915,29 @@ class CommissionActivityTask(Task):
         return False
 
     def _leave_final_settlement(self, ctx: TaskContext) -> bool:
-        """最终结算页：点右下角「返回」→ 抓帧确认进入下一画面；没生效就重新识别再点（≤3 次）。"""
-        for attempt in range(1, 4):
+        """最终结算页：点右下角「返回」→ 抓帧确认进入下一画面；点后仍是结算页就再点（≤3 次）。
+
+        「返回」按钮还没渲染/OCR 不到时在 final_return_timeout 内等它出现（不按 ESC）。
+        """
+        deadline = time.time() + max(0.5, self.final_return_timeout)
+        attempt = 0
+        last_warn = 0.0
+        while time.time() < deadline and attempt < 3:
             if ctx.should_stop():
                 return False
             pt, how = self._final_return_point(ctx)
             if pt is None:
-                ctx.log.warn("[没找到] 最终结算页「返回」按钮（OCR/模板/右下黄色按钮都没命中），等待重试")
-                ctx.sleep(0.5)
+                now = time.time()
+                if now - last_warn >= 2.0:
+                    last_warn = now
+                    ctx.log.warn("[没找到] 最终结算页「返回」按钮（OCR/模板/右下黄色按钮都没命中），等待出现")
+                ctx.sleep(0.4)
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
                 continue
-            ctx.log.action("最终结算页：点右下角「返回」(%d,%d)（%s；不点「战斗统计」）",
-                           pt[0], pt[1], how)
+            attempt += 1
+            ctx.log.action("最终结算页：点右下角「返回」(%d,%d)（%s；第%d/3次，不点「战斗统计」）",
+                           pt[0], pt[1], how, attempt)
             ctx.click(pt[0], pt[1])
             if self._wait_next_after_return(ctx):
                 ctx.log.info("[确认] 点「返回」后进入下一画面（连续 %d 次 OCR 看到委托页/大世界/奇波对决中心等）",
@@ -1153,11 +1174,13 @@ class CommissionActivityTask(Task):
             mvp_box = self._mvp_text_box(ctx, items=items)
             if time.time() - last_progress_log >= 5.0:
                 last_progress_log = time.time()
-                anchor_now = (self._at_after_mvp(ctx, items=items)
+                anchor_now = (self._at_after_mvp(ctx, items=items, include_final=False)
                               if (mvp_box is None and mvp_clicks > 0) else False)
-                ctx.log.info("结算页等待中：MVP=%s 下一画面锚点=%s（已点人物/画面中央 %d 次；"
+                final_now = (self._is_final_settlement(ctx, items=items)
+                             if (mvp_box is None and mvp_clicks > 0) else False)
+                ctx.log.info("结算页等待中：MVP=%s 下一画面锚点=%s 最终结算页=%s（已点人物/画面中央 %d 次；"
                              "锚点确认 %d/%d；已等 %.0fs）",
-                             mvp_box is not None, anchor_now, mvp_clicks,
+                             mvp_box is not None, anchor_now, final_now, mvp_clicks,
                              confirm_count, self.mvp_confirm_need, time.time() - started)
             if mvp_box is not None:
                 # MVP 还在（或又回来）→ 等固定时间后再点人物/画面中央；不点战斗统计、不按 ESC
@@ -1209,16 +1232,18 @@ class CommissionActivityTask(Task):
                 anchor_deadline = time.time() + max(0.1, self.mvp_anchor_timeout)
                 ctx.log.info("[流] MVP 已消失（点击生效）→ 等下一画面锚点（最多 %.0fs；"
                              "加载画面无 MVP/无锚点期间不点任何东西）", self.mvp_anchor_timeout)
-            if self._at_after_mvp(ctx, items=items):
+            # 最终结算页（SS/pt/完成委托/完成挑战/被阻截的路线/战斗统计）不是「已离开」：
+            # 先点右下角「返回」，确认进到真正下一画面（委托页/大世界/对决中心）才通过
+            if self._is_final_settlement(ctx, items=items):
+                ctx.log.info("[确认] 已离开 MVP → 最终结算页（SS/pt/完成委托/被阻截的路线/返回）；"
+                             "不按 ESC，先点右下角「返回」")
+                if self._leave_final_settlement(ctx):
+                    return True
+                ctx.log.warn("[未确认] 最终结算页点「返回」后没进入下一画面")
+                return False
+            if self._at_after_mvp(ctx, items=items, include_final=False):
                 confirm_count += 1
                 if confirm_count >= self.mvp_confirm_need:
-                    if self._is_final_settlement(ctx, items=items):
-                        ctx.log.info("[确认] 已离开 MVP → 最终结算页（SS/pt/完成委托/返回）；"
-                                     "点右下角「返回」继续")
-                        if self._leave_final_settlement(ctx):
-                            return True
-                        ctx.log.warn("[未确认] 最终结算页点「返回」后没进入下一画面")
-                        return False
                     ctx.log.info("[确认] 已离开 MVP 结算页：连续 %d 次 OCR 看到下一画面锚点"
                                  "（点了 %d 次人物中心）", confirm_count, mvp_clicks)
                     return True
@@ -1246,6 +1271,10 @@ class CommissionActivityTask(Task):
                 return True
             if self._mvp_text_box(ctx) is not None:
                 ctx.log.warn("[未确认] 还在 MVP 结算页 → 不按 ESC；回去继续点人物/画面中央")
+                return False
+            if self._is_final_settlement(ctx):
+                ctx.log.warn("[未确认] 还在最终结算页（SS/pt/完成委托/返回）→ 不按 ESC；"
+                             "回去点右下角「返回」")
                 return False
             try:
                 get_actions().press(ctx, "escape")
@@ -1515,12 +1544,17 @@ class CommissionActivityTask(Task):
             if self._mvp_text_box(ctx) is not None:
                 ctx.log.warn("[未确认] 回大世界途中又看到 MVP 结算页 → 不按 ESC，继续点人物/画面中央")
                 continue
+            if self._is_final_settlement(ctx):
+                ctx.log.warn("[未确认] 回大世界途中还在最终结算页 → 不按 ESC，继续点右下角「返回」")
+                continue
             break
         if not settled:
             if ctx.should_stop():
                 return False, "被中断"
             if self._mvp_text_box(ctx) is not None:
                 return False, "MVP 结算页一直没离开（只在点人物/画面中央，未按 ESC）"
+            if self._is_final_settlement(ctx):
+                return False, "最终结算页一直没离开（只点右下角「返回」，未按 ESC）"
             return False, "ESC 后没回到大世界（未确认到家园中枢/离开家园/HUD）"
         if ctx.should_stop():
             return False, "被中断"

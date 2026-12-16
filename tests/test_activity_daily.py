@@ -1462,7 +1462,8 @@ check("点「返回」第 1 次没生效 → 重新识别再点「返回」(共 
       and _has_log(ctx, "warn", "仍在最终结算页/没看到下一画面（第1/3次）"),
       f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
 
-# 单个结算页标记也能作锚点（无「返回」时不点、直接当锚点通过）
+# 单个结算页标记 = 最终结算页（不是普通锚点）：都要点右下角「返回」、确认进委托页才通过
+_ret_item = FakeText("返回", (1657, 925, 52, 35), 0.72)
 for _label, _items in (
         ("900pt 分数", [FakeText("900pt", (1379, 125, 127, 57), 0.82)]),
         ("完成委托", [FakeText("+完成委托", (1227, 255, 119, 29), 0.85)]),
@@ -1471,12 +1472,65 @@ for _label, _items in (
         ("战斗统计", [FakeText("战斗统计", (1733, 143, 70, 22), 0.99)]),
         ("SS", [FakeText("SS", (1379, 105, 80, 40), 0.8)])):
     ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank},
-                       {"ocr": _items, "image": _blank}])
+                       {"ocr": list(_items) + [_ret_item], "image": _blank},
+                       {"ocr": _commission_items, "image": _blank}])
     ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
                                 )._wait_stats_and_return(ctx)
-    check(f"最终结算页锚点「{_label}」：MVP 消失后连续 2 次 OCR 看到即通过",
-          ok is True and ctx.clicks == [(480, 270)],
+    check(f"最终结算页标记「{_label}」→ 不直接当锚点：点右下「返回」→ 委托页确认才通过",
+          ok is True and ctx.clicks == [(480, 270), (1683, 942)]
+          and _has_log(ctx, "info", "最终结算页"),
           f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
+
+# 201500 快照回归：20:14 实机 9o0pt/SS/完成委托/360、270 秒内完成挑战/被阻截的路线/战斗统计
+# → 不能判「已离开 MVP 结算页」直接 ESC×5；要认出最终结算页 → 点右下「返回」(1683,942) → 委托页
+_result_201500 = [FakeText("270秒内完成挑战", (1248, 343, 164, 31), 0.99),
+                  FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0),
+                  FakeText("+完成委托", (1227, 255, 119, 29), 0.84),
+                  FakeText("被阻截的路线难度I", (1385, 201, 166, 23), 0.97),
+                  FakeText("战斗统计", (1727, 143, 76, 22), 1.0),
+                  FakeText("9o0pt", (1380, 125, 125, 55), 0.86),
+                  FakeText("返回", (1657, 926, 52, 33), 0.7)]
+ctx = MvpFrameCtx([
+    {"ocr": _mvp_items, "image": _blank},
+    {"ocr": _load_items, "image": _blank, "hold": 10.0},
+    {"ocr": _result_201500, "image": _blank},
+    {"ocr": _commission_items, "image": _blank},
+])
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=5.0,
+                                 mvp_anchor_timeout=20.0)
+                            )._wait_stats_and_return(ctx)
+check("201500 回归（9o0pt/SS/完成委托/完成挑战/被阻截的路线/战斗统计）：先点右下「返回」(1683,942) → 委托页才通过，不 ESC",
+      ok is True and ctx.clicks == [(480, 270), (1683, 942)]
+      and ctx.input.presses == []
+      and _has_log(ctx, "info", "不按 ESC，先点右下角「返回」")
+      and _has_log(ctx, "info", "点「返回」后进入下一画面")
+      and not _has_log(ctx, "info", "已离开 MVP 结算页：连续")
+      and not _has_log(ctx, "warn", "还在最终结算页"),
+      f"ok={ok} clicks={ctx.clicks} presses={ctx.input.presses} logs={[t for _, t in ctx.log.lines][-5:]}")
+
+# 返回后画面又回到最终结算页 → 再点「返回」（≤3），确认到委托页才通过
+ctx = MvpFrameCtx([
+    {"ocr": _mvp_items, "image": _blank},
+    {"ocr": _result_201500, "image": _blank},
+    {"ocr": _result_201500, "image": _blank},
+    {"ocr": _result_201500, "image": _blank},
+    {"ocr": _commission_items, "image": _blank},
+])
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=5.0,
+                                 mvp_anchor_timeout=20.0)
+                            )._wait_stats_and_return(ctx)
+check("返回后又是最终结算页 → 连续再点「返回」共 3 次（≤3），委托页确认后才通过",
+      ok is True and ctx.clicks == [(480, 270), (1683, 942), (1683, 942), (1683, 942)]
+      and _has_log(ctx, "warn", "仍在最终结算页/没看到下一画面（第2/3次）"),
+      f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# _back_to_world：最终结算页还在时绝不按 ESC（返回 False，回去点「返回」）
+_bw = MvpFrameCtx([{"ocr": _result_201500, "image": _blank}])
+_bw_ok = CommissionActivityTask(dict(FAST_CFG))._back_to_world(_bw)
+check("_back_to_world：当前是最终结算页（SS/9o0pt/完成委托/返回）→ 不按 ESC，返回 False",
+      _bw_ok is False and _bw.input.presses == []
+      and any("还在最终结算页" in t for _, t in _bw.log.lines),
+      f"ok={_bw_ok} presses={_bw.input.presses} logs={[t for _, t in _bw.log.lines][-3:]}")
 
 print()
 print("commission_activity（合并）：对决回大世界后直接接 F5 活跃领取")
