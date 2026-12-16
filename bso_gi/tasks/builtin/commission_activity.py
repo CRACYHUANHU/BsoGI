@@ -205,6 +205,8 @@ class CommissionActivityTask(Task):
         self.mvp_confirm_need = max(1, int(self.config.get("mvp_confirm_need", 2)))
         # 点人物/画面中央后先可能是加载画面（近 10s 无 MVP 无锚点）：等锚点 25–40s，期间不点
         self.mvp_anchor_timeout = float(self.config.get("mvp_anchor_timeout", 30.0))
+        # 最终结算页（SS/900pt/完成委托/返回）：点右下角「返回」后等下一画面
+        self.final_return_timeout = float(self.config.get("final_return_timeout", 30.0))
         # 「不领取结算」后的「是否放弃领取奖励并结算？」确认框
         self.giveup_timeout = float(self.config.get("giveup_timeout", 25.0))
         self.giveup_grace = float(self.config.get("giveup_grace", 1.5))
@@ -772,12 +774,16 @@ class CommissionActivityTask(Task):
                 return int(x), int(y)
         return int(cx), int(cy)
 
-    def _at_after_mvp(self, ctx: TaskContext, items=None) -> bool:
+    def _at_after_mvp(self, ctx: TaskContext, items=None, *, include_final: bool = True) -> bool:
         """离开 MVP 结算页后的下一画面锚点。
 
-        锚点集合（用户 17:xx 录屏证据）：委托页（地区委托/星协集会/危机讨伐/主线委托/日常委托
-        /委托标题/commission_page 模板）、奇波对决中心（多人对决/地区挑战）、大世界 HUD、
-        家园中枢/离开家园。加载画面（无 MVP 无锚点）不算，但也不算失败。
+        锚点集合：
+        - 委托页（地区委托/星协集会/危机讨伐/主线委托/日常委托/委托标题/commission_page 模板）
+        - 奇波对决中心（多人对决/地区挑战）
+        - 大世界 HUD、家园中枢/离开家园
+        - 最终结算页（182637：SS 徽章、900pt、完成委托、360/270 秒内完成挑战、被阻截的路线、
+          战斗统计、返回）——include_final=False 时不认这一页（用于点「返回」后确认已离开）
+        加载画面（无 MVP 无锚点）不算，但也不算失败。
         """
         if items is None:
             items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
@@ -786,6 +792,12 @@ class CommissionActivityTask(Task):
                                     "日常委托", "多人对决", "地区挑战",
                                     "家园中枢", "家园中", "离开家园")):
             return True
+        if include_final:
+            if any(k in texts for k in ("完成委托", "完成挑战", "被阻截的路线",
+                                        "战斗统计", "返回")):
+                return True
+            if re.search(r"\d+\s*pt", texts, re.I) or "SS" in texts.upper():
+                return True        # 最终结算页分数/徽章（900pt / SS）
         try:
             if self._at_world(ctx):
                 return True
@@ -803,6 +815,116 @@ class CommissionActivityTask(Task):
                     return True
             except Exception:  # noqa: BLE001
                 pass
+        return False
+
+    def _final_return_point(self, ctx: TaskContext):
+        """最终结算页右下角「返回」按钮中心：OCR「返回」→ 模板 commission_return → 右下黄色按钮块。
+
+        实测 182637：OCR「返回」(1657,925,52,35) 中心 (1683,942)（区域 OCR 0.72）；
+        模板 commission_return 0.984 @(1687,943)；右下黄色按钮 bbox (1557,920,256,48) 中心 (1685,944)。
+        绝不点右上「战斗统计」。
+        """
+        try:
+            items = list(ctx.read_text((1350, 760, 570, 260), min_conf=0.2) or [])
+            box = pick_text_box(items, ("返回",), exclude=("返回匹配", "返回大世界", "退出挑战"))
+            if box is not None:
+                cx, cy = box_center(box)
+                return (cx, cy), "OCR「返回」"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            m = self._find_template(ctx, "commission_return", RETURN_REGION)
+            if m is not None:
+                return ((int(m.center[0]), int(m.center[1])),
+                        f"模板 commission_return ({float(getattr(m, 'score', 0.0) or 0.0):.2f})")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import cv2 as _cv2
+            frame = ctx.grab_or_none()
+            img = getattr(frame, "image", None) if frame is not None else None
+            if img is not None and len(getattr(img, "shape", ())) >= 2:
+                h, w = int(img.shape[0]), int(img.shape[1])
+                x0, y0 = int(w * 0.62), int(h * 0.68)
+                roi = img[y0:h, x0:w, :3]
+                hsv = _cv2.cvtColor(roi, _cv2.COLOR_BGR2HSV)
+                mask = ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 40)
+                        & (hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 170)).astype("uint8")
+                n, _lab, stats, _cent = _cv2.connectedComponentsWithStats(mask, 8)
+                best = None
+                for i in range(1, n):
+                    bx, by, bw, bh, area = [int(v) for v in stats[i]]
+                    if area < max(1500, int(0.0008 * w * h)):
+                        continue
+                    ar = bw / float(max(1, bh))
+                    if not (2.0 <= ar <= 10.0):
+                        continue
+                    if best is None or area > best[0]:
+                        best = (area, bx, by, bw, bh)
+                if best is not None:
+                    return ((x0 + best[1] + best[3] // 2, y0 + best[2] + best[4] // 2),
+                            f"右下黄色按钮 ({best[0]}px)")
+        except Exception:  # noqa: BLE001
+            pass
+        return None, ""
+
+    def _is_final_settlement(self, ctx: TaskContext, items=None) -> bool:
+        """是否最终结算页：有结算标记（pt 分数/完成委托/完成挑战/被阻截的路线/战斗统计/返回/SS）
+        且有右下「返回」按钮（OCR/模板/右下黄色按钮）。"""
+        if items is None:
+            items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+        texts = " ".join(self._compact(getattr(it, "text", "") or "") for it in (items or []))
+        has_result = (bool(re.search(r"\d+\s*pt", texts, re.I))
+                      or any(k in texts for k in ("完成委托", "完成挑战", "被阻截的路线",
+                                                  "战斗统计", "返回"))
+                      or "SS" in texts.upper())
+        if not has_result:
+            return False
+        pt, _how = self._final_return_point(ctx)
+        return pt is not None
+
+    def _wait_next_after_return(self, ctx: TaskContext) -> bool:
+        """点「返回」后抓帧确认进入下一画面（委托页/大世界/奇波对决中心等）；仍在最终结算页返回 False。"""
+        deadline = time.time() + max(0.1, self.final_return_timeout)
+        poll = 0.4
+        confirm = 0
+        while time.time() < deadline:
+            if ctx.should_stop():
+                return False
+            ctx.sleep(poll)
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+            if self._is_final_settlement(ctx, items=items):
+                return False        # 「返回」还没生效/仍在最终结算页 → 重新识别再点
+            if self._at_after_mvp(ctx, items=items, include_final=False):
+                confirm += 1
+                if confirm >= self.mvp_confirm_need:
+                    return True
+            else:
+                confirm = 0
+        return False
+
+    def _leave_final_settlement(self, ctx: TaskContext) -> bool:
+        """最终结算页：点右下角「返回」→ 抓帧确认进入下一画面；没生效就重新识别再点（≤3 次）。"""
+        for attempt in range(1, 4):
+            if ctx.should_stop():
+                return False
+            pt, how = self._final_return_point(ctx)
+            if pt is None:
+                ctx.log.warn("[没找到] 最终结算页「返回」按钮（OCR/模板/右下黄色按钮都没命中），等待重试")
+                ctx.sleep(0.5)
+                continue
+            ctx.log.action("最终结算页：点右下角「返回」(%d,%d)（%s；不点「战斗统计」）",
+                           pt[0], pt[1], how)
+            ctx.click(pt[0], pt[1])
+            if self._wait_next_after_return(ctx):
+                ctx.log.info("[确认] 点「返回」后进入下一画面（连续 %d 次 OCR 看到委托页/大世界/奇波对决中心等）",
+                             self.mvp_confirm_need)
+                return True
+            ctx.log.warn("[未确认] 点「返回」后仍在最终结算页/没看到下一画面（第%d/3次）", attempt)
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
         return False
 
     def _wait_settle(self, ctx: TaskContext) -> bool:
@@ -1006,7 +1128,8 @@ class CommissionActivityTask(Task):
           中间可能是**加载画面**（无 MVP、无锚点、持续近 10s）——加载画面期间不点任何东西、
           不判失败，只等锚点（mvp_anchor_timeout 默认 30s，25–40s 档）。
         - 锚点：委托页（地区委托/星协集会/危机讨伐/主线委托/日常委托/委托标题/模板）、
-          奇波对决中心（多人对决/地区挑战）、大世界 HUD、家园中枢/离开家园；连续
+          奇波对决中心（多人对决/地区挑战）、大世界 HUD、家园中枢/离开家园、
+          结算详情页（900pt 分数 / 完成委托 / 完成挑战 / 被阻截的路线 / 战斗统计）；连续
           mvp_confirm_need 次 OCR 看到锚点才返回 True。
         - 等待锚点期间若 OCR 又看到 MVP（真的还在/又回来）→ 回去再点人物/画面中央（≤4 次）。
         """
@@ -1089,6 +1212,13 @@ class CommissionActivityTask(Task):
             if self._at_after_mvp(ctx, items=items):
                 confirm_count += 1
                 if confirm_count >= self.mvp_confirm_need:
+                    if self._is_final_settlement(ctx, items=items):
+                        ctx.log.info("[确认] 已离开 MVP → 最终结算页（SS/pt/完成委托/返回）；"
+                                     "点右下角「返回」继续")
+                        if self._leave_final_settlement(ctx):
+                            return True
+                        ctx.log.warn("[未确认] 最终结算页点「返回」后没进入下一画面")
+                        return False
                     ctx.log.info("[确认] 已离开 MVP 结算页：连续 %d 次 OCR 看到下一画面锚点"
                                  "（点了 %d 次人物中心）", confirm_count, mvp_clicks)
                     return True

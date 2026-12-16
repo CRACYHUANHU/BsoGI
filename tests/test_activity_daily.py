@@ -1419,6 +1419,65 @@ for _name, _pos in (
           ok is True and ctx.clicks == [(480, 270)],
           f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
 
+# 18:26/18:27 证据（182637 快照）：点人物后 MVP 消失 → 加载 → 最终结算页
+# （SS/900pt/完成委托/360、270 秒内完成挑战/被阻截的路线/战斗统计/右下「返回」）→
+# 认出它是锚点，点右下角「返回」，确认进入下一画面（委托页/大世界/奇波对决中心）才通过
+_result_items = [FakeText("270秒内完成挑战", (1251, 343, 164, 31), 0.96),
+                 FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0),
+                 FakeText("+完成委托", (1227, 255, 119, 29), 0.85),
+                 FakeText("被阻截的路线难度I", (1388, 201, 163, 23), 0.94),
+                 FakeText("战斗统计", (1733, 143, 70, 22), 0.99),
+                 FakeText("900pt", (1379, 125, 127, 57), 0.82),
+                 FakeText("返回", (1657, 925, 52, 35), 0.72)]
+_commission_items = [FakeText("地区委托", (785, 1036, 100, 30), 0.95)]
+ctx = MvpFrameCtx([
+    {"ocr": _mvp_items, "image": _blank},
+    {"ocr": _load_items, "image": _blank, "hold": 10.0},
+    {"ocr": _result_items, "image": _blank},
+    {"ocr": _commission_items, "image": _blank},
+])
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=5.0,
+                                 mvp_anchor_timeout=20.0)
+                            )._wait_stats_and_return(ctx)
+check("182637 最终结算页：MVP→加载→结算页认作锚点 → 点右下角「返回」(1683,942)（不点战斗统计）→ 委托页确认通过",
+      ok is True and ctx.clicks == [(480, 270), (1683, 942)]
+      and _has_log(ctx, "action", "最终结算页：点右下角「返回」(1683,942)")
+      and _has_log(ctx, "info", "点「返回」后进入下一画面")
+      and (1733, 154) not in ctx.clicks
+      and (1768, 157) not in ctx.clicks,
+      f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# 第一次点「返回」没生效（仍在最终结算页）→ 重新识别按钮再点；进入下一画面才通过
+ctx = MvpFrameCtx([
+    {"ocr": _mvp_items, "image": _blank},
+    {"ocr": _result_items, "image": _blank},
+    {"ocr": _result_items, "image": _blank},
+    {"ocr": _commission_items, "image": _blank},
+])
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=5.0,
+                                 mvp_anchor_timeout=20.0)
+                            )._wait_stats_and_return(ctx)
+check("点「返回」第 1 次没生效 → 重新识别再点「返回」(共 2 次) → 委托页确认后才通过",
+      ok is True and ctx.clicks == [(480, 270), (1683, 942), (1683, 942)]
+      and _has_log(ctx, "warn", "仍在最终结算页/没看到下一画面（第1/3次）"),
+      f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# 单个结算页标记也能作锚点（无「返回」时不点、直接当锚点通过）
+for _label, _items in (
+        ("900pt 分数", [FakeText("900pt", (1379, 125, 127, 57), 0.82)]),
+        ("完成委托", [FakeText("+完成委托", (1227, 255, 119, 29), 0.85)]),
+        ("完成挑战", [FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0)]),
+        ("被阻截的路线", [FakeText("被阻截的路线难度I", (1388, 201, 163, 23), 0.94)]),
+        ("战斗统计", [FakeText("战斗统计", (1733, 143, 70, 22), 0.99)]),
+        ("SS", [FakeText("SS", (1379, 105, 80, 40), 0.8)])):
+    ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank},
+                       {"ocr": _items, "image": _blank}])
+    ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
+                                )._wait_stats_and_return(ctx)
+    check(f"最终结算页锚点「{_label}」：MVP 消失后连续 2 次 OCR 看到即通过",
+          ok is True and ctx.clicks == [(480, 270)],
+          f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
+
 print()
 print("commission_activity（合并）：对决回大世界后直接接 F5 活跃领取")
 ctx = MergedCtx(state="world")
