@@ -1483,13 +1483,17 @@ def _home_callbacks(ctx):
         ctx.advance_to(7)          # 订单看板处理完回到家园中枢（画面由回调切换）
         return TaskResult.done("订单看板没有「材料不足」的订单")
 
+    def collect_check(c, step):
+        ctx.calls.append("collect_check")
+        return {"ok": True, "message": "收获箱有产物"}
+
     def seed_add(c, step):
         ctx.calls.append("seed_add")
         ctx.click(*SEED_ADD_BTN)   # 真实回调点「一键添加」→ 假画面收到点击后切到 changed 场景
         return {"ok": True, "value": "✓", "message": "种子仓库一键添加成功（待添加槽已填）"}
 
     return {"goto_hub": goto_hub, "order_board_and_back": order_board,
-            "seed_add": seed_add}
+            "collect_check": collect_check, "seed_add": seed_add}
 
 
 def _seed_add_cb(c, step):
@@ -1530,8 +1534,8 @@ expected_clicks = [
 check("每次点击都来自当前画面的识别结果（篮1/弹窗X/篮2/出售/订单看板/耕作/收取/种子管理/一键添加）",
       ctx.clicks == expected_clicks and ctx.bad_clicks == [],
       f"{ctx.clicks} != {expected_clicks} bad={ctx.bad_clicks}")
-check("回调按顺序调用：goto_hub → order_board → seed_add",
-      ctx.calls == ["goto_hub", "order_board", "seed_add"], str(ctx.calls))
+check("回调按顺序调用：goto_hub → order_board → collect_check → seed_add",
+      ctx.calls == ["goto_hub", "order_board", "collect_check", "seed_add"], str(ctx.calls))
 check("最后关种子仓库 = escape(VK 27)，没有其它坐标兜底点击",
       ("press", 27) in ctx.input.events and len(ctx.clicks) == len(expected_clicks),
       f"events={ctx.input.events} clicks={ctx.clicks}")
@@ -1553,6 +1557,7 @@ def _cb_board_levelup(c, s):
 
 res = run_flow(ctx, _fast_flow(sample), callbacks={
     "goto_hub": lambda c, s: True, "order_board_and_back": _cb_board_levelup,
+    "collect_check": lambda c, s: {"ok": True, "message": "收获箱有产物"},
     "seed_add": _seed_add_cb})
 check("家园等级提升弹窗被 [中断] 点空白关闭 → 继续原流程到 done",
       res.verb is Verb.DONE and any(is_blank_click(ctx, x, y) for x, y in ctx.clicks)
@@ -1575,6 +1580,7 @@ def _cb_board_fail(c, _step):
 
 res = run_flow(ctx, _fast_flow(sample), callbacks={
     "goto_hub": lambda c, s: True, "order_board_and_back": _cb_board_fail,
+    "collect_check": lambda c, s: {"ok": True, "message": "收获箱有产物"},
     "seed_add": _seed_add_cb})
 check("订单看板失败：流程继续 DONE、订单看板记 ×，后续 耕作小屋/一键收取/种子管理/一键添加 都 ✓",
       res.verb is Verb.DONE and res.stats.get("订单看板") == "×"
@@ -1587,6 +1593,40 @@ check("订单看板失败后仍点击了 耕作/收取/种子管理/一键添加
       FARM_BTN in ctx.clicks and COLLECT_BTN in ctx.clicks
       and SEED_MANAGE_BTN in ctx.clicks and SEED_ADD_BTN in ctx.clicks,
       f"clicks={ctx.clicks}")
+
+check("home_base YAML：collect 前有 collect_check（call collect_check，skip_to seed_manage；空箱跳过收取）",
+      "collect_check" in _by_id
+      and str((_by_id["collect_check"].action or {}).get("type")) == "call"
+      and str((_by_id["collect_check"].action or {}).get("name")) == "collect_check"
+      and str(getattr(_by_id["collect_check"], "skip_to", "")) == "seed_manage"
+      and str((_by_id["collect"].action or {}).get("type")) == "click",
+      str((_by_id.get("collect_check").action if "collect_check" in _by_id else None)))
+
+print("\nflow：call 返回 skip → 步骤跳过（跳到 skip_to，不跑 collect、不失败）")
+print("-" * 58)
+_skip_flow = flow_from_dict({
+    "name": "t_collect_skip", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [
+        {"id": "collect_check", "recognize": {"type": "always"},
+         "action": {"type": "call", "name": "collect_check"},
+         "expect": {"type": "always"}, "timeout": 0.2,
+         "stats_key": "一键收取", "skip_to": "next"},
+        {"id": "collect", "recognize": {"type": "always"},
+         "action": {"type": "none"}, "timeout": 0.2, "stats_key": "收取"},
+        {"id": "next", "recognize": {"type": "always"},
+         "action": {"type": "none"}, "timeout": 0.2, "stats_key": "种子管理"},
+    ],
+})
+ctx = FakeFlowCtx()
+res = run_flow(ctx, _skip_flow, callbacks={
+    "collect_check": lambda c, s: {"ok": True, "skip": True, "value": "已空",
+                                   "message": "收获箱计数全是 0（0/100）→ 已收完跳过"}})
+check("call 返回 skip：不失败、不跑 collect、记 [跳过] 日志、stats=已空、跳到 seed_manage",
+      res.verb is Verb.DONE and res.stats.get("一键收取") == "已空"
+      and res.stats.get("收取") == "×" and res.stats.get("种子管理") == "✓"
+      and any("[跳过] 步骤 collect_check" in t for _, t in ctx.log.lines)
+      and not any("[流] 命中 collect:" in t for _, t in ctx.log.lines),
+      f"{res.verb} {res.message} stats={res.stats} logs={[t for _, t in ctx.log.lines][-5:]}")
 
 print("-" * 58)
 print("全部通过" if fails == 0 else f"{fails} 个失败")

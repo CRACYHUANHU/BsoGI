@@ -740,6 +740,44 @@ if os.path.exists(_fp):
           _rpt is not None and 1655 <= _rpt[0] <= 1740 and 955 <= _rpt[1] <= 1005,
           f"pt={_rpt}")
 
+# 收获箱空（0/100）时一键收取不弹「收获物品」：collect_check 按 OCR 计数全 0 → skip（不点/不等/不 fail）
+class CollectCheckCtx(FakeCtx):
+    def __init__(self, counts):
+        super().__init__()
+        self._count_items = [SimpleNamespace(text=t, box=b, confidence=0.99)
+                             for t, b in counts]
+
+    def read_text(self, region, **kw):
+        if tuple(region) == (700, 380, 1000, 340):
+            return list(self._count_items)
+        return []
+
+
+_hb = HomeBaseTask({})
+ctx = CollectCheckCtx([("0/100", (785, 647, 60, 21)), ("0/100", (1381, 580, 61, 21)),
+                       ("0/100", (1044, 464, 63, 24))])
+res = _hb._cb_collect_check(ctx, None)
+check("212008 快照（3 个收获箱 0/100）：collect_check 返回 skip（已空）→ 不点一键收取、不等弹窗、不 fail",
+      res.get("skip") is True and res.get("value") == "已空"
+      and any("[跳过] 收获箱计数全是 0" in t for _, t in ctx.log.lines),
+      f"res={res}")
+
+ctx = CollectCheckCtx([("②0/100", (1359, 574, 83, 33))])
+res = _hb._cb_collect_check(ctx, None)
+check("212049 快照（OCR 只读到一个 0/100、其余漏读）：仍按全 0 跳过",
+      res.get("skip") is True and res.get("value") == "已空", f"res={res}")
+
+ctx = CollectCheckCtx([("0/100", (785, 647, 60, 21)), ("50/100", (1381, 580, 61, 21))])
+res = _hb._cb_collect_check(ctx, None)
+check("收获箱有非 0 计数（50/100）：不跳过，正常走 collect 点一键收取等弹窗",
+      res.get("ok") is True and res.get("skip") in (None, False)
+      and any("正常点「一键收取」" in t for _, t in ctx.log.lines), f"res={res}")
+
+ctx = CollectCheckCtx([])
+res = _hb._cb_collect_check(ctx, None)
+check("读不到收获箱计数：不跳过，正常走 collect",
+      res.get("ok") is True and res.get("skip") in (None, False), f"res={res}")
+
 set_actions(None)
 
 print("-" * 56)

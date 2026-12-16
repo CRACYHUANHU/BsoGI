@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 from ..base import Task, TaskContext, TaskResult, Verb
 from . import get_actions
@@ -31,6 +32,8 @@ MENU_TEXTS = ("任务", "成就", "背包", "家园中枢", "邮件")
 HUB_TITLE_REGION = (0, 0, 900, 150)
 # 种子仓库 12 个槽（初始全空是「待添加」，已添加后是种子数量 + 最后 1 个「待添加」空槽）
 SEED_WAREHOUSE_REGION = (500, 440, 900, 260)
+# 耕作小屋 3 个收获箱计数（0/100）：实测 212008 帧 (785,647)/(1381,580)/(1044,464)
+HARVEST_COUNT_REGION = (700, 380, 1000, 340)
 
 
 class HomeBaseTask(Task):
@@ -236,6 +239,37 @@ class HomeBaseTask(Task):
             return res
         return res
 
+    # ── 收获箱计数检查（空箱跳过一键收取）──────────────────────────────
+    def _cb_collect_check(self, ctx: TaskContext, step) -> dict:
+        """一键收取前看收获箱计数（3 个箱子 0/100）：全是 0 → 已收完，跳过收取与弹窗。
+
+        212008 快照：3 个箱子计数都是 0/100，点「一键收取」不会弹「收获物品」→ 不能等弹窗/
+        重试/fail。OCR 全部读到的计数都是 0 → 返回 skip（流程跳到 seed_manage → seed_add）；
+        有非 0 计数或读不到计数 → 正常走 collect 点击 + 等收获弹窗。
+        """
+        try:
+            items = list(ctx.read_text(HARVEST_COUNT_REGION, min_conf=0.3) or [])
+        except Exception:  # noqa: BLE001
+            items = []
+        counts = []
+        for it in items:
+            t = str(getattr(it, "text", "") or "").replace(" ", "")
+            m = re.search(r"(\d+)/(\d+)", t)
+            if m:
+                counts.append((int(m.group(1)), int(m.group(2))))
+        if counts and all(n == 0 for n, _total in counts):
+            txt = "、".join(f"{n}/{total}" for n, total in counts)
+            ctx.log.info("[跳过] 收获箱计数全是 0（%s，%d 个箱子）→ 已收完，不点「一键收取」、"
+                         "不等收获弹窗，直接去种子管理", txt, len(counts))
+            return {"ok": True, "skip": True, "value": "已空",
+                    "message": f"收获箱计数全是 0（{txt}）→ 已收完跳过"}
+        if counts:
+            ctx.log.info("收获箱计数：%s → 正常点「一键收取」等收获弹窗",
+                         "、".join(f"{n}/{total}" for n, total in counts))
+        else:
+            ctx.log.info("读不到收获箱计数 → 正常点「一键收取」等收获弹窗")
+        return {"ok": True, "message": "收获箱有产物/未确认空箱 → 正常收取"}
+
     # ── 种子仓库「一键添加」────────────────────────────────────────────
     @staticmethod
     def _seed_page(ctx: TaskContext) -> bool:
@@ -412,5 +446,6 @@ class HomeBaseTask(Task):
             ctx, flow,
             callbacks={"goto_hub": self._cb_goto_hub,
                        "order_board_and_back": self._cb_order_board,
+                       "collect_check": self._cb_collect_check,
                        "seed_add": self._cb_seed_add},
         )

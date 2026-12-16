@@ -335,6 +335,36 @@ steps:
   timeout: 40.0
   stats_key: 耕作小屋
   retry: 1
+- id: collect_check
+  recognize:
+    type: any
+    of:
+    - type: template
+      name: home_collect_all
+      threshold: 0.85
+    - type: ocr_text
+      keywords:
+      - 一键收取
+      - 一键收
+      min_conf: 0.3
+  action:
+    type: call
+    name: collect_check
+  expect:
+    type: any
+    of:
+    - type: template
+      name: home_collect_all
+      threshold: 0.85
+    - type: ocr_text
+      keywords:
+      - 一键收取
+      - 一键收
+      min_conf: 0.3
+  timeout: 30.0
+  retry: 0
+  stats_key: 一键收取
+  skip_to: seed_manage
 - id: collect
   recognize:
     type: any

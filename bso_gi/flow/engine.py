@@ -52,6 +52,7 @@ class ActionOutcome:
     ok: bool
     message: str = ""
     value: Any = None
+    skip: bool = False
 
 
 @dataclass
@@ -60,6 +61,7 @@ class StepOutcome:
     message: str = ""
     cancelled: bool = False
     value: Any = None
+    skip: bool = False
 
 
 # ── 小工具 ─────────────────────────────────────────────────────────────────
@@ -1348,6 +1350,9 @@ class FlowRunner:
         if isinstance(res, Mapping):
             ok = bool(res.get("ok", True))
             msg = str(res.get("message", ""))
+            if ok and res.get("skip"):
+                # 回调判定「本步无需执行」（如收获箱全是 0/100）→ 记 [跳过] 并跳到 skip_to
+                return ActionOutcome(True, msg, value=res.get("value"), skip=True)
             return ActionOutcome(ok, msg, value=res.get("value"))
         if res is None:
             return ActionOutcome(False, f"回调 {name} 未返回结果（不默认成功）")
@@ -1467,6 +1472,8 @@ class FlowRunner:
                     continue
                 self._save_fail_frame(ctx, step.id)
                 return StepOutcome(False, f"动作失败: {last_err}")
+            if getattr(act_out, "skip", False):
+                return StepOutcome(True, act_out.message or "跳过", value=act_out.value, skip=True)
             if step.expect is not None:
                 exp = self._wait_recognize(ctx, step.expect, timeout, poll, step_id=step.id)
                 if not exp.ok and exp.desc != "已取消" and self._nudge_enabled() \
@@ -1549,6 +1556,21 @@ class FlowRunner:
             out = self._run_step(ctx, step)
             executed.append({"id": step.id, "ok": bool(out.ok), "message": out.message})
             if out.ok:
+                if getattr(out, "skip", False):
+                    if step.stats_key:
+                        stats[step.stats_key] = out.value if out.value not in (None, "") else "跳过"
+                    self._log(ctx, "info", "[跳过] 步骤 %s：%s → 跳到 %s",
+                              step.id, out.message or "", step.skip_to or "下一步")
+                    target = step.skip_to or ""
+                    if target in ("end", "END"):
+                        idx = None
+                    elif target:
+                        if target not in by_id:
+                            return self._fail(ctx, f"skip_to 指向不存在的步骤: {target}", stats)
+                        idx = order[target]
+                    else:
+                        idx = idx + 1 if idx + 1 < len(steps) else None
+                    continue
                 if step.stats_key:
                     stats[step.stats_key] = out.value if out.value not in (None, "") else "✓"
                 self._log(ctx, "info", "[流] 步骤 %s ✓ %s", step.id, out.message or "")
