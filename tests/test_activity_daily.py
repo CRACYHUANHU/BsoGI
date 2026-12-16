@@ -13,11 +13,11 @@
    - 绝不点「前往 / 进行中」；周常 tab OCR 缺失 → 坐标兜底；打不开 / 中途被停 → defer
 4. commission_activity：
    - 阶段一：ESC 菜单 → 委托 → 星协集会 → 危机讨伐 → 难度 II → OCR 点「被阻截的路线」
-     → 单人挑战 → 开始委托 → 自动战斗 OFF 点开 / ON 不点 → 不领取结算 → 战斗统计连点
-     → 返回
-   - 阶段二：返回后回大世界 → 再进委托 → 星协集会 → 奇波对决中心 → 多人对决 → 练习赛
+     → 单人挑战 → 开始委托 → 自动战斗 OFF 点开 / ON 不点 → 不领取结算
+     → MVP 结算页点 MVP 下方空白＝继续（绝不点「战斗统计」；没变化就重识别再点）
+   - 阶段二：回大世界 → 再进委托 → 星协集会 → 奇波对决中心 → 多人对决 → 练习赛
      → 开始匹配 → 匹配成功 → 暂停 → 放弃对决 → 确认 → 退出挑战 → 回大世界
-   - 战斗统计面板开合（点 2 次回到结算页再点返回）；OCR 路径/模板路径；目标条目必须 OCR
+   - MVP OCR 误读（AIP/TOVTP）也能认出；点下方空白后新帧确认 MVP 页消失；目标条目必须 OCR
      看到才点（不盲点坐标）；没 OCR / 条目不存在 / 战斗超时 / 匹配超时 / 中途被停 → defer
 
 用法::
@@ -371,12 +371,11 @@ class ActivityCtx:
 # ── 危机讨伐 + 奇波对决状态机 ────────────────────────────────────────────
 class CommissionCtx:
     def __init__(self, state="world", *, ocr_available=True, stop_state=None,
-                 settle_available=True, return_available=True,
-                 use_settle_template=True, use_return_template=True,
-                 use_stats_template=True, auto_on=False, auto_required=True,
+                 settle_available=True,
+                 use_settle_template=True, auto_on=False, auto_required=True,
                  dead=False, target_available=True, pvp_match_ok=True,
                  giveup_dialog=True, giveup_region_blind=False,
-                 giveup_spaced_confirm=False):
+                 giveup_spaced_confirm=False, mvp_ocr=None, mvp_stubborn=0):
         self.log = FakeLog()
         self.input = FakeInput(self)
         self.template_dir = EMPTY_TPL
@@ -384,10 +383,7 @@ class CommissionCtx:
         self.state = state
         self.stop_state = stop_state
         self.settle_available = settle_available
-        self.return_available = return_available
         self.use_settle_template = use_settle_template
-        self.use_return_template = use_return_template
-        self.use_stats_template = use_stats_template
         self.auto_on = bool(auto_on)
         self.auto_required = auto_required
         self.dead = dead
@@ -396,15 +392,18 @@ class CommissionCtx:
         self.giveup_dialog = giveup_dialog
         self.giveup_region_blind = giveup_region_blind
         self.giveup_spaced_confirm = giveup_spaced_confirm
+        # MVP 结算页：默认按 123317 帧实测（金色 MVP 被 OCR 读成 AIP，中心 (1505,352)）
+        self.mvp_ocr = mvp_ocr or ("AIP", (1382, 309, 247, 87), 0.55)
+        self.mvp_stubborn = int(mvp_stubborn)   # 前 N 次点空白画面不变（模拟点击没生效）
+        self.mvp_clicks = 0
         self._stop = False
         self.clicks = []
         self.bad_clicks = []
         self.sleeps = []
         self.settlement_clicks = 0
-        self.return_clicks = 0
+        self.return_clicks = 0      # 误触「返回」计数（新逻辑应为 0）
         self.auto_toggled = 0
-        self.stats_clicks = 0
-        self.stats_open = False
+        self.stats_clicks = 0       # 误触「战斗统计」计数（新逻辑应为 0）
         # 合成截图：960x540，ON 时自动战斗开关 ROI 画亮绿
         self._img_off = np.zeros((540, 960, 3), dtype=np.uint8)
         self._img_on = self._img_off.copy()
@@ -462,13 +461,19 @@ class CommissionCtx:
             self.settlement_clicks += 1; ok = True
         elif s == "giveup_dialog" and _near(x, y, 970, 500, 25):
             self.state = "result"; self.giveup_confirms = getattr(self, "giveup_confirms", 0) + 1; ok = True
-        elif s == "result" and (_near(x, y, 1772, 157, 25) or _near(x, y, 1768, 157, 25)):
-            self.stats_open = not self.stats_open
+        # MVP 结算页：点「战斗统计」/「返回」按钮区域 = 误触（计数、记为坏点击，不推进）
+        elif s == "result" and (_near(x, y, 1772, 157, 30) or _near(x, y, 1768, 157, 30)):
             self.stats_clicks += 1
+        elif s == "result" and (_near(x, y, 1689, 964, 25) or _near(x, y, 1684, 962, 25)):
+            self.return_clicks += 1
+        # MVP 下方空白（y>430）＝继续；mvp_stubborn 次点击画面不变（模拟没生效）
+        elif s == "result" and y > 430:
+            self.mvp_clicks += 1
             ok = True
-        elif s == "result" and not self.stats_open \
-                and (_near(x, y, 1689, 964, 20) or _near(x, y, 1684, 962, 20)):
-            self.state = "crisis_after"; self.return_clicks += 1; ok = True
+            if self.mvp_stubborn > 0:
+                self.mvp_stubborn -= 1
+            else:
+                self.state = "crisis_after"
         elif s == "pvp_center" and _near(x, y, 1610, 188, 20):
             self.state = "pvp_multi"; ok = True
         elif s == "pvp_multi" and _near(x, y, 1737, 838, 20):
@@ -521,12 +526,6 @@ class CommissionCtx:
         if name == "settlement_decline" and s == "battle" and self.settle_available \
                 and self.use_settle_template and (not self.auto_required or self.auto_on):
             return FakeMatch(name, 1051, 760, 0.96)
-        if name == "battle_stats_btn" and s == "result" and self.use_stats_template \
-                and not self.stats_open:
-            return FakeMatch(name, 1772, 157, 0.95)
-        if name == "commission_return" and s == "result" and self.use_return_template \
-                and not self.stats_open:
-            return FakeMatch(name, 1689, 964, 0.95)
         pt = table.get((s, name))
         if pt is None:
             return None
@@ -541,6 +540,10 @@ class CommissionCtx:
         r = tuple(region)
         s = self.state
         if r == (0, 0, 1920, 1080):
+            if s == "result":
+                # MVP 结算页：OCR 把金色 MVP 读成 AIP/TOVTP 等，全屏 OCR 能拿到
+                t, b, c = self.mvp_ocr
+                return [FakeText(t, b, c), FakeText("战斗统计", (1725, 142, 80, 28), 0.99)]
             if s == "giveup_dialog":
                 confirm_text = "确 认" if self.giveup_spaced_confirm else "确认"
                 return [FakeText("提示", (900, 300, 80, 30)),
@@ -595,11 +598,6 @@ class CommissionCtx:
                     return dialog       # 区域盲：正文能看到，但「确认」按钮看不到
                 return dialog + [confirm]
             return []
-        if r == ca.STATS_TEXT_REGION and s == "result" and not self.stats_open:
-            return [FakeText("战斗统计", (1733, 146, 70, 23))]
-        if r == ca.RETURN_TEXT_REGION and s == "result" and not self.stats_open \
-                and self.return_available:
-            return [FakeText("返回", (1660, 949, 47, 28))]
         # 阶段二：奇波对决
         if r == ca.PVP_TABS_REGION and s == "pvp_center":
             return [FakeText("多人对决", (1577, 177, 66, 22)),
@@ -646,7 +644,7 @@ class CommissionCtx:
 FAST_CFG = {
     "open_timeout": 0.8, "battle_timeout": 2.0, "return_timeout": 1.5,
     "poll_interval": 0.02, "click_delay": 0.01, "auto_wait": 0.01,
-    "stats_click_delay": 0.01, "stats_fallback_wait": 0.1,
+    "mvp_confirm_wait": 0.1, "mvp_max_clicks": 4,
     "match_timeout": 1.0, "pvp_enter_timeout": 1.0,
     "pvp_abandon_timeout": 1.0, "pvp_end_timeout": 1.0, "world_timeout": 1.0,
     "giveup_timeout": 1.0, "giveup_grace": 0.1,
@@ -1008,21 +1006,28 @@ check("阶段一 + 阶段二完成并回到大世界",
 check("ESC：开菜单 + 返回后回大世界 + 再进菜单 = 3 次",
       ctx.input.presses.count(27) == 3, repr(ctx.input.presses))
 check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
-check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；返回点 1 次",
-      ctx.auto_toggled == 1 and ctx.settlement_clicks == 1 and ctx.return_clicks == 1,
-      f"auto={ctx.auto_toggled} settle={ctx.settlement_clicks} return={ctx.return_clicks}")
+check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；MVP 结算页下方空白点 1 次",
+      ctx.auto_toggled == 1 and ctx.settlement_clicks == 1 and ctx.mvp_clicks == 1,
+      f"auto={ctx.auto_toggled} settle={ctx.settlement_clicks} mvp={ctx.mvp_clicks}")
+check("绝不点「战斗统计」/「返回」：误触计数为 0",
+      ctx.stats_clicks == 0 and ctx.return_clicks == 0
+      and (1772, 157) not in ctx.clicks and (1768, 157) not in ctx.clicks
+      and (1689, 964) not in ctx.clicks and (1684, 962) not in ctx.clicks,
+      f"stats={ctx.stats_clicks} return={ctx.return_clicks} clicks={ctx.clicks}")
 check("不领取结算后 OCR 确认框：点「确认」(970,500) 不点「取消」(790,500)",
       getattr(ctx, "giveup_confirms", 0) == 1 and (970, 500) in ctx.clicks
       and (790, 500) not in ctx.clicks
       and _has_log(ctx, "action", "[确认框] 点「确认」")
       and _has_log(ctx, "info", "[确认框] 检测到确认框"),
       f"confirms={getattr(ctx, 'giveup_confirms', 0)} clicks={ctx.clicks}")
-check("战斗统计点 2 次（面板开 → 关，回结算页）", ctx.stats_clicks == 2, str(ctx.stats_clicks))
+check("MVP 结算页：点 MVP 下方空白 (1505,476) 推进（不是战斗统计/返回）",
+      ctx.mvp_clicks == 1 and (1505, 476) in ctx.clicks,
+      f"mvp_clicks={ctx.mvp_clicks} clicks={ctx.clicks}")
 expected_clicks = [
-    # 阶段一：危机讨伐（不领取结算 → 确认放弃领取奖励并结算 → 战斗统计×2 → 返回）
+    # 阶段一：危机讨伐（不领取结算 → 确认放弃领取奖励并结算 → 点 MVP 下方空白续行）
     (1662, 866), (1096, 1059), (1269, 803), (90, 268), (326, 208),
     (1487, 901), (1575, 964), (1868, 52), (1051, 760), (970, 500),
-    (1772, 157), (1772, 157), (1689, 964),
+    (1505, 476),
     # 阶段二：再进一次委托 → 奇波对决
     (1662, 866), (1096, 1059), (1356, 279), (1610, 188), (1738, 840),
     (964, 1049), (1865, 45), (1256, 680), (799, 821),
@@ -1041,20 +1046,18 @@ check("结果 DONE 且 auto_toggled == 0", res.verb == Verb.DONE and ctx.auto_to
 check("没有点自动开关坐标 (1868,52)", (1868, 52) not in ctx.clicks, str(ctx.clicks))
 
 print()
-print("commission_activity：不领取结算 / 战斗统计 / 返回走 OCR 路径")
-ctx = CommissionCtx(state="hub", auto_on=True, use_settle_template=False,
-                    use_stats_template=False, use_return_template=False)
+print("commission_activity：不领取结算走 OCR 路径 + MVP 结算页点下方空白")
+ctx = CommissionCtx(state="hub", auto_on=True, use_settle_template=False)
 res = CommissionActivityTask(FAST_CFG).run(ctx)
 check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}")
 check("点的是「不领取结算」(1095,760) 而不是「领取结算」(1398,760)",
       (1095, 760) in ctx.clicks and (1398, 760) not in ctx.clicks
       and ctx.bad_clicks == [], f"clicks={ctx.clicks} bad={ctx.bad_clicks}")
-check("战斗统计 OCR 点 (1768,157) 共 2 次",
-      ctx.stats_clicks == 2 and ctx.clicks.count((1768, 157)) == 2,
-      f"stats={ctx.stats_clicks} clicks={ctx.clicks.count((1768, 157))}")
-check("返回 OCR 点 (1684,962) → 状态 crisis_after 后进阶段二",
-      ctx.return_clicks == 1 and ctx.state == "world",
-      f"state={ctx.state} return={ctx.return_clicks}")
+check("MVP 结算页点下方空白 (1505,476) 1 次；没点「战斗统计」(1768,157)/「返回」(1684,962)",
+      ctx.mvp_clicks == 1 and ctx.stats_clicks == 0 and ctx.return_clicks == 0
+      and (1505, 476) in ctx.clicks and (1768, 157) not in ctx.clicks
+      and (1684, 962) not in ctx.clicks,
+      f"mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} return={ctx.return_clicks} clicks={ctx.clicks}")
 check("OCR 路径同样过确认框：点「确认」(970,500) 不点「取消」",
       getattr(ctx, "giveup_confirms", 0) == 1 and (970, 500) in ctx.clicks
       and (790, 500) not in ctx.clicks,
@@ -1094,13 +1097,48 @@ check("OCR 把按钮读成「确 认」→ 归一化后仍能点 (970,500)",
       f"verb={res.verb} confirms={getattr(ctx, 'giveup_confirms', 0)} clicks={ctx.clicks}")
 
 print()
-print("commission_activity：没有二次确认框时（旧流程）不卡住，直接继续战斗统计")
+print("commission_activity：没有二次确认框时（旧流程）不卡住，直接进 MVP 结算页点下方空白")
 ctx = CommissionCtx(state="hub", auto_on=True, giveup_dialog=False)
 res = CommissionActivityTask(dict(FAST_CFG, giveup_timeout=0.2, giveup_grace=0.05)).run(ctx)
 check("结果 DONE 且没有点「确认」坐标", res.verb == Verb.DONE and (970, 500) not in ctx.clicks,
       f"verb={res.verb} msg={res.message} clicks={ctx.clicks}")
 check("日志说明没看到确认框、继续后续步骤（带 [确认框] 前缀）",
       _has_log(ctx, "info", "没看到确认框"), "missing [确认框] info log")
+check("MVP 结算页仍然只点下方空白 (1505,476)，没点战斗统计",
+      ctx.mvp_clicks == 1 and (1505, 476) in ctx.clicks
+      and ctx.stats_clicks == 0 and (1772, 157) not in ctx.clicks,
+      f"mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} clicks={ctx.clicks}")
+
+print()
+print("commission_activity：MVP 结算页点空白没变化 → 重新识别再点（不点战斗统计）")
+ctx = CommissionCtx(state="hub", auto_on=True, mvp_stubborn=1)
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("第 1 次点下方空白画面没变 → 重识别 MVP 再点第 2 次成功：mvp_clicks=2、没点战斗统计",
+      res.verb == Verb.DONE and ctx.mvp_clicks == 2 and ctx.stats_clicks == 0
+      and ctx.clicks.count((1505, 476)) == 2 and ctx.state == "world"
+      and _has_log(ctx, "warn", "重新识别 MVP 再定位再点"),
+      f"verb={res.verb} mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} clicks={ctx.clicks}")
+
+ctx = CommissionCtx(state="hub", auto_on=True, mvp_ocr=("TOVTP", (373, 359, 86, 34), 0.52))
+res = CommissionActivityTask(FAST_CFG).run(ctx)
+check("OCR 把 MVP 读成 TOVTP（旧结算页位置 (373,359,86,34)）→ 仍认作 MVP 页并点其下方空白 (416,473)",
+      res.verb == Verb.DONE and ctx.mvp_clicks == 1 and (416, 473) in ctx.clicks
+      and ctx.stats_clicks == 0 and ctx.return_clicks == 0 and ctx.bad_clicks == [],
+      f"verb={res.verb} mvp={ctx.mvp_clicks} clicks={ctx.clicks} bad={ctx.bad_clicks}")
+
+ctx = CommissionCtx(state="hub", auto_on=True, mvp_stubborn=99)
+res = CommissionActivityTask(dict(FAST_CFG, mvp_max_clicks=2, mvp_confirm_wait=0.05,
+                                  return_timeout=0.6, poll_interval=0.05)).run(ctx)
+check("始终没变化 → 最多点 mvp_max_clicks=2 次，不点战斗统计，最终 defer 写明结算页",
+      res.verb == Verb.DEFER and ctx.mvp_clicks == 2 and ctx.stats_clicks == 0
+      and ctx.return_clicks == 0 and (1772, 157) not in ctx.clicks
+      and "结算页" in res.message,
+      f"verb={res.verb} mvp={ctx.mvp_clicks} stats={ctx.stats_clicks} msg={res.message}")
+check("_mvp_blank_point：点在 MVP 下方且避开「战斗统计」「返回」按钮区域",
+      CommissionActivityTask._mvp_blank_point((1382, 309, 247, 87)) == (1505, 476)
+      and CommissionActivityTask._mvp_blank_point((373, 359, 86, 34)) == (416, 473)
+      and not (1650 <= 1505 <= 1910 and 110 <= 476 <= 220),
+      str(CommissionActivityTask._mvp_blank_point((1382, 309, 247, 87))))
 
 print()
 print("commission_activity（合并）：对决回大世界后直接接 F5 活跃领取")

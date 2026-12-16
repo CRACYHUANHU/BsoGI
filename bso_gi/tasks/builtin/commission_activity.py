@@ -9,8 +9,8 @@
     → 识别右上角「自动战斗」开关：没开就点开，已经开着不点（亮绿进度弧 = ON）
     →「打开宝箱」弹窗：固定点「不领取结算」（不点「领取结算」/「消耗 3 倍领取」）
     → 二次确认框「是否放弃领取奖励并结算？」：OCR 找右下的「确认」按钮点它（不点「取消」）
-    → MVP/评分页：点右上角「战斗统计」连点几下直到面板关闭/回结算页
-    → 结算页点「返回」→ 回大世界。
+    → MVP 结算页：**点 MVP 下方空白区域＝继续**（不点右上角「战斗统计」），点后新帧确认
+      MVP 页消失；没有 MVP 的旧结算页才走「战斗统计 → 返回」原逻辑 → 回大世界。
 
 **阶段二 · 奇波对决**（录屏 ``logs/rec/v4``，1918x1040；返回后「再进一次委托」）：
 
@@ -22,9 +22,9 @@
 最后进 F5 活跃页逐项领取（日常活跃 / 周常活跃）由 ``activity_daily`` 任务负责。
 
 缺口（录屏里看不到，需实机确认，详见 ``docs/research/ACTIVITY.md``）：
-- 「战斗统计」面板本身没被 3s 抽帧拍到：按用户口述「点右上角按钮 → 多点几下直到关掉/回上一页」
-  实现为「点战斗统计 → 连点同一位置（至少 2 次、最多 stats_clicks 次）直到统计按钮与返回按钮
-  同时回到画面 → 再点返回」；若面板关闭按钮不在原位，需要实机再调。
+- MVP 结算页（123317 帧 + v3 f_141..f_150）：**只点 MVP 下方空白＝继续，绝不主动点「战斗统计」**
+  （用户 12-16 说明：右上角「战斗统计」是误触才会点到）。OCR 把金色 MVP 常读成 AIP/ALP/TVP/
+  TOVTP，按位置+形态认；点后抓新帧确认 MVP 页消失，没消失就重新识别再点。
 - 暂停 → 放弃对决 之间的菜单也没拍到（f_81 战斗 → f_84 确认弹窗）：实现成「点暂停后轮询
   OCR 是否出现『是否放弃对决』确认框或『放弃对决』菜单项；没出现就重试点暂停」。
 - 自动战斗开关：OFF 态是「圆圈 + 循环箭头」（f_57，模板 ``battle_auto_off`` 0.96–1.0），
@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -84,11 +85,17 @@ GIVEUP_CONFIRM_TEXTS = ("确认", "确定")
 GIVEUP_CONFIRM_EXCLUDE = ("取消",)
 #: 区域 OCR 没命中时的全屏兜底（限频调用）
 GIVEUP_FULLSCREEN_REGION = (0, 0, 1920, 1080)
-#: MVP/结算页右上角「战斗统计」& 右下角「返回」（只认模板/OCR，无坐标兜底）
+#: MVP 结算页右上角「战斗统计」& 右下角「返回」区域（仅用于点 MVP 下方空白时避让，绝不点）
 STATS_BTN_REGION = (1650, 110, 260, 110)
-STATS_TEXT_REGION = (1650, 110, 260, 110)
 RETURN_REGION = (1450, 880, 450, 140)
-RETURN_TEXT_REGION = (1480, 880, 380, 130)
+#: MVP 结算页：金色「MVP」大字 OCR 常读成 AIP/ALP/TVP/TOVTP/ETZP
+#: （实测 123317 帧 MVP≈(1382,309,247,87) 读 AIP；v3 f_141..f_150 MVP≈(373,359,86,34) 读 TOVTP/TVP）
+MVP_SCAN_REGION = (0, 0, 1920, 1080)
+MVP_MIN_CONF = 0.3
+MVP_Y_RANGE = (80, 760)          # MVP 只可能在画面中上部（排除底部 Tip 等小字）
+MVP_AVOID_MARGIN = 70            # 点 MVP 下方空白时离「战斗统计/返回」区域的最小距离
+#: 绝不点「战斗统计」：点 MVP 下方空白时避开的按钮区域（保留常量仅用于避让，不点）
+MVP_AVOID_BOXES = (STATS_BTN_REGION, RETURN_REGION)
 
 # ── 自动战斗开关（战斗界面右上角）────────────────────────────────────────
 #: 开关图标 ROI（客户区 1920x1080；实际图按 w/1920、h/1080 比例换算）
@@ -191,12 +198,9 @@ class CommissionActivityTask(Task):
         self.max_auto_clicks = int(self.config.get("max_auto_clicks", 4))
         self.auto_wait = float(self.config.get("auto_wait", 1.0))
         self.auto_window = float(self.config.get("auto_window", 30.0))
-        # 战斗统计
-        self.stats_enabled = bool(self.config.get("stats_enabled", True))
-        self.stats_clicks = int(self.config.get("stats_clicks", 4))
-        self.min_stats_clicks = int(self.config.get("min_stats_clicks", 2))
-        self.stats_click_delay = float(self.config.get("stats_click_delay", 0.9))
-        self.stats_fallback_wait = float(self.config.get("stats_fallback_wait", 6.0))
+        # MVP 结算页：只点 MVP 下方空白＝继续（绝不点「战斗统计」）；点后短窗口抓新帧确认
+        self.mvp_confirm_wait = float(self.config.get("mvp_confirm_wait", 1.6))
+        self.mvp_max_clicks = max(1, int(self.config.get("mvp_max_clicks", 4)))
         # 「不领取结算」后的「是否放弃领取奖励并结算？」确认框
         self.giveup_timeout = float(self.config.get("giveup_timeout", 25.0))
         self.giveup_grace = float(self.config.get("giveup_grace", 1.5))
@@ -692,25 +696,89 @@ class CommissionActivityTask(Task):
             return ("ocr", box)
         return None
 
-    def _stats_button(self, ctx: TaskContext):
-        m = self._find_template(ctx, "battle_stats_btn", STATS_BTN_REGION)
-        if m is not None:
-            return ("template", m)
-        items = self._read_text(ctx, STATS_TEXT_REGION)
-        box = pick_text_box(items, ("战斗统计",))
-        if box is not None:
-            return ("ocr", box)
+    # ── MVP 结算页：点 MVP 下方空白＝继续（不点「战斗统计」）──────────────────
+    def _mvp_text_box(self, ctx: TaskContext):
+        """MVP 结算页的「MVP」文字框（OCR 常把金色大字读成 AIP/ALP/TVP/TOVTP/ETZP）。
+
+        位置限定在画面中上部（两份实测：MVP≈(1382,309,247,87) 读 AIP；
+        MVP≈(373,359,86,34) 读 TOVTP/TVP），文本形态：含 MVP 或 2–6 个大写字母+P。
+        找不到返回 None（表示当前不是 MVP 结算页）。
+        """
+        items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+        lo, hi = MVP_Y_RANGE
+        best = None
+        for it in items:
+            text = self._compact(getattr(it, "text", "") or "").upper()
+            if not text:
+                continue
+            box = getattr(it, "box", None)
+            if box is None or len(box) < 4:
+                continue
+            try:
+                x, y, w, h = [int(v) for v in box[:4]]
+            except (TypeError, ValueError):
+                continue
+            if w <= 0 or h <= 0:
+                continue
+            cy = y + h // 2
+            if not (lo <= cy <= hi):
+                continue
+            if not ("MVP" in text or re.fullmatch(r"[A-Z]{2,6}P", text)):
+                continue
+            if w * h < 40 * 20:
+                continue
+            key = (w * h, -cy)
+            if best is None or key > best[0]:
+                best = (key, (x, y, w, h))
+        return best[1] if best else None
+
+    @staticmethod
+    def _mvp_blank_point(mvp_box, avoid_boxes=MVP_AVOID_BOXES, size=(1920, 1080)):
+        """MVP 文字框下方、避开按钮（战斗统计/返回）的空白点：点空白＝继续，不点战斗统计。"""
+        try:
+            width, height = int(size[0]), int(size[1])
+            mx, my, mw, mh = [int(v) for v in mvp_box[:4]]
+        except Exception:  # noqa: BLE001
+            return None
+        cx = mx + mw // 2
+        cands = [(cx, my + mh + dy) for dy in (80, 120, 160, 200, 260, 320, 400)]
+        cands += [(width // 2, int(height * 0.68)), (width // 2, int(height * 0.78)),
+                  (cx, int(height * 0.62))]
+        avoids = []
+        for b in avoid_boxes or ():
+            if b is None:
+                continue
+            try:
+                avoids.append(tuple(int(v) for v in b[:4]))
+            except Exception:  # noqa: BLE001
+                pass
+        for x, y in cands:
+            if not (20 <= x <= width - 20 and 20 <= y <= height - 20):
+                continue
+            if any(ax - MVP_AVOID_MARGIN <= x <= ax + aw + MVP_AVOID_MARGIN
+                   and ay - MVP_AVOID_MARGIN <= y <= ay + ah + MVP_AVOID_MARGIN
+                   for ax, ay, aw, ah in avoids):
+                continue
+            return int(x), int(y)
         return None
 
-    def _return_button(self, ctx: TaskContext):
-        m = self._find_template(ctx, "commission_return", RETURN_REGION)
-        if m is not None:
-            return ("template", m)
-        items = self._read_text(ctx, RETURN_TEXT_REGION)
-        box = pick_text_box(items, ("返回",))
-        if box is not None:
-            return ("ocr", box)
-        return None
+    def _wait_mvp_cleared(self, ctx: TaskContext, timeout: Optional[float] = None) -> bool:
+        """点 MVP 下方空白后，抓新帧确认 MVP 结算页消失（短窗口轮询，不干等 expect 超时）。"""
+        total = float(self.mvp_confirm_wait if timeout is None else timeout)
+        poll = 0.4
+        polls = max(1, int(round(total / poll)))
+        for _ in range(polls):
+            if ctx.should_stop():
+                return False
+            try:
+                ctx.sleep(poll)
+            except Exception:  # noqa: BLE001
+                pass
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if self._mvp_text_box(ctx) is None:
+                return True
+        return False
 
     def _wait_settle(self, ctx: TaskContext) -> bool:
         """等战斗结束弹「打开宝箱」，点「不领取结算」；期间按需开启自动战斗。"""
@@ -903,69 +971,55 @@ class CommissionActivityTask(Task):
         return clicked > 0
 
     def _wait_stats_and_return(self, ctx: TaskContext) -> bool:
-        """结算页：先点「战斗统计」连点几下直到面板关闭/回结算页，再点「返回」。
+        """MVP 结算页推进：只点 MVP 下方空白（＝继续），**绝不点「战斗统计」**。
 
-        录屏只拍到 MVP/结算页右上角「战斗统计」按钮（f_141/f_144/f_147/f_150），面板本身
-        没入镜；按用户口述「点几次直到它关掉/回上一页」做保守实现：点统计按钮 → 统计按钮
-        被面板盖住时继续点同一位置；等统计按钮与返回按钮同时回到画面（面板已关/回结算页）
-        → 点返回。至少点 min_stats_clicks 次、最多 stats_clicks 次。
+        OCR 认出 MVP（金色大字常读成 AIP/ALP/TVP/TOVTP）后，用 MVP 文字框取下方、避开
+        「战斗统计/返回」按钮区域的空白点点击；点后抓新帧确认 MVP 页消失。没消失就重新
+        识别 MVP 文字框再定位再点（最多 mvp_max_clicks 次），仍没变化继续轮询等画面变化。
+        不是 MVP 结算页（还没出现 MVP）就只等待，不点任何按钮。
         """
         started = time.time()
         deadline = started + max(0.1, self.return_timeout)
-        stats_clicked = 0
-        stats_center = None
+        mvp_clicks = 0
+        warned_cap = False
         last_progress_log = started
-        ctx.log.info("结算页：等待「战斗统计」/「返回」（最多 %.1fs）", self.return_timeout)
+        ctx.log.info("结算页：等待 MVP 结算页（最多 %.1fs；只点 MVP 下方空白，不点「战斗统计」）",
+                     self.return_timeout)
         while time.time() < deadline:
             if ctx.should_stop():
                 return False
-            # 战斗统计面板已打开（OCR 总伤害/首领伤害）→ 按 ESC 关掉面板回结算页
-            try:
-                if self._has_text_box(ctx, (700, 0, 1300, 100), ("总伤害", "首领伤害")) is not None:
-                    ctx.log.action("战斗统计面板已打开 → 按 ESC 关闭")
-                    get_actions().press(ctx, "escape")
-                    ctx.sleep(1.0)
-                    continue
-            except Exception:  # noqa: BLE001
-                pass
-            stats = self._stats_button(ctx) if self.stats_enabled else None
-            ret = self._return_button(ctx)
+            mvp_box = self._mvp_text_box(ctx)
             if time.time() - last_progress_log >= 5.0:
                 last_progress_log = time.time()
-                ctx.log.info(
-                    "结算页等待中：战斗统计=%s 返回=%s（已点统计 %d 次；已等 %.0fs）",
-                    stats is not None, ret is not None, stats_clicked, time.time() - started)
-            if stats is not None:
-                if stats_center is None:
-                    stats_center = (tuple(stats[1].center) if stats[0] == "template"
-                                    else box_center(stats[1]))
-                # 点够最少次数，且统计按钮与返回按钮都回到画面 → 面板已关/回结算页 → 点返回
-                if stats_clicked >= max(1, self.min_stats_clicks) and ret is not None:
-                    ctx.log.action("结算页点「返回」")
-                    self._click_hit(ctx, ret)
-                    return True
-            if self.stats_enabled and stats_clicked < self.stats_clicks:
-                if stats is not None and stats_center is not None:
-                    ctx.log.action("点「战斗统计」(%d,%d) 第 %d 次",
-                                   stats_center[0], stats_center[1], stats_clicked + 1)
-                    ctx.click(*stats_center)
-                    stats_clicked += 1
-                    ctx.sleep(self.stats_click_delay)
-                    continue
-                if stats_clicked > 0 and stats_center is not None:
-                    # 统计面板打开中（按钮被盖住）→ 连点同一位置直到关掉/回上一页
-                    ctx.log.info("战斗统计面板似乎开着，连点同一位置（第 %d 次）", stats_clicked + 1)
-                    ctx.click(*stats_center)
-                    stats_clicked += 1
-                    ctx.sleep(self.stats_click_delay)
-                    continue
-            # 统计按钮一直没出现（或者面板已关）→ 兜底点返回
-            if ret is not None and (stats_clicked > 0 or not self.stats_enabled
-                                    or time.time() - started > self.stats_fallback_wait):
-                ctx.log.action("结算页点「返回」")
-                self._click_hit(ctx, ret)
+                ctx.log.info("结算页等待中：MVP=%s（已点 MVP 下方空白 %d 次；已等 %.0fs）",
+                             mvp_box is not None, mvp_clicks, time.time() - started)
+            if mvp_box is None:
+                # 不是 MVP 结算页（或已经离开结算页）→ 不点任何按钮，等待/由调用方后续处理
+                ctx.sleep(self.poll_interval)
+                continue
+            if mvp_clicks >= self.mvp_max_clicks:
+                if not warned_cap:
+                    warned_cap = True
+                    ctx.log.warn("[未确认] MVP 结算页下方空白点了 %d 次仍没消失，继续等待画面变化",
+                                 mvp_clicks)
+                ctx.sleep(self.poll_interval)
+                continue
+            pt = self._mvp_blank_point(mvp_box)
+            if pt is None:
+                ctx.log.warn("[没找到] MVP 下方空白点（避开战斗统计/返回后无可点位置），等待重试")
+                ctx.sleep(self.poll_interval)
+                continue
+            ctx.log.action("MVP 结算页：点 MVP 下方空白 (%d,%d) 继续（不点「战斗统计」）", *pt)
+            ctx.click(*pt)
+            mvp_clicks += 1
+            if self._wait_mvp_cleared(ctx):
+                ctx.log.info("[确认] 点 MVP 下方空白 (%d,%d) → MVP 结算页已消失（点了 %d 次）",
+                             pt[0], pt[1], mvp_clicks)
                 return True
-            ctx.sleep(self.poll_interval)
+            ctx.log.warn("[未确认] 点 MVP 下方空白后 MVP 页仍在，重新识别 MVP 再定位再点（第%d/%d次）",
+                         mvp_clicks, self.mvp_max_clicks)
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
         return False
 
     def _back_to_world(self, ctx: TaskContext) -> bool:
@@ -1224,7 +1278,7 @@ class CommissionActivityTask(Task):
             if ctx.should_stop():
                 return False, "被中断"
             return False, (f"结算页 {self.return_timeout:.0f}s 内没走完"
-                           "「战斗统计 → 返回」")
+                           "「点 MVP 空白继续 / 战斗统计 → 返回」")
         if ctx.should_stop():
             return False, "被中断"
         ctx.log.info("危机讨伐结算返回：回大世界后「再进一次委托」走奇波对决")
