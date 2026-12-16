@@ -4,8 +4,9 @@
 """
 from __future__ import annotations
 
+import atexit
+import threading
 import time
-from typing import Optional
 
 import numpy as np
 
@@ -13,12 +14,67 @@ from ..win32 import api
 from .base import CaptureBackend, CaptureError
 from .frame import Frame
 
+# dxcam 摄像头进程内只保留一份：dxcam.create() 自己按 (device, output) 缓存实例，
+# 重复 create 会打 "DXCamera instance already exists" 并返回同一个对象；旧对象没释放时
+# 更会反复重配 DXGI DesktopDuplication。所以这里全局复用，重建前先 release + del。
+_CAMERA_LOCK = threading.RLock()
+_shared_camera = None
+
 
 def _client_screen_rect(hwnd: int) -> tuple[int, int, int, int]:
     """客户区在屏幕坐标系里的 (left, top, right, bottom)。"""
     rect = api.get_client_rect(hwnd)
     left, top = api.client_to_screen(hwnd, 0, 0)
     return left, top, left + rect.width, top + rect.height
+
+
+def _dxcam_create():
+    """创建 dxcam 摄像头（单测替换这里，计数 / 注入假摄像头）。"""
+    import dxcam
+
+    return dxcam.create(output_color="BGR")
+
+
+def _drop_shared_camera_locked() -> None:
+    """release + del 当前共享摄像头（调用方须持 _CAMERA_LOCK）。"""
+    global _shared_camera
+    cam = _shared_camera
+    _shared_camera = None
+    if cam is None:
+        return
+    try:
+        cam.release()
+    except Exception:  # noqa: BLE001
+        pass
+    del cam
+
+
+def shared_camera():
+    """进程内共享的 dxcam 摄像头：复用同一个实例，已释放/没有才新建。
+
+    新建前先把已释放的旧对象 release + del 掉（避免 dxcam 报 already exists）。
+    """
+    global _shared_camera
+    with _CAMERA_LOCK:
+        cam = _shared_camera
+        if cam is not None and getattr(cam, "is_released", False):
+            _drop_shared_camera_locked()
+            cam = None
+        if cam is None:
+            cam = _dxcam_create()
+            if cam is None:
+                return None
+            _shared_camera = cam
+        return cam
+
+
+def release_shared_camera() -> None:
+    """释放并丢掉共享摄像头（退出 / 单测清理 / 需要彻底重建时用）。"""
+    with _CAMERA_LOCK:
+        _drop_shared_camera_locked()
+
+
+atexit.register(release_shared_camera)
 
 
 class MssBackend(CaptureBackend):
@@ -76,8 +132,9 @@ class DxcamBackend(CaptureBackend):
 
     def __init__(self, hwnd: int):
         super().__init__(hwnd)
-        self._camera = None
-        self._out_idx: Optional[int] = None
+        self._output = None
+        self._region = None
+        self._last = None
 
     @classmethod
     def is_available(cls) -> bool:
@@ -88,13 +145,17 @@ class DxcamBackend(CaptureBackend):
         return True
 
     def start(self) -> None:
-        import dxcam
-
+        # 已启动且共享摄像头还能用 → 直接复用（不调用 dxcam.create）
+        if self._output is not None and not getattr(self._output, "is_released", False):
+            return
+        # 先校验客户区：无效窗口直接失败，不碰 dxcam（不会建出没人管的摄像头）
+        _client_screen_rect(self.hwnd)
         # dxcam.create() 要在屏幕坐标里给 region，且必须落在某个输出（显示器）内。
         # 目标窗口可能部分在屏幕外，先把区域夹到输出范围内。
-        self._output = dxcam.create(output_color="BGR")
-        if self._output is None:
+        cam = shared_camera()
+        if cam is None:
             raise CaptureError("dxcam.create 失败（可能被其它独占捕获占用）")
+        self._output = cam
         self._region = self._clamped_region()
         self._last = None
         for _ in range(3):
@@ -153,9 +214,8 @@ class DxcamBackend(CaptureBackend):
         return Frame(image=frame.image, offset=(-dl, -dt_), source=self.name)
 
     def stop(self) -> None:
-        if self._output is not None:
-            try:
-                self._output.release()
-            except Exception:  # noqa: BLE001
-                pass
-            self._output = None
+        # 共享摄像头全局只一份，这里只解除本后端的引用，不 release（别的后端/线程可能还在用）；
+        # 下次 start() 继续复用同一个实例。真要重建走 shared_camera() 的 release+del 路径。
+        self._output = None
+        self._region = None
+        self._last = None

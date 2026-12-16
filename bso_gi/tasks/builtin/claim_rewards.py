@@ -200,11 +200,131 @@ class ClaimRewardsTask(Task):
         ctx.log.info("%s: 领取 %d 次", label, n)
         return n
 
+    def _reward_popup_present(self, ctx: TaskContext) -> bool:
+        """画面里有没有「获得」奖励弹窗（OCR 提示文字：点击下方空白处关闭/获得/恭喜获得）。"""
+        try:
+            items = list(ctx.read_text(REWARD_REGION, min_conf=0.4) or [])
+        except Exception:  # noqa: BLE001
+            return False
+        return pick_text_box(items, REWARD_TEXTS) is not None
+
+    def _close_reward_popup(self, ctx: TaskContext) -> int:
+        """关「获得」奖励弹窗：OCR 提示文字点掉，仍显示再用形状 close_x 兜底；返回关闭次数。"""
+        closed = self._dismiss_reward_popup(ctx)
+        for _ in range(2):
+            if not self._reward_popup_present(ctx):
+                break
+            hit = None
+            try:
+                from ...vision.shapes import find_close_x
+                frame = None
+                try:
+                    frame = ctx.frame(force=True)
+                except Exception:  # noqa: BLE001
+                    frame = None
+                if frame is None:
+                    frame = ctx.grab_or_none()
+                img = getattr(frame, "image", None) if frame is not None else None
+                if img is not None:
+                    hit = find_close_x(img)
+            except Exception:  # noqa: BLE001
+                hit = None
+            if hit is None or getattr(hit, "center", None) is None:
+                break
+            cx, cy = int(hit.center[0]), int(hit.center[1])
+            ctx.log.action("奖励弹窗：点形状 close_x (%d,%d) 关闭", cx, cy)
+            ctx.click(cx, cy)
+            ctx.sleep(0.8)
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            closed += 1
+        return closed
+
+    def _mail_page_signature(self, ctx: TaskContext) -> str:
+        """邮件页 OCR 文本快照（判断「点了以后画面有没有变」，不做像素差）。"""
+        try:
+            items = list(ctx.read_text((0, 0, 1920, 1080), min_conf=0.4) or [])
+        except Exception:  # noqa: BLE001
+            return ""
+        return "|".join(sorted(str(getattr(x, "text", "") or "") for x in items))
+
     def _claim_mail(self, ctx: TaskContext) -> int:
-        """邮件页：点一次「全部领取」并确认（模板 mail_claim_all）。"""
-        if not self._click_and_confirm_button(ctx, "mail_claim_all", "邮件全部领取"):
-            return 0
-        return 1
+        """邮件页「全部领取」：点后先抓新帧看奖励弹窗，最多点 2 次，不连点。
+
+        19:13 实机崩溃：点「全部领取」后弹出「获得」奖励弹窗，按钮仍在 → 1.5s 后又点一次
+        → 游戏原生崩溃。流程：
+        - 点前若已有奖励弹窗（上一轮留下的）→ 先关掉再确认；
+        - 点后抓新帧：先看有没有「获得/恭喜获得/点击下方空白处关闭」奖励弹窗 → 有关掉
+          （OCR 文字 / 形状 close_x），再确认邮件页（按钮消失=成功；弹窗关完按钮仍在 →
+          记日志，最多再点 1 次）；
+        - 没有弹窗：按钮消失=成功；按钮仍在且 OCR 画面文本没变才允许再点（最多 2 次）；
+          按钮仍在但画面文本变了 → 不重点，直接 defer；
+        - 2 次后仍没确认 → 返回 0（调用方 defer），不再点。
+        """
+        clicks = 0
+        while clicks < 2:
+            if ctx.should_stop():
+                return 0
+            if self._reward_popup_present(ctx):
+                closed = self._close_reward_popup(ctx)
+                ctx.log.info("邮件页：点前先关奖励弹窗 %d 次", closed)
+                ctx.sleep(self.confirm_wait)
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
+            m = self._find_button(ctx, "mail_claim_all")
+            if m is None:
+                if clicks:
+                    ctx.log.info("[确认] 点「全部领取」→ 按钮已消失（%d 次点击内成功）", clicks)
+                    return 1
+                ctx.log.debug("邮件页没有「全部领取」按钮")
+                return 0
+            sig_before = self._mail_page_signature(ctx)
+            cx, cy = int(m.center[0]), int(m.center[1])
+            clicks += 1
+            ctx.log.action("点击 mail_claim_all (%.2f) @(%d,%d)（第%d/2次）",
+                           float(getattr(m, "score", 0.0) or 0.0), cx, cy, clicks)
+            ctx.click_match(m)
+            ctx.sleep(0.9)
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            # 点后第一件事：抓新帧看有没有「获得」奖励弹窗（有弹窗就绝不点按钮）
+            if self._reward_popup_present(ctx):
+                ctx.log.info("邮件页：点「全部领取」后出现「获得」奖励弹窗 → 先关弹窗（不再点按钮）")
+                closed = self._close_reward_popup(ctx)
+                ctx.sleep(self.confirm_wait)
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
+                if self._reward_popup_present(ctx):
+                    ctx.log.warn("[未确认] 奖励弹窗没关掉（关了 %d 次）→ 不再点「全部领取」", closed)
+                    return 0
+                if self._find_button(ctx, "mail_claim_all") is None:
+                    ctx.log.info("[确认] 点「全部领取」出现奖励弹窗并已关闭 → 按钮消失，领取成功")
+                    return 1
+                ctx.log.warn("[未确认] 奖励弹窗已关但「全部领取」按钮仍在（第%d/2次）", clicks)
+                if clicks >= 2:
+                    break
+                ctx.sleep(0.4)
+                continue
+            # 没有奖励弹窗：看按钮还在不在、OCR 画面文本变没变
+            ctx.sleep(self.confirm_wait)
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if self._find_button(ctx, "mail_claim_all") is None:
+                ctx.log.info("[确认] 点「全部领取」→ 按钮消失（没有奖励弹窗），领取成功")
+                return 1
+            sig_after = self._mail_page_signature(ctx)
+            if sig_after != sig_before:
+                ctx.log.warn("[未确认] 点「全部领取」后没有奖励弹窗、按钮仍在，但 OCR 画面文本变了"
+                             " → 不重点，defer")
+                return 0
+            ctx.log.warn("[未确认] 点「全部领取」后没有奖励弹窗、OCR 画面也没变、按钮仍在"
+                         "（第%d/2次）%s", clicks, "→ 再点一次" if clicks < 2 else "")
+            if clicks >= 2:
+                break
+            ctx.sleep(0.4)
+        ctx.log.warn("[未确认] 「全部领取」点了 %d 次仍没确认到领取成功（无弹窗/按钮仍在）→ 不再点，defer",
+                     clicks)
+        return 0
 
     # ── Flow 回调 ─────────────────────────────────────────────────────
     def _cb_ensure_menu(self, ctx: TaskContext, step) -> dict:

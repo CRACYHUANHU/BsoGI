@@ -352,6 +352,74 @@ check("claim_rewards 关奖励弹窗：点 OCR 文字框中心 (940,575)，不�
       and any("[确认]" in t or "奖励弹窗" in t for _, t in ctx.log.lines),
       f"closed={closed_n} clicks={ctx.clicked}")
 
+# 19:13 实机闪退回归：点「全部领取」→ 先抓帧看「获得」奖励弹窗 → 关弹窗 → 再确认邮件页；
+# 弹窗在时不重点「全部领取」，没弹窗最多点 2 次，仍不行就 defer
+class MailPopupCtx(FakeCtx):
+    def __init__(self, *, popup_after_click=True, variant_after_click=False):
+        super().__init__(found={"menu_btn_mail"},
+                         texts=[SimpleNamespace(text="任务", box=(1320, 40, 60, 30), confidence=0.95),
+                                SimpleNamespace(text="全部领取", box=(1500, 700, 100, 30),
+                                                confidence=0.95)])
+        self.popup_after_click = popup_after_click
+        self.variant_after_click = variant_after_click
+        self.claimed_clicks = 0
+        self.popup_closed = False
+        self.variant = False
+
+    @staticmethod
+    def _popup_items():
+        return [SimpleNamespace(text="点击下方空白处关闭", box=(820, 560, 240, 30), confidence=0.99),
+                SimpleNamespace(text="获得", box=(900, 260, 60, 40), confidence=0.99)]
+
+    def read_text(self, region, **kw):
+        items = list(self._texts)
+        if self.claimed_clicks and self.popup_after_click and not self.popup_closed:
+            # 弹窗盖在邮件页上：按钮仍在 OCR 里（实测就是这样误点的）→ 必须先处理弹窗
+            return items + self._popup_items()
+        if self.claimed_clicks and self.popup_closed:
+            items = [t for t in items if "全部领取" not in getattr(t, "text", "")]
+        if self.claimed_clicks and self.variant:
+            items = items + [SimpleNamespace(text="邮件已领取", box=(900, 300, 120, 30),
+                                             confidence=0.9)]
+        return items
+
+    def click(self, x, y, button="left", jitter=True):
+        super().click(x, y, button=button, jitter=jitter)
+        if abs(x - 1550) <= 60 and abs(y - 715) <= 30:
+            self.claimed_clicks += 1
+            if self.variant_after_click:
+                self.variant = True
+        if self.popup_after_click and abs(x - 940) <= 10 and abs(y - 575) <= 10:
+            self.popup_closed = True
+
+
+ctx = MailPopupCtx(popup_after_click=True)
+n = ClaimRewardsTask({})._claim_mail(ctx)
+check("点「全部领取」出现「获得」弹窗：不再点全部领取，先点提示文字 (940,575) 关弹窗，关后按钮消失 → 领取 1 次",
+      n == 1 and ctx.claimed_clicks == 1 and (940, 575) in ctx.clicked
+      and any("出现「获得」奖励弹窗" in t for _, t in ctx.log.lines),
+      f"n={n} claimed_clicks={ctx.claimed_clicks} clicks={ctx.clicked}")
+
+ctx = MailPopupCtx(popup_after_click=False)
+n = ClaimRewardsTask({})._claim_mail(ctx)
+check("点「全部领取」没弹窗、OCR 画面也没变、按钮仍在 → 只再点 1 次（共 2 次）→ 仍没确认 → 返回 0、不再点",
+      n == 0 and ctx.claimed_clicks == 2
+      and any("不再点，defer" in t for _, t in ctx.log.lines),
+      f"n={n} claimed_clicks={ctx.claimed_clicks}")
+
+ctx = MailPopupCtx(popup_after_click=False, variant_after_click=True)
+n = ClaimRewardsTask({})._claim_mail(ctx)
+check("点「全部领取」没弹窗但 OCR 画面文本变了 → 不重点，直接返回 0（defer）",
+      n == 0 and ctx.claimed_clicks == 1,
+      f"n={n} claimed_clicks={ctx.claimed_clicks}")
+
+ctx = MailPopupCtx(popup_after_click=False)
+res = ClaimRewardsTask({}).run(ctx)
+check("claim_rewards Flow：全部领取点 2 次仍没确认 → defer（不假 done），邮件统计 ×",
+      res.verb.value == "defer" and ctx.claimed_clicks == 2
+      and res.stats.get("邮件") == "×",
+      f"{res.verb} {res.message} claimed_clicks={ctx.claimed_clicks} stats={res.stats}")
+
 # Flow YAML 的 call 名称必须能在回调表里找到（之前 claim_mail_flow 漏注册导致 mail 步直接 defer）
 # 这里用「所有入口模板都在」的假 ctx 走完整条 Flow：open_menu → open_mail → claim_mail。
 # 模板 find 永远 None，但文字按钮「全部领取」由 OCR 读到并点击；点后该文字消失 → 确认领取 1 次。
