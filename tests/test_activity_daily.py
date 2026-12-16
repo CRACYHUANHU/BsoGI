@@ -444,7 +444,7 @@ class CommissionCtx:
         ok = False
         if s == "menu" and _near(x, y, 1662, 866):
             self.state = "hub"; ok = True
-        elif s == "hub" and _near(x, y, 1096, 1059, 20):
+        elif s in ("hub", "crisis_after") and _near(x, y, 1096, 1059, 20):
             self.state = "region"; ok = True
         elif s == "region" and _near(x, y, 1269, 803, 30):
             self.state = "crisis"; ok = True
@@ -570,7 +570,7 @@ class CommissionCtx:
             return out
         if r == ca.HUB_TITLE_REGION and s == "hub":
             return [FakeText("委托", (45, 25, 100, 40))]
-        if r == ca.BOTTOM_TAB_REGION and s in ("hub", "region"):
+        if r == ca.BOTTOM_TAB_REGION and s in ("hub", "region", "crisis_after"):
             return [FakeText("星协集会", (1023, 1041, 147, 36))]
         if r == ca.CRISIS_CARD_REGION and s == "region":
             return [FakeText("危机讨伐", (1204, 775, 131, 56))]
@@ -1016,8 +1016,8 @@ check("结果 DONE", res.verb == Verb.DONE, f"verb={res.verb} msg={res.message}"
 check("阶段一 + 阶段二完成并回到大世界",
       res.stats.get("crisis") is True and res.stats.get("pvp") is True and ctx.state == "world",
       f"state={ctx.state} stats={res.stats}")
-check("ESC：开菜单 + 返回后回大世界 + 再进菜单 = 3 次",
-      ctx.input.presses.count(27) == 3, repr(ctx.input.presses))
+check("ESC：只在开头开菜单 1 次（讨伐完成已在委托页，不回大世界、不重进菜单）",
+      ctx.input.presses.count(27) == 1, repr(ctx.input.presses))
 check("没有误点", ctx.bad_clicks == [], repr(ctx.bad_clicks))
 check("自动战斗 OFF → 点开 1 次；不领取结算只点 1 次；MVP 结算页点人物/画面中央 1 次",
       ctx.auto_toggled == 1 and ctx.settlement_clicks == 1 and ctx.mvp_clicks == 1,
@@ -1041,8 +1041,8 @@ expected_clicks = [
     (1662, 866), (1096, 1059), (1269, 803), (90, 268), (326, 208),
     (1487, 901), (1575, 964), (1868, 52), (1051, 760), (970, 500),
     (480, 270),
-    # 阶段二：再进一次委托 → 奇波对决
-    (1662, 866), (1096, 1059), (1356, 279), (1610, 188), (1738, 840),
+    # 阶段二：讨伐完成已在委托页 → 直接 星协集会 → 奇波对决（不再 ESC 回大世界 / 不再重进菜单点委托）
+    (1096, 1059), (1356, 279), (1610, 188), (1738, 840),
     (964, 1049), (1865, 45), (1256, 680), (799, 821),
 ]
 check("点击顺序 = 两段录屏流程", ctx.clicks == expected_clicks,
@@ -1186,8 +1186,8 @@ check("125136 OCR「ATP」仍认作 MVP 页：第 1 次点空白后 MVP 还在 �
       and ctx.clicks.count((480, 270)) == 2 and ctx.stats_clicks == 0
       and (1772, 157) not in ctx.clicks,
       f"verb={res.verb} mvp={ctx.mvp_clicks} clicks={ctx.clicks} msg={res.message}")
-check("MVP 阶段 0 次 ESC（全程 ESC 只有开菜单/回大世界 2 次）", esc == 2,
-      f"esc={esc} presses={ctx.input.presses}")
+check("MVP 阶段 0 次 ESC（全程 0 次 ESC：已在委托/中枢直接进；讨伐完成不回大世界、不重进菜单）",
+      esc == 0, f"esc={esc} presses={ctx.input.presses}")
 
 # 一帧看不到 MVP 但还没出现下一画面锚点（过渡帧）→ 不能判离开，也不按 ESC
 ctx = CommissionCtx(state="result", mvp_ocr=("ATP", (1380, 307, 251, 93), 0.61),
@@ -2228,6 +2228,57 @@ check("activity_daily YAML：daily_claims/daily_boxes/weekly_tab/weekly_claims/w
       all((_ad_steps[i].recognize or {}).get("type") == "always"
           for i in ("daily_claims", "daily_boxes", "weekly_tab", "weekly_claims", "weekly_boxes")),
       str({i: (_ad_steps[i].recognize or {}).get("type") for i in _ad_steps}))
+
+print()
+print("commission_activity：讨伐完成已在委托页 → 不 ESC 回大世界；直接 星协集会 → 奇波对决中心")
+
+
+def _flat_kw2(spec):
+    if not isinstance(spec, dict):
+        return []
+    out = [str(k) for k in (spec.get("keywords") or [])]
+    for sub in spec.get("of") or []:
+        out += _flat_kw2(sub)
+    return out
+
+
+_comm_flow2 = _load_flow(os.path.join(ROOT, "configs", "flows", "commission_activity.yaml"))
+_steps2 = {st.id: st for st in _comm_flow2.steps}
+check("commission_activity.yaml：pvp_center recognize=always（不再等大世界锚点直接进回调）",
+      (_steps2["pvp_center"].recognize or {}).get("type") == "always",
+      str(_steps2["pvp_center"].recognize))
+_crisis_exp_kw = _flat_kw2(_steps2["crisis_phase"].expect)
+check("commission_activity.yaml：crisis_phase expect 改为委托页锚点（地区委托/星协集会/委托），不再等大世界",
+      any(k in _crisis_exp_kw for k in ("地区委托", "星协集会"))
+      and not any(k in _crisis_exp_kw for k in ("家园中枢", "离开家园")),
+      str(_crisis_exp_kw))
+
+ctx = CommissionCtx(state="crisis_after")
+ok = CommissionActivityTask(FAST_CFG)._pvp_center_env(ctx)
+_esc = ctx.input.presses.count(27)
+check("已在委托页（crisis_after）→ 直接点「星协集会」(1096,1059) →「奇波对决中心」卡片 (1356,279) → 奇波对决中心；不按 ESC",
+      ok is True and ctx.state == "pvp_center" and _esc == 0
+      and ctx.clicks == [(1096, 1059), (1356, 279)]
+      and any("已在委托页 → 直接点「星协集会」" in t for _, t in ctx.log.lines)
+      and not any("ESC 菜单 → 委托" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} esc={_esc} clicks={ctx.clicks}")
+
+ctx = CommissionCtx(state="crisis_after")
+res = CommissionActivityTask(FAST_CFG)._cb_pvp_center(ctx, None)
+check("_cb_pvp_center：crisis_after 直接进奇波对决中心（不再先 _open_hub 回大世界/重进菜单）",
+      res.get("ok") is True and ctx.state == "pvp_center"
+      and ctx.input.presses.count(27) == 0
+      and (1662, 866) not in ctx.clicks,
+      f"res={res} state={ctx.state} presses={ctx.input.presses} clicks={ctx.clicks}")
+
+ctx = CommissionCtx(state="world")
+ok = CommissionActivityTask(FAST_CFG)._pvp_center_env(ctx)
+check("不在委托页（大世界）→ 才走 ESC 菜单 → 委托 → 星协集会 → 奇波对决中心",
+      ok is True and ctx.state == "pvp_center" and ctx.input.presses.count(27) == 1
+      and (1662, 866) in ctx.clicks and (1096, 1059) in ctx.clicks
+      and (1356, 279) in ctx.clicks
+      and any("当前不在委托页 → ESC 菜单 → 委托" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} presses={ctx.input.presses} clicks={ctx.clicks}")
 
 print("--------------------------------------------------------------")
 if fails == 0:

@@ -157,16 +157,21 @@ class SendInputBackend(InputBackend):
 
     # ── 内部 ────────────────────────────────────────────────────────────
     def _check_focus(self) -> None:
-        if self.require_foreground and not api.is_foreground(self.hwnd):
-            # 前台被抢走时先自己拉回来再判断，拉不回来才报错
-            try:
-                api.try_set_foreground(self.hwnd)
-                import time as _t
-                _t.sleep(0.15)
-            except Exception:  # noqa: BLE001
-                pass
-            if not api.is_foreground(self.hwnd):
-                raise InputError("游戏不在前台，SendInput 会被投递到别的窗口（先 focus_window()）")
+        if not self.require_foreground or api.is_foreground(self.hwnd):
+            return
+        if not api.user32.IsWindow(self.hwnd):
+            raise InputError(f"目标窗口 0x{int(self.hwnd):X} 已不存在，SendInput 无法投递")
+        # 前台被抢走时先自己拉回来再判断，拉不回来才报错
+        try:
+            api.try_set_foreground(self.hwnd)
+            import time as _t
+            _t.sleep(0.15)
+        except Exception:  # noqa: BLE001
+            pass
+        if not api.is_foreground(self.hwnd):
+            if not api.user32.IsWindow(self.hwnd):
+                raise InputError(f"目标窗口 0x{int(self.hwnd):X} 已不存在，SendInput 无法投递")
+            raise InputError("游戏不在前台，SendInput 会被投递到别的窗口（先 focus_window()）")
 
     def _virtual_screen(self) -> tuple[int, int, int, int]:
         x = api.user32.GetSystemMetrics(D.SM_XVIRTUALSCREEN)

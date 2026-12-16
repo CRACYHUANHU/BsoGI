@@ -1320,6 +1320,21 @@ class CommissionActivityTask(Task):
         items = self._read_text(ctx, PVP_TEAM_REGION)
         return pick_text_box(items, ("开始匹配",)) is not None
 
+    def _at_commission_page(self, ctx: TaskContext) -> bool:
+        """是否已在委托页：底部 地区委托/星协集会 tab，或委托首页/星协集会卡片页/危机讨伐页。"""
+        try:
+            items = self._read_text(ctx, BOTTOM_TAB_REGION)
+            if pick_text_box(items, ("地区委托", "星协集会", "地区委", "星协集")) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._at_hub(ctx) or self._at_region_list(ctx) or self._at_crisis_list(ctx):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     def _pvp_center_env(self, ctx: TaskContext) -> bool:
         """再进一次委托 → 星协集会 → 点「奇波对决中心」卡片 → 奇波对决中心。
 
@@ -1327,8 +1342,15 @@ class CommissionActivityTask(Task):
         （203847 裁出的「奇波对决中心」卡片标题）在 PVP_CENTER_REGION 找；OCR 读到时优先点
         文字框中心。点了没反应就重新识别卡片再点（≤3 次），进入后确认顶部 多人对决/地区挑战。
         """
+        if not self._at_commission_page(ctx):
+            ctx.log.info("当前不在委托页 → ESC 菜单 → 委托")
+            if not self._open_hub(ctx):
+                ctx.log.warn("不在委托页，ESC 菜单重进委托失败")
+                return False
+        else:
+            ctx.log.info("已在委托页 → 直接点「星协集会」→「奇波对决中心」（不 ESC 回大世界）")
         if not self._go_region_cards(ctx):
-            ctx.log.warn("再进委托后没看到星协集会卡片")
+            ctx.log.warn("没看到星协集会卡片")
             return False
         for attempt in range(1, 4):
             if ctx.should_stop():
@@ -1726,45 +1748,24 @@ class CommissionActivityTask(Task):
         ctx.sleep(1.5)
         if ctx.should_stop():
             return False, "被中断"
-        # 离开 MVP 结算页（稳定确认）→ 回大世界；MVP 还在就不 ESC，回去继续点人物/画面中央
-        settled = False
-        for _attempt in range(3):
-            if not self._wait_stats_and_return(ctx):
-                if ctx.should_stop():
-                    return False, "被中断"
-                return False, (f"结算页 {self.return_timeout:.0f}s 内没走完"
-                               "「点人物/画面中央 → 新帧确认离开 MVP」")
+        # 离开 MVP 结算页（新帧确认）→ 画面已在委托页（最终结算页点「返回」后的下一画面）；
+        # 不再 ESC 回大世界、不再重开 ESC 菜单重进委托（直接接 pvp_center 的 星协集会 → 奇波对决中心）
+        if not self._wait_stats_and_return(ctx):
             if ctx.should_stop():
                 return False, "被中断"
-            if hasattr(ctx, "invalidate"):
-                ctx.invalidate()
-            if self._mvp_text_box(ctx) is not None:
-                ctx.log.warn("[未确认] MVP 结算页仍在 → 不按 ESC，继续点人物/画面中央")
-                continue
-            if self._back_to_world(ctx):
-                settled = True
-                break
-            if ctx.should_stop():
-                return False, "被中断"
-            if self._mvp_text_box(ctx) is not None:
-                ctx.log.warn("[未确认] 回大世界途中又看到 MVP 结算页 → 不按 ESC，继续点人物/画面中央")
-                continue
-            if self._is_final_settlement(ctx):
-                ctx.log.warn("[未确认] 回大世界途中还在最终结算页 → 不按 ESC，继续点右下角「返回」")
-                continue
-            break
-        if not settled:
-            if ctx.should_stop():
-                return False, "被中断"
-            if self._mvp_text_box(ctx) is not None:
-                return False, "MVP 结算页一直没离开（只在点人物/画面中央，未按 ESC）"
-            if self._is_final_settlement(ctx):
-                return False, "最终结算页一直没离开（只点右下角「返回」，未按 ESC）"
-            return False, "ESC 后没回到大世界（未确认到家园中枢/离开家园/HUD）"
+            return False, (f"结算页 {self.return_timeout:.0f}s 内没走完"
+                           "「点人物/画面中央 → 确认离开 MVP → 最终结算页点返回 → 委托页」")
         if ctx.should_stop():
             return False, "被中断"
-        ctx.log.info("危机讨伐结算返回：回大世界后「再进一次委托」走奇波对决")
+        if hasattr(ctx, "invalidate"):
+            ctx.invalidate()
+        if self._mvp_text_box(ctx) is not None:
+            return False, "MVP 结算页一直没离开（只在点人物/画面中央，未按 ESC）"
+        if self._is_final_settlement(ctx):
+            return False, "最终结算页一直没离开（只点右下角「返回」，未按 ESC）"
+        ctx.log.info("危机讨伐结算完成：画面已在委托页 → 直接「星协集会 → 奇波对决中心」（不 ESC 回大世界）")
         return True, ""
+
 
     def _cb_crisis_phase(self, ctx: TaskContext, step) -> dict:
         ok, msg = self._run_crisis_phase(ctx)
@@ -1773,13 +1774,12 @@ class CommissionActivityTask(Task):
         return {"ok": ok, "message": msg or "危机讨伐完成"}
 
     def _cb_pvp_center(self, ctx: TaskContext, step) -> dict:
-        if not self._open_hub(ctx):
+        # 已在委托页就直接 星协集会 → 奇波对决中心；不在委托页才在 _pvp_center_env 里 ESC 菜单重进
+        if not self._pvp_center_env(ctx):
             try:
                 ctx.snapshot("pvp-reenter-fail")
             except Exception:  # noqa: BLE001
                 pass
-            return {"ok": False, "message": "危机讨伐结束但再进委托失败"}
-        if not self._pvp_center_env(ctx):
             return {"ok": False, "message": "进不去奇波对决中心（星协集会 → 奇波对决中心）"}
         return {"ok": True, "message": "已进入奇波对决中心"}
 

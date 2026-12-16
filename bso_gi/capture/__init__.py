@@ -115,6 +115,7 @@ class ScreenCapture:
                 ok, why = be.validate()
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{cls.name}: start 失败 {e}")
+                log.info("抓图后端 %s 启动失败: %s（试下一个）", cls.name, e)
                 try:
                     be.stop()  # 清掉半初始化的资源（例如已打开的 mss / 摄像头引用）
                 except Exception:  # noqa: BLE001
@@ -122,6 +123,7 @@ class ScreenCapture:
                 continue
             if not ok:
                 errors.append(f"{cls.name}: {why}")
+                log.info("抓图后端 %s 校验失败: %s（试下一个）", cls.name, why)
                 try:
                     be.stop()
                 except Exception:  # noqa: BLE001

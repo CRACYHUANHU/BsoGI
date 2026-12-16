@@ -59,40 +59,15 @@ steps:
     of:
     - type: ocr_text
       keywords:
-      - 家园中枢
-      - 家园中
-      - 离开家园
+      - 地区委托
+      - 星协集会
+      - 委托
       min_conf: 0.3
-    - type: state
-      states:
-      - main_hud
-      - world
-      - home_inside
-      - home_hub
-    - type: template
-      name: hud_minimap
-      threshold: 0.8
   timeout: 40.0
   retry: 0
 - id: pvp_center
   recognize:
-    type: any
-    of:
-    - type: ocr_text
-      keywords:
-      - 家园中枢
-      - 家园中
-      - 离开家园
-      min_conf: 0.3
-    - type: state
-      states:
-      - main_hud
-      - world
-      - home_inside
-      - home_hub
-    - type: template
-      name: hud_minimap
-      threshold: 0.8
+    type: always
   action:
     type: call
     name: pvp_center
