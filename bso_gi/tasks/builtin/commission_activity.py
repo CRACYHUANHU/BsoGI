@@ -730,7 +730,7 @@ class CommissionActivityTask(Task):
             cy = y + h // 2
             if not (lo <= cy <= hi):
                 continue
-            if not ("MVP" in text or re.fullmatch(r"[A-Z]{2,6}P", text)):
+            if not ("MVP" in text or re.fullmatch(r"[A-Z]{2,6}P", text) or text == "AP"):
                 continue
             if w * h < 40 * 20:
                 continue
@@ -868,29 +868,40 @@ class CommissionActivityTask(Task):
             pass
         return None, ""
 
-    def _is_final_settlement(self, ctx: TaskContext, items=None) -> bool:
-        """是否最终结算页（201500/182637：SS 徽章、900pt/9o0pt 分数、完成委托、360/270 秒内完成挑战、
-        被阻截的路线 难度、战斗统计、右下「返回」）。
+    def _is_final_settlement(self, ctx: TaskContext, items=None, *,
+                             mvp_present=None) -> bool:
+        """最终结算页判定（不靠固定 SS/900pt 字样，也不靠 MVP 页也有的「战斗统计」）。
 
-        只要结算标记在就算（不要求这一帧已经 OCR 到「返回」，返回按钮可能晚一点才渲染/OCR 到）；
-        委托页/奇波对决中心/大世界关键词也在时按下一画面算，不算最终结算页。
+        条件（当前帧 OCR 没有 MVP）：
+        - 右下 OCR 看到「返回」按钮；或
+        - 有结算分数/时间标记（pt 通配，如 750pt/1200pt/OCR 读成 9o0pt；或 TIME）
+          **并且**有挑战目标清单（完成委托 / 完成挑战 / 秒内完成挑战）。
+        只有「战斗统计」（MVP 页也有）或等级字样（SS/S/A/B/C/D）不算。
         """
         if items is None:
             items = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
+        if mvp_present is None:
+            mvp_present = self._mvp_text_box(ctx, items=items) is not None
+        if mvp_present:
+            return False
         texts = " ".join(self._compact(getattr(it, "text", "") or "") for it in (items or []))
         if any(k in texts for k in ("地区委托", "星协集会", "危机讨伐", "主线委托",
                                     "日常委托", "多人对决", "地区挑战",
                                     "家园中枢", "家园中", "离开家园")):
             return False
-        if re.search(r"\d[0-9oOlI]{0,6}\s*pt\b", texts, re.I):
-            return True
-        if "完成挑战" in texts or "完成委托" in texts:
-            return True
-        if "被阻截的路线" in texts or "战斗统计" in texts:
-            return True
-        if re.search(r"(?<![A-Za-z])S{2,3}(?![A-Za-z])", texts):
-            return True
-        return False
+        # 1) 右下「返回」按钮（OCR 文字框；只用 OCR，避免颜色/模板在无关页误判）
+        try:
+            ret_items = list(ctx.read_text((1350, 760, 570, 260), min_conf=0.2) or [])
+            if pick_text_box(ret_items, ("返回",),
+                             exclude=("返回匹配", "返回大世界", "退出挑战")) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        # 2) 分数(pt 通配)/TIME + 挑战目标清单
+        has_score_or_time = (bool(re.search(r"\d[\w]{0,6}\s*pt\b", texts, re.I))
+                             or "TIME" in texts.upper())
+        has_goal = any(k in texts for k in ("完成委托", "完成挑战", "秒内完成挑战"))
+        return bool(has_score_or_time and has_goal)
 
     def _wait_next_after_return(self, ctx: TaskContext) -> bool:
         """点「返回」后抓帧确认进入下一画面（委托页/大世界/奇波对决中心等）；仍在最终结算页返回 False。"""
@@ -1158,6 +1169,7 @@ class CommissionActivityTask(Task):
         deadline = started + max(0.1, self.return_timeout)
         poll = 0.4
         mvp_clicks = 0
+        mvp_absent = 0          # 连续几次 OCR 没看到 MVP（要连续 2 次才算离开 MVP 页）
         confirm_count = 0
         anchor_deadline = None
         warned_cap = False
@@ -1184,6 +1196,7 @@ class CommissionActivityTask(Task):
                              confirm_count, self.mvp_confirm_need, time.time() - started)
             if mvp_box is not None:
                 # MVP 还在（或又回来）→ 等固定时间后再点人物/画面中央；不点战斗统计、不按 ESC
+                mvp_absent = 0
                 confirm_count = 0
                 anchor_deadline = None
                 if mvp_clicks >= self.mvp_max_clicks:
@@ -1216,9 +1229,10 @@ class CommissionActivityTask(Task):
                 items3 = self._read_text(ctx, MVP_SCAN_REGION, min_conf=MVP_MIN_CONF)
                 post_mvp = self._mvp_text_box(ctx, items=items3)
                 if post_mvp is None:
-                    ctx.log.info("[复核] 第%d/%d次点人物中心 (%d,%d) → OCR 已看不到 MVP：点击生效，"
-                                 "进入等下一画面锚点（加载画面期间不点）",
-                                 mvp_clicks, self.mvp_max_clicks, pt[0], pt[1])
+                    ctx.log.info("[复核] 第%d/%d次点人物中心 (%d,%d) → OCR 已看不到 MVP（再抓帧确认，"
+                                 "连续 %d 次没 MVP 才算离开）",
+                                 mvp_clicks, self.mvp_max_clicks, pt[0], pt[1],
+                                 self.mvp_confirm_need)
                 else:
                     ctx.log.info("[复核] 第%d/%d次点人物中心 (%d,%d) → OCR 仍见 MVP，稍后再点",
                                  mvp_clicks, self.mvp_max_clicks, pt[0], pt[1])
@@ -1227,15 +1241,22 @@ class CommissionActivityTask(Task):
             if mvp_clicks <= 0:
                 ctx.sleep(poll)
                 continue
-            # 点过且 MVP 消失 → 等下一画面锚点（含加载画面；期间不点任何东西）
+            # MVP 消失要连续 2 次 OCR 都没有 MVP 才算（单帧 OCR 漏读不切下一画面/最终结算页分支）
+            mvp_absent += 1
+            if mvp_absent < self.mvp_confirm_need:
+                ctx.log.info("[复核] MVP 疑似消失（连续第%d/%d次 OCR 没读到 MVP）→ 再抓一帧确认",
+                             mvp_absent, self.mvp_confirm_need)
+                ctx.sleep(poll)
+                continue
+            # 点过且 MVP 连续 2 帧消失 → 等下一画面锚点（含加载画面；期间不点任何东西）
             if anchor_deadline is None:
                 anchor_deadline = time.time() + max(0.1, self.mvp_anchor_timeout)
                 ctx.log.info("[流] MVP 已消失（点击生效）→ 等下一画面锚点（最多 %.0fs；"
                              "加载画面无 MVP/无锚点期间不点任何东西）", self.mvp_anchor_timeout)
             # 最终结算页（SS/pt/完成委托/完成挑战/被阻截的路线/战斗统计）不是「已离开」：
             # 先点右下角「返回」，确认进到真正下一画面（委托页/大世界/对决中心）才通过
-            if self._is_final_settlement(ctx, items=items):
-                ctx.log.info("[确认] 已离开 MVP → 最终结算页（SS/pt/完成委托/被阻截的路线/返回）；"
+            if self._is_final_settlement(ctx, items=items, mvp_present=False):
+                ctx.log.info("[确认] 已离开 MVP → 最终结算页（pt 分数/TIME+完成委托/完成挑战/右下返回）；"
                              "不按 ESC，先点右下角「返回」")
                 if self._leave_final_settlement(ctx):
                     return True
@@ -1405,34 +1426,96 @@ class CommissionActivityTask(Task):
         # 没走放弃确认：可能已经自然打完（退出页出现）也算成功
         return self._pvp_exit_present(ctx)
 
+    def _pvp_matching_started(self, ctx: TaskContext) -> bool:
+        """点「开始匹配」生效：出现 匹配中/取消匹配/匹配成功，或已进对战/退出页。"""
+        if self._pvp_in_battle(ctx) or self._pvp_exit_present(ctx):
+            return True
+        items = self._read_text(ctx, PVP_MATCH_REGION)
+        return pick_text_box(items, ("匹配中", "取消匹配", "匹配成功")) is not None
+
+    def _click_verify_step(self, ctx: TaskContext, *, label: str, click_fn, check_fn,
+                           timeout: float, max_clicks: int = 3) -> bool:
+        """截图点击：点后抓新帧确认进了下一页；没进就重新识别目标再点（≤max_clicks，每次记日志）。"""
+        attempts = max(1, int(max_clicks))
+        for attempt in range(1, attempts + 1):
+            if ctx.should_stop():
+                return False
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if check_fn():
+                if attempt > 1:
+                    ctx.log.info("[确认] %s：已在下一页（第%d次点击后）", label, attempt - 1)
+                return True
+            clicked = click_fn()
+            if not clicked:
+                ctx.log.warn("[没找到] %s 目标（OCR/模板/颜色都没命中）→ 重新识别再找（第%d/%d次）",
+                             label, attempt, attempts)
+                ctx.sleep(max(0.2, min(1.0, self.click_delay)))
+                continue
+            ctx.sleep(max(0.2, min(1.5, self.click_delay + 0.2)))
+            if self._wait_until(ctx, check_fn, max(0.3, float(timeout))):
+                ctx.log.info("[确认] %s：进入下一页（第%d次点击）", label, attempt)
+                return True
+            ctx.log.warn("[未确认] 点「%s」后没进下一页 → 重新识别目标再点（第%d/%d次）",
+                         label, attempt, attempts)
+        return bool(check_fn())
+
     def _run_pvp(self, ctx: TaskContext) -> bool:
-        """多人对决 → 练习赛 → 开始匹配 → 进 PvP → 放弃对决 → 退出挑战 → 回大世界。"""
-        # 1) 顶部「多人对决」tab
-        self._click_text_or_template(
-            ctx, region=PVP_TABS_REGION, texts=("多人对决", "多人对"))
-        ctx.sleep(1.0)
-        if not self._wait_until(ctx, lambda: self._at_pvp_duel(ctx), self.open_timeout):
+        """多人对决 → 练习赛 → 开始匹配 → 进 PvP → 放弃对决 → 退出挑战 → 回大世界。
+
+        每步都按截图点击：点后抓新帧看有没有进下一页；没进就重新识别目标再点（≤3 次），
+        每次记录；目标 OCR 也读不到时用模板兜底（练习赛 pvp_practice / 开始匹配
+        pvp_start_match / 退出挑战 pvp_exit_btn）。
+        """
+        step_wait = min(5.0, max(1.0, self.open_timeout))
+
+        # 1) 顶部「多人对决」tab（OCR；没读到重新识别再点）
+        def _click_multi_tab():
+            return self._click_text_or_template(
+                ctx, region=PVP_TABS_REGION, texts=("多人对决", "多人对"))
+
+        if not self._click_verify_step(
+                ctx, label="多人对决 tab", click_fn=_click_multi_tab,
+                check_fn=lambda: self._at_pvp_duel(ctx),
+                timeout=step_wait, max_clicks=3):
             ctx.log.warn("没进入「多人对决」页")
             return False
-        # 2) 练习赛
-        self._click_text_or_template(
-            ctx, template="pvp_practice", region=PVP_DUEL_REGION,
-            texts=("练习赛",))
-        ctx.sleep(1.0)
-        if not self._wait_until(ctx, lambda: self._at_pvp_team(ctx), self.open_timeout):
+
+        # 2) 练习赛（OCR「练习赛」→ 模板 pvp_practice 兜底；点后确认进队伍页）
+        def _click_practice():
+            return self._click_text_or_template(
+                ctx, template="pvp_practice", region=PVP_DUEL_REGION,
+                texts=("练习赛", "练习"))
+
+        if not self._click_verify_step(
+                ctx, label="练习赛", click_fn=_click_practice,
+                check_fn=lambda: self._at_pvp_team(ctx),
+                timeout=step_wait, max_clicks=3):
             ctx.log.warn("没进入奇波对决队伍页（开始匹配）")
             return False
-        # 3) 开始匹配
-        self._click_text_or_template(
-            ctx, template="pvp_start_match", region=PVP_TEAM_REGION,
-            texts=("开始匹配",))
-        ctx.sleep(1.0)
-        # 4) 等匹配成功
+
+        # 3) 开始匹配（OCR「开始匹配」→ 模板 pvp_start_match 兜底；点后确认出现 匹配中/取消匹配）
+        def _click_start_match():
+            return self._click_text_or_template(
+                ctx, template="pvp_start_match", region=PVP_TEAM_REGION,
+                texts=("开始匹配", "开始匹"))
+
+        if not self._click_verify_step(
+                ctx, label="开始匹配", click_fn=_click_start_match,
+                check_fn=lambda: self._pvp_matching_started(ctx),
+                timeout=min(step_wait, max(1.0, self.match_timeout)), max_clicks=3):
+            ctx.log.warn("点了「开始匹配」没反应（没出现 匹配中/取消匹配/匹配成功）")
+            return False
+
+        # 4) 等匹配成功（期间不再点「开始匹配」）
         deadline = time.time() + max(0.1, self.match_timeout)
         matched = False
         while time.time() < deadline:
             if ctx.should_stop():
                 return False
+            if self._pvp_in_battle(ctx) or self._pvp_exit_present(ctx):
+                matched = True
+                break
             if pick_text_box(self._read_text(ctx, PVP_MATCH_REGION), ("匹配成功",)) is not None:
                 matched = True
                 break
@@ -1456,18 +1539,23 @@ class CommissionActivityTask(Task):
             ctx.sleep(self.poll_interval)
         if in_battle and self.abandon_pvp:
             self._pvp_abandon(ctx)
-        # 6) 等结算/退出页 → 点「退出挑战」
+        # 6) 等结算/退出页 → 点「退出挑战」（没反应重新识别再点 ≤3 次）→ 确认回大世界
         if not self._wait_until(ctx, lambda: self._pvp_exit_present(ctx), self.pvp_end_timeout):
             ctx.log.warn("没等到「退出挑战」界面")
             return False
-        self._click_text_or_template(
-            ctx, region=PVP_EXIT_REGION, texts=("退出挑战",))
-        ctx.sleep(1.0)
-        # 7) 等回大世界
-        ok = self._wait_until(ctx, lambda: self._at_world(ctx), self.world_timeout)
-        if not ok:
-            ctx.log.warn("点退出挑战后没确认回到大世界（%.0fs）", self.world_timeout)
-        return ok
+
+        def _click_exit():
+            return self._click_text_or_template(
+                ctx, template="pvp_exit_btn", region=PVP_EXIT_REGION,
+                texts=("退出挑战", "退出挑"))
+
+        if not self._click_verify_step(
+                ctx, label="退出挑战", click_fn=_click_exit,
+                check_fn=lambda: self._at_world(ctx),
+                timeout=min(step_wait, max(1.0, self.world_timeout)), max_clicks=3):
+            ctx.log.warn("点「退出挑战」后没确认回到大世界（%.0fs）", self.world_timeout)
+            return False
+        return True
 
     # ── 主流程 ────────────────────────────────────────────────────────
     # ── Flow 回调 / 主流程 ────────────────────────────────────────────

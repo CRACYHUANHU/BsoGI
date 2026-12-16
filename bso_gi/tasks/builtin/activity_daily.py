@@ -496,9 +496,18 @@ class ActivityDailyTask(Task):
                 ctx.log.warn("活跃[%s] 领取按钮重试 %d 次后仍在 (%d,%d)，跳过并记日志",
                              label, self.claim_retries, x, y)
                 return False
-            ctx.log.warn("活跃[%s] 领取后按钮仍在 (%d,%d)，重试第 %d 次",
-                         label, x, y, attempt + 1)
-            ctx.click(int(x), int(y))
+            # 重新识别按钮位置再点（截图点击：新帧 → 重新找目标 → 点）
+            hit = None
+            for m in matches:
+                mx = int(getattr(m, "center", (0, 0))[0])
+                my = int(getattr(m, "center", (0, 0))[1])
+                if abs(mx - int(x)) <= CLAIM_SAME_TOL and abs(my - int(y)) <= CLAIM_SAME_TOL:
+                    if hit is None or abs(mx - x) + abs(my - y) < abs(hit[0] - x) + abs(hit[1] - y):
+                        hit = (mx, my)
+            rx, ry = hit if hit is not None else (int(x), int(y))
+            ctx.log.warn("活跃[%s] 领取后按钮仍在 (%d,%d) → 重新识别再点 (%d,%d)，重试第 %d 次",
+                         label, x, y, rx, ry, attempt + 1)
+            ctx.click(rx, ry)
             ctx.sleep(self.click_delay)
             self._dismiss_reward_popup(ctx)
         return False

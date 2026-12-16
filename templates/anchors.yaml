@@ -483,6 +483,11 @@ pvp_practice:
   desc: 多人对决页「练习赛」卡片
   threshold: 0.88
   scales: *id003
+pvp_exit_btn:
+  have: true
+  desc: 奇波对决结算页「退出挑战」按钮（f_90 裁出）
+  threshold: 0.82
+  scales: *id003
 
 # ── 2026-12-16 v5 录屏 / 截图裁出（home_base 声明式流程用）──────────────
 menu_btn_hub:

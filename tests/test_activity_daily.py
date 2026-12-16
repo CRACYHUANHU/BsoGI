@@ -376,7 +376,7 @@ class CommissionCtx:
                  dead=False, target_available=True, pvp_match_ok=True,
                  giveup_dialog=True, giveup_region_blind=False,
                  giveup_spaced_confirm=False, mvp_ocr=None, mvp_stubborn=0,
-                 mvp_next_state="crisis_after", card_stubborn=0):
+                 mvp_next_state="crisis_after", card_stubborn=0, stubborn_clicks=0):
         self.log = FakeLog()
         self.input = FakeInput(self)
         self.template_dir = EMPTY_TPL
@@ -398,6 +398,7 @@ class CommissionCtx:
         self.mvp_stubborn = int(mvp_stubborn)   # 前 N 次点空白画面不变（模拟点击没生效）
         self.mvp_next_state = mvp_next_state    # 点人物中心成功后切到的画面（默认危机讨伐页）
         self.card_stubborn = int(card_stubborn)  # 前 N 次点「奇波对决中心」卡片画面不变（模拟没生效）
+        self.stubborn_clicks = int(stubborn_clicks)  # 前 N 次点击画面不变（测点后没进下一页→重识别再点）
         self.mvp_clicks = 0
         self._stop = False
         self.clicks = []
@@ -436,6 +437,9 @@ class CommissionCtx:
         self.clicks.append((int(x), int(y)))
         if self.dead:
             return
+        if self.stubborn_clicks > 0:
+            self.stubborn_clicks -= 1
+            return                      # 合法点击但画面没变（重试）
         s = self.state
         ok = False
         if s == "menu" and _near(x, y, 1662, 866):
@@ -526,6 +530,7 @@ class CommissionCtx:
             ("pvp_team", "pvp_start_match"): (971, 1041),
             ("pvp_battle", "pvp_pause"): (1865, 45),
             ("pvp_abandon_dialog", "pvp_abandon_btn"): (1253, 674),
+            ("pvp_defeat", "pvp_exit_btn"): (799, 821),
         }
         if name == "commission_difficulty_2" and s == "crisis":
             return FakeMatch(name, 90, 268, 0.95)
@@ -1467,24 +1472,153 @@ check("点「返回」第 1 次没生效 → 重新识别再点「返回」(共 
       and _has_log(ctx, "warn", "仍在最终结算页/没看到下一画面（第1/3次）"),
       f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
 
-# 单个结算页标记 = 最终结算页（不是普通锚点）：都要点右下角「返回」、确认进委托页才通过
+# 最终结算页不能靠固定 SS/900pt：等级 3S/S/A/B/C/D 任一 + pt 数值每次不同（750pt/1200pt/…）
+# 专属组合：右下「返回」按钮 或 (pt 通配/TIME + 完成委托/秒内完成挑战)；MVP 页也有的「战斗统计」不算
 _ret_item = FakeText("返回", (1657, 925, 52, 35), 0.72)
-for _label, _items in (
-        ("900pt 分数", [FakeText("900pt", (1379, 125, 127, 57), 0.82)]),
-        ("完成委托", [FakeText("+完成委托", (1227, 255, 119, 29), 0.85)]),
-        ("完成挑战", [FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0)]),
-        ("被阻截的路线", [FakeText("被阻截的路线难度I", (1388, 201, 163, 23), 0.94)]),
-        ("战斗统计", [FakeText("战斗统计", (1733, 143, 70, 22), 0.99)]),
-        ("SS", [FakeText("SS", (1379, 105, 80, 40), 0.8)])):
+for _grade, _score in (("3S", "750pt"), ("S", "1200pt"), ("A", "1080pt"),
+                       ("B", "600pt"), ("C", "450pt"), ("D", "300pt"), ("SS", "9o0pt")):
+    _items = [FakeText(_grade, (1820, 60, 40, 40), 0.9),
+              FakeText(_score, (1379, 125, 127, 57), 0.82),
+              FakeText("+完成委托", (1227, 255, 119, 29), 0.85),
+              FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0),
+              FakeText("战斗统计", (1733, 143, 70, 22), 0.99),
+              _ret_item]
     ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank},
-                       {"ocr": list(_items) + [_ret_item], "image": _blank},
+                       {"ocr": _items, "image": _blank},
                        {"ocr": _commission_items, "image": _blank}])
     ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
                                 )._wait_stats_and_return(ctx)
-    check(f"最终结算页标记「{_label}」→ 不直接当锚点：点右下「返回」→ 委托页确认才通过",
+    check(f"最终结算页（等级 {_grade} / {_score}）：点右下「返回」(1683,942) → 委托页确认才通过",
           ok is True and ctx.clicks == [(480, 270), (1683, 942)]
           and _has_log(ctx, "info", "最终结算页"),
           f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
+
+_task_f = CommissionActivityTask(dict(FAST_CFG))
+
+
+def _final_check(items):
+    c = CommissionCtx(state="result", mvp_ocr=("AP", (1382, 309, 250, 87), 0.73))
+    c.read_text = (lambda region, min_conf=0.4, _items=list(items): (
+        list(_items) if tuple(region) == ca.MVP_SCAN_REGION else []))
+    return _task_f._is_final_settlement(c)
+
+
+check("_mvp_text_box：OCR 读成 AP 也认出 MVP（212325 帧：AP + 战斗统计）",
+      CommissionActivityTask(FAST_CFG)._mvp_text_box(
+          CommissionCtx(state="result", mvp_ocr=("AP", (1382, 309, 250, 87), 0.73))
+      ) == (1382, 309, 250, 87))
+check("MVP 页（OCR 读成 AP + 战斗统计 + 等级字 S）不算最终结算页",
+      _final_check([FakeText("AP", (1382, 309, 250, 87), 0.73),
+                    FakeText("战斗统计", (1725, 142, 80, 28), 0.99),
+                    FakeText("S", (1820, 60, 40, 40), 0.9)]) is False)
+check("只有「战斗统计」/等级 3S/S/A/B/C/D → 不算最终结算页",
+      all(_final_check([FakeText("战斗统计", (1725, 142, 80, 28), 0.99),
+                        FakeText(_g, (1820, 60, 40, 40), 0.9)]) is False
+          for _g in ("3S", "S", "A", "B", "C", "D")))
+check("只有 pt 分数（750pt）+ 战斗统计（没有完成委托/秒内完成挑战、没有返回）→ 不算最终结算页",
+      _final_check([FakeText("750pt", (1379, 125, 127, 57), 0.82),
+                    FakeText("战斗统计", (1725, 142, 80, 28), 0.99)]) is False)
+check("只有 完成委托/秒内完成挑战（没有 pt/TIME/返回）→ 不算最终结算页",
+      _final_check([FakeText("+完成委托", (1227, 255, 119, 29), 0.85),
+                    FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0)]) is False)
+check("pt（750pt/1200pt/9o0pt）+ 完成委托 或 秒内完成挑战（无返回）→ 最终结算页",
+      all(_final_check([FakeText(_s, (1379, 125, 127, 57), 0.82),
+                        FakeText("+完成委托", (1227, 255, 119, 29), 0.85)]) is True
+          for _s in ("750pt", "1200pt", "9o0pt"))
+      and _final_check([FakeText("1080pt", (1379, 125, 127, 57), 0.82),
+                        FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0)]) is True)
+check("TIME + 完成委托（无 pt、无返回）→ 最终结算页",
+      _final_check([FakeText("TIME 00:01:12", (1436, 97, 106, 23), 0.9),
+                    FakeText("+完成委托", (1227, 255, 119, 29), 0.85)]) is True)
+
+
+class _MvpLeakCtx:
+    """脚本化全屏 OCR：MVP 页单帧漏读一次 MVP（只剩 战斗统计）→ 不能切最终结算页/锚点分支。"""
+
+    def __init__(self):
+        self.log = FakeLog()
+        self.input = FakeInput(self)
+        self.template_dir = EMPTY_TPL
+        self.ocr = SimpleNamespace(available=True, is_real=True)
+        self.sleeps = []
+        self.clicks = []
+        self._img = np.zeros((540, 960, 3), dtype=np.uint8)
+        _mvp = [FakeText("AIP", (1382, 309, 247, 87), 0.55),
+                FakeText("战斗统计", (1725, 142, 80, 28), 0.99)]
+        _leak = [FakeText("战斗统计", (1725, 142, 80, 28), 0.99)]
+        _final = [FakeText("A", (1820, 60, 40, 40), 0.9),
+                  FakeText("750pt", (1379, 125, 127, 57), 0.82),
+                  FakeText("+完成委托", (1227, 255, 119, 29), 0.85),
+                  FakeText("360秒内完成挑战", (1229, 302, 184, 24), 1.0),
+                  FakeText("战斗统计", (1725, 142, 80, 28), 0.99),
+                  FakeText("返回", (1657, 925, 52, 35), 0.72)]
+        _comm = [FakeText("地区委托", (785, 1036, 100, 30), 0.95)]
+        self._script = [_mvp, _mvp, _mvp, _leak, _mvp, _mvp,
+                        _final, _final, _final, _comm, _comm, _comm]
+        self._pos = -1
+        self._items = _mvp
+
+    def read_text(self, region, min_conf=0.4):
+        r = tuple(region)
+        if r == tuple(ca.MVP_SCAN_REGION):
+            if self._pos < len(self._script) - 1:
+                self._pos += 1
+            self._items = self._script[self._pos]
+        rx, ry, rw, rh = [int(v) for v in r]
+        out = []
+        for it in self._items:
+            if getattr(it, "confidence", 1.0) < min_conf:
+                continue
+            x, y, w, h = it.box[:4]
+            cx, cy = x + w // 2, y + h // 2
+            if rx <= cx <= rx + rw and ry <= cy <= ry + rh:
+                out.append(it)
+        return out
+
+    def has(self, name, **kw):
+        return False
+
+    def find(self, name, **kw):
+        return None
+
+    def find_on(self, frame, name, **kw):
+        return None
+
+    def wait(self, name, **kw):
+        return None
+
+    def grab_or_none(self):
+        return SimpleNamespace(image=self._img)
+
+    def frame(self, force=False):
+        return SimpleNamespace(image=self._img)
+
+    def sleep(self, seconds):
+        self.sleeps.append(round(float(seconds), 6))
+
+    def invalidate(self):
+        pass
+
+    def should_stop(self):
+        return False
+
+    def snapshot(self, tag="snap"):
+        return tag
+
+    def click(self, x, y, button="left", jitter=True):
+        self.clicks.append((int(x), int(y)))
+
+
+ctx = _MvpLeakCtx()
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
+                            )._wait_stats_and_return(ctx)
+check("MVP 页单帧漏读 MVP（只剩 战斗统计）→ 不切最终结算页/锚点分支、继续点人物；第 2 次点后连续 2 帧没 MVP 才走最终结算页点返回",
+      ok is True and ctx.clicks == [(480, 270), (480, 270), (1683, 942)]
+      and any("OCR 仍见 MVP，稍后再点" in t for _, t in ctx.log.lines)
+      and any("连续第1/2次 OCR 没读到 MVP" in t for _, t in ctx.log.lines)
+      and sum(1 for _, t in ctx.log.lines if "已离开 MVP → 最终结算页" in t) == 1
+      and not any("没找到" in t and "返回" in t for _, t in ctx.log.lines),
+      f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-6:]}")
 
 # 201500 快照回归：20:14 实机 9o0pt/SS/完成委托/360、270 秒内完成挑战/被阻截的路线/战斗统计
 # → 不能判「已离开 MVP 结算页」直接 ESC×5；要认出最终结算页 → 点右下「返回」(1683,942) → 委托页
@@ -1818,6 +1952,117 @@ ok = CommissionActivityTask(dict(FAST_CFG))._pvp_center_env(ctx)
 check("OCR 读到「奇波对决中心」→ 点文字框中心 (1352,282) 进入奇波对决中心",
       ok is True and ctx.state == "pvp_center" and ctx.clicks == [(1352, 282)],
       f"ok={ok} state={ctx.state} clicks={ctx.clicks}")
+
+print()
+print("commission_activity：PvP 截图点击——点后抓新帧确认；没进下一页重新识别再点（≤3 次）")
+
+
+def _pvp_running_ctx(cls=CommissionCtx, state="pvp_center", **kw):
+    return cls(state=state, **kw)
+
+
+# ① 多人对决 tab：第 1 次点了没反应（画面没变）→ 重新识别再点（第 2 次进入）→ 后续走到回大世界
+ctx = CommissionCtx(state="pvp_center", stubborn_clicks=1)
+ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._run_pvp(ctx)
+check("PvP「多人对决 tab」第 1 次点了没反应 → 重新识别再点（第 2 次进入）→ 后续走到回大世界",
+      ok is True and ctx.state == "world" and len(ctx.clicks) >= 2
+      and ctx.clicks[0] == ctx.clicks[1] == (1610, 188)
+      and any("点「多人对决 tab」后没进下一页" in t and "第1/3次" in t for _, t in ctx.log.lines)
+      and any("多人对决 tab：进入下一页（第2次点击）" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# ② 练习赛：第 1 次没反应 → 重新识别再点
+ctx = CommissionCtx(state="pvp_multi", stubborn_clicks=1)
+ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._run_pvp(ctx)
+check("PvP「练习赛」第 1 次点了没反应 → 重新识别再点（第 2 次进入）→ 后续走到回大世界",
+      ok is True and ctx.state == "world" and len(ctx.clicks) >= 2
+      and ctx.clicks[0] == ctx.clicks[1] == (1738, 840)
+      and any("点「练习赛」后没进下一页" in t and "第1/3次" in t for _, t in ctx.log.lines)
+      and any("练习赛：进入下一页（第2次点击）" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+
+class _PvpFromTeamCtx(CommissionCtx):
+    """从队伍页开始测「开始匹配」：前面 多人对决/练习赛 的页面检查按已通过处理。"""
+
+    def read_text(self, region, min_conf=0.4):
+        if self.state == "pvp_team" and tuple(region) == ca.PVP_DUEL_REGION:
+            return [FakeText("练习赛", (1684, 820, 109, 41))]
+        return super().read_text(region, min_conf=min_conf)
+
+
+ctx = _PvpFromTeamCtx(state="pvp_team", stubborn_clicks=1)
+ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._run_pvp(ctx)
+check("PvP「开始匹配」第 1 次点了没反应 → 重新识别再点（第 2 次出现匹配成功/进对战）→ 回大世界",
+      ok is True and ctx.state == "world" and len(ctx.clicks) >= 2
+      and ctx.clicks[0] == ctx.clicks[1] == (964, 1049)
+      and any("点「开始匹配」后没进下一页" in t and "第1/3次" in t for _, t in ctx.log.lines)
+      and any("开始匹配：进入下一页（第2次点击）" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+
+class _PvpFromDefeatCtx(CommissionCtx):
+    """从退出挑战页开始测「退出挑战」：前面步骤的页面检查按已通过处理。"""
+
+    def read_text(self, region, min_conf=0.4):
+        r = tuple(region)
+        if self.state == "pvp_defeat" and r == ca.PVP_DUEL_REGION:
+            return [FakeText("练习赛", (1684, 820, 109, 41))]
+        if self.state == "pvp_defeat" and r == ca.PVP_TEAM_REGION:
+            return [FakeText("开始匹配", (917, 1038, 95, 22))]
+        return super().read_text(region, min_conf=min_conf)
+
+
+ctx = _PvpFromDefeatCtx(state="pvp_defeat", stubborn_clicks=1)
+ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._run_pvp(ctx)
+check("PvP「退出挑战」第 1 次点了没反应 → 重新识别再点（第 2 次回大世界）",
+      ok is True and ctx.state == "world" and len(ctx.clicks) >= 2
+      and ctx.clicks[0] == ctx.clicks[1] == (799, 821)
+      and any("点「退出挑战」后没进下一页" in t and "第1/3次" in t for _, t in ctx.log.lines)
+      and any("退出挑战：进入下一页（第2次点击）" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# ③ 点了 3 次都没反应 → 直接失败（不再干等 open_timeout）
+ctx = CommissionCtx(state="pvp_center", stubborn_clicks=99)
+ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._run_pvp(ctx)
+check("PvP「多人对决 tab」点了 3 次都没进下一页 → 立即失败（不干等 open_timeout）",
+      ok is False and ctx.clicks == [(1610, 188)] * 3
+      and sum(1 for _, t in ctx.log.lines if "点「多人对决 tab」后没进下一页" in t) == 3,
+      f"ok={ok} clicks={ctx.clicks}")
+
+
+class _PvpExitTplCtx(_PvpFromDefeatCtx):
+    def read_text(self, region, min_conf=0.4):
+        if self.state == "pvp_defeat" and tuple(region) == ca.PVP_EXIT_REGION:
+            return [FakeText("返回匹配界面", (1150, 805, 123, 35), 0.95)]
+        return super().read_text(region, min_conf=min_conf)
+
+
+ctx = _PvpExitTplCtx(state="pvp_defeat")
+ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._run_pvp(ctx)
+check("PvP 退出挑战：OCR 读不到「退出挑战」→ 模板 pvp_exit_btn 兜底点 (799,821) → 回大世界",
+      ok is True and ctx.state == "world" and (799, 821) in ctx.clicks
+      and any("pvp_exit_btn" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks}")
+
+_tpl = _cv2.imread(os.path.join(ROOT, "templates", "pvp_exit_btn.png"))
+if _tpl is not None:
+    _scores = {}
+    for _tag in ("f_90", "f_93", "f_84"):
+        _im = _cv2.imread(os.path.join(ROOT, "logs", "rec", "v4", _tag + ".png"))
+        if _im is None:
+            continue
+        _best = 0.0
+        for _sc in (0.95, 0.98, 1.0, 1.02, 1.05):
+            _t = _tpl if _sc == 1.0 else _cv2.resize(_tpl, None, fx=_sc, fy=_sc,
+                                                     interpolation=_cv2.INTER_AREA)
+            _r = _cv2.matchTemplate(_im, _t, _cv2.TM_CCOEFF_NORMED)
+            _, _mx, _, _ = _cv2.minMaxLoc(_r)
+            _best = max(_best, float(_mx))
+        _scores[_tag] = round(_best, 3)
+    check("pvp_exit_btn 模板：退出挑战页 f_90/f_93 命中（≥0.82），战斗页 f_84 不误命中",
+          _scores.get("f_90", 0) >= 0.9 and _scores.get("f_93", 0) >= 0.82
+          and _scores.get("f_84", 1) < 0.82, str(_scores))
 
 print("--------------------------------------------------------------")
 if fails == 0:
