@@ -1028,11 +1028,12 @@ check("home_base YAML：sell_orders 走 click_tab（点文字上方/旁边图标
       and int(_by_id["sell_orders"].action.get("max_clicks", 0)) == 3
       and _by_id["sell_orders"].retry == 0,
       str(_by_id["sell_orders"].action))
-check("home_base YAML：close_popup 弹窗稳定等待参数到位（出现≥0.8s、稳定帧≥2、点后保持≥1s）",
-      all(float((s.action or {}).get("min_age", 0)) >= 0.8
+check("home_base YAML：close_popup 参数到位（出现后等 1.0–1.5s 再点、点后 OCR 连续≥2 次确认、不靠整帧静止）",
+      all(1.0 <= float((s.action or {}).get("min_age", 0)) <= 1.5
           and float((s.action or {}).get("after_hold", 0)) >= 1.0
-          and int((s.action or {}).get("stable_need", 0)) >= 2
+          and int((s.action or {}).get("confirm_need", 0)) >= 2
           and float((s.action or {}).get("poll", 0)) >= 0.3
+          and "stable_diff" not in (s.action or {})
           for s in sample.steps if (s.action or {}).get("type") == "close_popup")
       and sum(1 for s in sample.steps if (s.action or {}).get("type") == "close_popup") >= 3,
       str([(s.id, s.action.get("min_age"), s.action.get("after_hold"))
@@ -1150,7 +1151,7 @@ check("frame_diff：点完画面没变化 → expect 不成立 → defer（不�
       res.verb is Verb.DEFER and ctx.clicks == [], f"{res.verb} {res.message}")
 
 
-print("\nflow：click_tab —— 点 OCR 文字框上方/旁边的图标（不点文字）；短窗口没变化就重识别再点")
+print("\nflow：click_tab —— 点 OCR 文字框上方/旁边的图标；点后再抓帧看目标还在不在（不用整帧像素差）")
 print("-" * 58)
 
 
@@ -1167,39 +1168,57 @@ ctx.ocr_items = [FakeText("订单看板", (80, 990, 40, 20), 0.98)]
 flow = flow_from_dict({
     "name": "t_click_tab_ok", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
     "steps": [{"id": "tab", "recognize": {"type": "ocr_text", "keywords": ["订单看板"]},
-               "action": {"type": "click_tab", "verify_region": [200, 60, 1620, 900],
-                          "min_changed": 0.2, "verify_timeout": 0.4, "verify_poll": 0.1,
+               "action": {"type": "click_tab", "verify_timeout": 0.4, "verify_poll": 0.1,
                           "max_clicks": 3}}],
 })
 
 
 def _tab_ok_hook(x, y):
     if (x, y) == (100, 950):
-        img = ctx.image.copy()
-        img[80:850, 250:1600] = (80, 160, 120)      # 模拟切到订单看板页
-        ctx.set_image(img)
+        ctx.ocr_items = []          # 点后切页：tab 文字「订单看板」消失
 
 
 ctx.click_hook = _tab_ok_hook
 res = run_flow(ctx, flow)
-check("click_tab：点的是文字上方图标中心 (100,950)，不是文字中心 (100,1000)；画面变化后确认成功",
+check("click_tab：点的是文字上方图标中心 (100,950)，不是文字中心 (100,1000)；点后目标消失即确认成功",
       res.verb is Verb.DONE and ctx.clicks == [(100, 950)]
-      and log_has(ctx, "tab 图标定位") and not log_has(ctx, "[未确认]"),
+      and log_has(ctx, "tab 图标定位") and log_has(ctx, "目标已消失")
+      and not log_has(ctx, "[未确认]"),
       f"{res.verb} {res.message} clicks={ctx.clicks}")
 
-# ② 点了图标画面不变 → 短窗口（≤2s）内重识别再点，最多 3 次后 defer（不干等 expect 超时）
+# ①b 画面一直在动（家园场景）但 OCR 目标消失 → 仍点并确认通过（不看整帧像素差）
+ctx = FakeFlowCtx(image=_tab_scene(icon=True))
+ctx.ocr_items = [FakeText("订单看板", (80, 990, 40, 20), 0.98)]
+_tt = {"tick": 0}
+
+
+def _tab_anim(_s):
+    _tt["tick"] += 1
+    img = _tab_scene(icon=True)
+    img[200:600, 300:1500] = (30 + 35 * (_tt["tick"] % 6), 80, 90)   # 画面一直在动
+    ctx.set_image(img)
+
+
+ctx.on_sleep = _tab_anim
+ctx.click_hook = _tab_ok_hook
+res = run_flow(ctx, flow)
+check("click_tab：画面一直在动但 OCR 目标消失 → 仍点图标并确认通过（不要求整帧静止）",
+      res.verb is Verb.DONE and ctx.clicks == [(100, 950)]
+      and log_has(ctx, "目标已消失"),
+      f"{res.verb} {res.message} clicks={ctx.clicks}")
+
+# ② 点了图标目标还在 → 短窗口（≤2s）内重识别再点，最多 3 次后 defer（不干等 expect 超时）
 ctx = FakeFlowCtx(image=_tab_scene(icon=True))
 ctx.ocr_items = [FakeText("订单看板", (80, 990, 40, 20), 0.98)]
 flow = flow_from_dict({
     "name": "t_click_tab_nochange", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
     "steps": [{"id": "tab", "recognize": {"type": "ocr_text", "keywords": ["订单看板"]},
-               "action": {"type": "click_tab", "verify_region": [200, 60, 1620, 900],
-                          "min_changed": 0.2, "verify_timeout": 0.4, "verify_poll": 0.1,
+               "action": {"type": "click_tab", "verify_timeout": 0.4, "verify_poll": 0.1,
                           "max_clicks": 3},
                "expect": {"type": "template", "name": "next_page"}}],
 })
 res = run_flow(ctx, flow)
-check("click_tab：画面没变 → 最多 3 次点图标（每次都重识别），短窗口后立刻 defer、不干等 expect",
+check("click_tab：目标还在 → 最多 3 次点图标（每次都重识别），短窗口后立刻 defer、不干等 expect",
       res.verb is Verb.DEFER and ctx.clicks == [(100, 950)] * 3
       and sum(ctx.sleeps) <= 3.0 and "3 次" in res.message,
       f"{res.verb} {res.message} clicks={ctx.clicks} sleeps={ctx.sleeps}")
@@ -1213,29 +1232,29 @@ check("click_tab：文字框上方没有图标 → 不点文字（clicks 为空�
       f"{res.verb} {res.message} clicks={ctx.clicks}")
 
 
-print("\nflow：close_popup 弹窗稳定等待（开启动画中不点 X；稳定后点；点后稳定且回上一页才继续）")
+
+print("\nflow：close_popup 弹窗等待（等 1.2s 再点 X；点后 OCR 连续确认回上一页；不要求整帧静止）")
 print("-" * 58)
 
 ctx = FakeFlowCtx(image=make_scene(close_x=True, brights=(), envelope=False))
 ctx.ocr_items = [FakeText("收获物品", (940, 330, 120, 30), 0.95)]
-_state = {"anim": 5, "clicks_during_anim": 0}
+_state = {"tick": 0, "sleeps_at_click": None}
 
 
 def _anim_sleep(_s):
-    if _state["anim"] > 0:
-        _state["anim"] -= 1
-        img = make_scene(close_x=True, brights=(), envelope=False)
-        img[200:520, 400:1300] = (30 + 35 * (_state["anim"] + 1), 80, 90)   # 动画帧每次不同
-        ctx.set_image(img)
+    # 画面一直在动（模拟家园场景/弹窗粒子）：不要求整帧静止，只看 OCR 锚点
+    _state["tick"] += 1
+    img = make_scene(close_x=True, brights=(), envelope=False)
+    img[200:520, 400:1300] = (30 + 35 * (_state["tick"] % 6), 80, 90)
+    ctx.set_image(img)
 
 
 ctx.on_sleep = _anim_sleep
 
 
 def _popup_click_hook(x, y):
-    if _state["anim"] > 0:
-        _state["clicks_during_anim"] += 1
     if (x, y) == CLOSE_X_POS:
+        _state["sleeps_at_click"] = round(sum(ctx.sleeps), 3)   # 点前等了多久
         # 点 X 后弹窗关闭 → 回到家园中枢
         ctx.ocr_items = [FakeText("家园中枢", (41, 20, 160, 45), 0.95)]
         ctx.set_image(make_scene(close_x=False, brights=(), envelope=False))
@@ -1247,8 +1266,8 @@ popup_flow = flow_from_dict({
     "defaults": {"timeout": 0.3, "poll_interval": 0.01},
     "steps": [
         {"id": "popup", "recognize": {"type": "ocr_text", "keywords": ["收获物品"]},
-         "action": {"type": "close_popup", "min_age": 0.8, "after_hold": 1.0, "poll": 0.1,
-                    "stable_diff": 0.015, "stable_need": 2, "wait_timeout": 3.0,
+         "action": {"type": "close_popup", "min_age": 0.8, "after_hold": 1.0,
+                    "confirm_need": 2, "poll": 0.1, "wait_timeout": 3.0,
                     "confirm_timeout": 3.0},
          "expect": {"type": "ocr_text", "keywords": ["家园中枢"]}},
         {"id": "next", "recognize": {"type": "ocr_text", "keywords": ["家园中枢"]},
@@ -1266,18 +1285,20 @@ def _log_i(needle):
     return 10 ** 9
 
 
-check("弹窗开启动画期间（画面还在变）不点 X；连续稳定后才点形状 find_close_x (1500,280)",
-      res.verb is Verb.DONE and _state["clicks_during_anim"] == 0
-      and ctx.clicks and ctx.clicks[0] == CLOSE_X_POS
-      and _log_i("等弹窗稳定") < _log_i("[流] 关闭弹窗：形状 find_close_x"),
-      f"{res.verb} {res.message} clicks={ctx.clicks} during={_state['clicks_during_anim']}")
+check("画面一直动但 OCR 稳定：弹窗出现后等 ≥0.8s 再点 X（形状 find_close_x (1500,280)）",
+      res.verb is Verb.DONE and ctx.clicks and ctx.clicks[0] == CLOSE_X_POS
+      and _state["sleeps_at_click"] is not None
+      and 0.8 <= _state["sleeps_at_click"] <= 1.5
+      and _log_i("弹窗出现后先等") < _log_i("[流] 关闭弹窗：形状 find_close_x"),
+      f"{res.verb} {res.message} clicks={ctx.clicks} slept={_state['sleeps_at_click']}")
 
-check("点 X 后等画面稳定并确认回到家园中枢 ≥1s，之后才跑下一步（确认日志在 next 命中前）",
+check("点 X 后按 OCR 连续 2 次确认弹窗消失并看到家园中枢（不要求整帧静止），之后才跑下一步",
       len(ctx.clicks) == 2 and ctx.clicks[1] == (121, 42)
-      and _log_i("[确认] 点 X 后画面稳定并回到上一页") < _log_i("[流] 命中 next"),
+      and _log_i("[确认] 点 X 后连续") < _log_i("[流] 命中 next")
+      and not log_has(ctx, "warn", "没确认到弹窗消失"),
       f"clicks={ctx.clicks} logs={_texts[-8:]}")
 
-# 弹窗消失又出现 → 重置计时/重新等稳定再点；不在弹窗消失的那几帧点
+# 弹窗消失又出现 → 重置计时/重新等它出现再点；不在弹窗消失的那几帧点
 ctx = FakeFlowCtx(image=make_scene(close_x=True, brights=(), envelope=False))
 ctx.ocr_items = [FakeText("收获物品", (940, 330, 120, 30), 0.95)]
 _s2 = {"tick": 0, "clicked_present": None}
@@ -1303,10 +1324,10 @@ def _click2(x, y):
 
 ctx.click_hook = _click2
 res = run_flow(ctx, popup_flow)
-check("弹窗消失又出现 → 重新等稳定再点（日志有『弹窗消失 → 重新等它出现/稳定』，不在消失时点）",
+check("弹窗消失又出现 → 重新等它出现再点（日志有『弹窗消失 → 重新等它出现』，不在消失时点）",
       res.verb is Verb.DONE and ctx.clicks and ctx.clicks[0] == CLOSE_X_POS
       and _s2["clicked_present"] is True
-      and log_has(ctx, "弹窗消失 → 重新等它出现/稳定"),
+      and log_has(ctx, "弹窗消失 → 重新等它出现"),
       f"{res.verb} {res.message} clicks={ctx.clicks} present={_s2['clicked_present']}")
 
 

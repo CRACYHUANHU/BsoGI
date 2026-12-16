@@ -1003,28 +1003,6 @@ class FlowRunner:
             return self._do_call(ctx, step, act)
         return ActionOutcome(False, f"未知动作类型: {typ}")
 
-    @staticmethod
-    def _frame_image(frame: Any) -> Any:
-        return getattr(frame, "image", None) if frame is not None else None
-
-    @staticmethod
-    def _img_diff_ratio(a: Any, b: Any, pixel_delta: int = 25) -> float:
-        """两帧画面差异像素占比（0~1）；任一缺失返回 0，尺寸不同视为全变（1.0）。"""
-        if a is None or b is None:
-            return 0.0
-        try:
-            import numpy as _np
-            if a.shape[:2] != b.shape[:2]:
-                return 1.0
-            if getattr(a, "ndim", 2) == 2:
-                d = _np.abs(a.astype("int16") - b.astype("int16"))
-            else:
-                d = _np.abs(a[:, :, :3].astype("int16")
-                            - b[:, :, :3].astype("int16")).max(axis=2)
-            return float((d > int(pixel_delta)).mean())
-        except Exception:  # noqa: BLE001
-            return 0.0
-
     def _popup_present(self, ctx: Any, spec: Any, frame: Any) -> bool:
         """弹窗识别规格当前是否命中；spec 为空/always 时按「一直在」处理。"""
         if not isinstance(spec, Mapping) or str(spec.get("type") or "").strip().lower() == "always":
@@ -1075,13 +1053,15 @@ class FlowRunner:
 
     def _do_close_popup(self, ctx: Any, act: Mapping[str, Any],
                         step: Any = None) -> ActionOutcome:
-        """关弹窗（收获物品等）：弹窗稳定 ≥min_age 再点 X；点后等稳定并确认回上一页 ≥after_hold。
+        """关弹窗（收获物品等）：弹窗出现后等固定 1.0–1.5s 再点 X；点后按 OCR 锚点连续确认。
 
         弹窗刚出现/开启动画期间就点 X 会让游戏崩（Player.log：PageHomeReapRewards.OnCloseBtn
-        KeyNotFoundException: key '0'）——所以点击前必须「连续 stable_need 帧相邻差异 < stable_diff」
-        且弹窗已连续出现 ≥min_age（默认 1.0s）；点后同样等画面稳定 + step.expect 命中并保持
-        ≥after_hold（默认 1.0s）才返回；弹窗消失又出现会重置计时/重新等稳定（最多 max_closes 次）。
-        关闭入口仍是 模板 popup_close → 形状 find_close_x → OCR X，都不命中不点（不盲点）。
+        KeyNotFoundException: key '0'）——所以点击前先确认弹窗 OCR 已连续出现 ≥min_age（默认
+        1.2s，按 poll 计数，不要求整帧像素不再变化：家园场景/弹窗粒子一直动，整帧差永远超阈）。
+        点后不要求整帧静止：用 OCR 连续 confirm_need 次（默认 2，且保持 ≥after_hold 约 1s）
+        看不到弹窗文字且看到上一页锚点（step.expect）才返回；弹窗消失又出现 → 重新等稳定再点
+        （最多 max_closes 次）。关闭入口仍是 模板 popup_close → 形状 find_close_x → OCR X，
+        都不命中不点（不盲点）。
         """
         popup_spec = act.get("recognize")
         if popup_spec is None and step is not None:
@@ -1092,15 +1072,14 @@ class FlowRunner:
         has_popup_spec = (isinstance(popup_spec, Mapping)
                           and str(popup_spec.get("type") or "").strip().lower() != "always")
         poll = max(0.05, float(act.get("poll", 0.4) or 0.4))
-        stable_diff = float(act.get("stable_diff", 0.015))
-        stable_need = max(1, int(act.get("stable_need", 2) or 2))
-        min_age = max(0.0, float(act.get("min_age", 1.0)))
+        min_age = max(0.0, float(act.get("min_age", 1.2)))
         after_hold = max(0.0, float(act.get("after_hold", 1.0)))
+        confirm_need = max(1, int(act.get("confirm_need", 2) or 2))
         wait_timeout = max(poll, float(act.get("wait_timeout", 12.0)))
         confirm_timeout = max(poll, float(act.get("confirm_timeout", 10.0)))
         max_closes = max(1, int(act.get("max_closes", 2) or 2))
-        pre_need = max(stable_need + 1, int(math.ceil(min_age / poll)) + 1)
-        hold_need = max(1, int(math.ceil(after_hold / poll)))
+        pre_need = max(1, int(math.ceil(min_age / poll)) + 1)
+        hold_need = max(confirm_need, int(math.ceil(after_hold / poll)))
         pre_max = max(pre_need, int(math.ceil(wait_timeout / poll)))
         conf_max = max(hold_need, int(math.ceil(confirm_timeout / poll)))
         template_name = str(act.get("template") or "popup_close")
@@ -1112,12 +1091,10 @@ class FlowRunner:
             return self._popup_present(ctx, popup_spec, frame)
 
         for attempt in range(1, max_closes + 1):
-            # ── 1) 等弹窗出现并稳定（开启动画中不点 X）──────────────────
+            # ── 1) 等弹窗 OCR 连续出现 ≥min_age（不看整帧像素差：场景/粒子一直在动）──
             self._log(ctx, "info",
-                      "[流] 关闭弹窗：等弹窗稳定（出现≥%.1fs 且连续 %d 帧差异<%.1f%%）再点 X",
-                      min_age, stable_need, stable_diff * 100.0)
-            prev_img = None
-            stable = 0
+                      "[流] 关闭弹窗：弹窗出现后先等 %.1fs 再点 X（按 OCR 连续出现计数，不要求整帧静止）",
+                      min_age)
             seen = 0
             ready = False
             for _ in range(pre_max):
@@ -1126,32 +1103,21 @@ class FlowRunner:
                 frame = _fresh_frame(ctx)
                 if not _present(frame):
                     if seen > 0:
-                        self._log(ctx, "info", "[流] 弹窗消失 → 重新等它出现/稳定（第%d次）",
-                                  attempt)
-                    prev_img = None
-                    stable = 0
+                        self._log(ctx, "info", "[流] 弹窗消失 → 重新等它出现（第%d次）", attempt)
                     seen = 0
                     ctx.sleep(poll)
                     continue
-                img = self._frame_image(frame)
-                if prev_img is not None and img is not None \
-                        and self._img_diff_ratio(prev_img, img) < stable_diff:
-                    stable += 1
-                else:
-                    stable = 0
-                if img is not None:
-                    prev_img = img
                 seen += 1
-                if seen >= pre_need and stable >= stable_need:
+                if seen >= pre_need:
                     ready = True
                     break
                 ctx.sleep(poll)
             if not ready:
                 self._log(ctx, "warn",
-                          "[未确认] 弹窗没稳定下来（%.0fs 内未满足稳定条件），不点 X（避免动画中关闭崩溃）",
-                          wait_timeout)
-                return ActionOutcome(False, "弹窗未稳定（动画中/没出现），不点关闭 X")
-            # ── 2) 在稳定帧上找 X 并点击 ────────────────────────────────
+                          "[未确认] 弹窗没连续出现 %.1fs（%.0fs 内没满足），不点 X（避免动画中关闭崩溃）",
+                          min_age, wait_timeout)
+                return ActionOutcome(False, "弹窗未稳定出现，不点关闭 X")
+            # ── 2) 找 X 并点击 ──────────────────────────────────────────
             frame = _fresh_frame(ctx)
             x, y, target = self._locate_close_x(ctx, act, frame)
             if x is None or y is None:
@@ -1159,15 +1125,13 @@ class FlowRunner:
                           "[没找到] 弹窗关闭入口（模板 %s / 形状 close_x / OCR X 都没命中），不盲点",
                           template_name)
                 return ActionOutcome(False, "没找到弹窗关闭入口（模板/形状/OCR 都没确认到）")
-            self._log(ctx, "action", "[流] 关闭弹窗：%s（弹窗已稳定 ≥%.1fs）", target, min_age)
+            self._log(ctx, "action", "[流] 关闭弹窗：%s（弹窗已出现≥%.1fs）", target, min_age)
             try:
                 ctx.click(int(x), int(y))
             except Exception as e:  # noqa: BLE001
                 return ActionOutcome(False, f"点击弹窗关闭入口失败: {e}")
-            # ── 3) 点后等稳定 + 确认回到上一页 ≥ after_hold；弹窗又出现就重来 ──
-            prev_img = self._frame_image(frame)
-            stable = 0
-            hold = 0
+            # ── 3) 点后按 OCR 连续确认：看不到弹窗文字 + 看到上一页锚点（不要求整帧静止）──
+            ok_count = 0
             confirmed = False
             reopened = False
             for _ in range(conf_max):
@@ -1175,14 +1139,6 @@ class FlowRunner:
                     return ActionOutcome(False, "已取消")
                 ctx.sleep(poll)
                 frame = _fresh_frame(ctx)
-                img = self._frame_image(frame)
-                if prev_img is not None and img is not None \
-                        and self._img_diff_ratio(prev_img, img) < stable_diff:
-                    stable += 1
-                else:
-                    stable = 0
-                if img is not None:
-                    prev_img = img
                 if _present(frame, post_click=True):
                     reopened = True
                     break
@@ -1192,77 +1148,45 @@ class FlowRunner:
                         expect_ok = self._recognize(ctx, expect_spec, frame).ok
                     except Exception:  # noqa: BLE001
                         expect_ok = False
-                if stable >= stable_need and expect_ok:
-                    hold += 1
-                    if hold >= hold_need:
+                if expect_ok:
+                    ok_count += 1
+                    if ok_count >= hold_need:
                         confirmed = True
                         break
                 else:
-                    hold = 0
+                    ok_count = 0
             if confirmed:
                 self._log(ctx, "info",
-                          "[确认] 点 X 后画面稳定并回到上一页（保持≥%.1fs；弹窗已关）", after_hold)
+                          "[确认] 点 X 后连续 %d 次 OCR 确认弹窗消失并看到上一页锚点（保持≥%.1fs；"
+                          "未要求整帧静止）", ok_count, after_hold)
                 _safe_invalidate(ctx)
                 return ActionOutcome(True, f"关闭弹窗（{target}）")
             if reopened:
                 last_reason = "点 X 后弹窗还在/又出现"
                 self._log(ctx, "warn",
-                          "[未确认] 点 X 后弹窗还在/又出现 → 重新等稳定再关（第%d/%d次）",
+                          "[未确认] 点 X 后弹窗还在/又出现 → 重新等它出现再关（第%d/%d次）",
                           attempt, max_closes)
                 _safe_invalidate(ctx)
                 continue
-            last_reason = "点 X 后画面没稳定或没确认回到上一页"
+            last_reason = "点 X 后没确认到弹窗消失并回到上一页"
             self._log(ctx, "warn", "[未确认] %s（第%d/%d次）", last_reason, attempt, max_closes)
             _safe_invalidate(ctx)
             if not _present(_fresh_frame(ctx), post_click=True):
                 break       # 弹窗已关但 expect 没确认到：再点 X 无用，交给步骤重试/失败
         return ActionOutcome(False, last_reason or "弹窗没关掉")
 
-    @staticmethod
-    def _frame_changed_ratio(before: Any, after: Any, region=None,
-                             pixel_delta: int = 25) -> float:
-        """两帧画面变化像素占比（0~1）；region 为客户区坐标，图缺失/尺寸不符返回 0。"""
-        a = getattr(before, "image", None)
-        b = getattr(after, "image", None)
-        if a is None or b is None:
-            return 0.0
-        try:
-            import numpy as _np
-            ox, oy = getattr(before, "offset", (0, 0)) or (0, 0)
-            if region is not None:
-                rx, ry, rw, rh = [int(v) for v in region]
-                x0, y0 = rx - int(ox), ry - int(oy)
-                x1, y1 = x0 + rw, y0 + rh
-                if x0 < 0 or y0 < 0:
-                    return 0.0
-                a = a[y0:y1, x0:x1, :3]
-                b = b[y0:y1, x0:x1, :3]
-            else:
-                a = a[:, :, :3]
-                b = b[:, :, :3]
-            if a.size == 0 or b.size == 0 or a.shape != b.shape:
-                return 0.0
-            d = _np.abs(a.astype("int16") - b.astype("int16")).max(axis=2)
-            return float((d > int(pixel_delta)).mean())
-        except Exception:  # noqa: BLE001
-            return 0.0
-
     def _do_click_tab(self, ctx: Any, step: Any, act: Mapping[str, Any],
                       hit: Hit) -> ActionOutcome:
-        """点带文字的图标 tab：OCR 文字框 → 图标中心（不点文字），短窗口没变化就重识别再点。
+        """点带文字的图标 tab：OCR 文字框 → 图标中心（不点文字）；点后再抓帧看目标还在不在。
 
-        - 图标位置由 ``shapes.find_tab_icon`` 在文字框上方/旁边定位（形状/颜色）；
+        - 图标位置由 `shapes.find_tab_icon` 在文字框上方/旁边定位（形状/颜色）；
           识别结果若是模板/形状（整个 tab 块），取其下沿当文字带再找图标；都没找到不点文字。
-        - 点后 ≤``verify_timeout``（默认/上限 2s）抓几帧和点前画面比变化；画面没变立即
-          重新识别文字框+图标再点，最多 ``max_clicks``（默认 3）次；仍没变直接失败，
-          不干等 expect 的 25–40s 超时。
+        - 点后短窗口（≤verify_timeout 默认 2s，每 0.4s 抓新帧）重新识别目标：目标（tab 文字/
+          模板）消失 = 切页成功；还在 = 重新识别文字框+图标再点，最多 max_clicks（默认 3）次；
+          不用整帧像素差。
         """
         max_clicks = max(1, int(act.get("max_clicks", 3) or 3))
         verify_timeout = min(2.0, max(0.2, float(act.get("verify_timeout", 2.0))))
-        min_changed = float(act.get("min_changed", 0.2))
-        verify_region = act.get("verify_region")
-        if verify_region is not None:
-            verify_region = tuple(int(v) for v in verify_region)
         poll = max(0.05, float(act.get("verify_poll", 0.4)))
         grabs = max(1, int(round(verify_timeout / poll)))
         button = str(act.get("button") or "left")
@@ -1302,7 +1226,6 @@ class FlowRunner:
                 self._log(ctx, "warn", "[没找到] %s（第%d/%d次）", last_err, click_no, max_clicks)
                 continue
             x, y = point
-            pre = frame
             self._log(ctx, "action", "[流] 点击 tab 图标 (%d,%d)（第%d/%d次，不点文字中心）",
                       x, y, click_no, max_clicks)
             try:
@@ -1314,8 +1237,8 @@ class FlowRunner:
                     return ActionOutcome(False, f"点击 tab 图标失败: {e}")
             except Exception as e:  # noqa: BLE001
                 return ActionOutcome(False, f"点击 tab 图标失败: {e}")
-            changed_ratio = 0.0
-            changed = False
+            # 点后再抓帧：目标（tab 文字/模板）消失 = 切页成功；还在 = 重识别再点
+            still = True
             for _ in range(grabs):
                 try:
                     ctx.sleep(poll)
@@ -1323,22 +1246,24 @@ class FlowRunner:
                     pass
                 _safe_invalidate(ctx)
                 post = _fresh_frame(ctx)
-                changed_ratio = max(
-                    changed_ratio,
-                    self._frame_changed_ratio(pre, post, verify_region))
-                if changed_ratio >= min_changed:
-                    changed = True
+                if rec_spec is None:
+                    still = False
                     break
-            if changed:
-                self._log(ctx, "info", "[确认] 点 tab 图标 (%d,%d) → 画面变化 %.1f%%（≥%.0f%%）",
-                          x, y, changed_ratio * 100.0, min_changed * 100.0)
+                try:
+                    still = self._recognize(ctx, rec_spec, post).ok
+                except Exception:  # noqa: BLE001
+                    still = False
+                if not still:
+                    break
+            if not still:
+                self._log(ctx, "info",
+                          "[确认] 点 tab 图标 (%d,%d) → 目标已消失（切页成功，不靠整帧像素差）", x, y)
                 _safe_invalidate(ctx)
-                return ActionOutcome(True, f"点击 tab 图标 ({x},{y})，画面变化 {changed_ratio:.0%}")
-            last_err = (f"点 tab 图标 ({x},{y}) 后 {verify_timeout:.1f}s 内画面没变"
-                        f"（变化 {changed_ratio:.1%}）")
+                return ActionOutcome(True, f"点击 tab 图标 ({x},{y})，目标已消失")
+            last_err = f"点 tab 图标 ({x},{y}) 后 {verify_timeout:.1f}s 内目标还在"
             self._log(ctx, "warn", "[未确认] %s，重新识别图标再点（第%d/%d次）",
                       last_err, click_no, max_clicks)
-        return ActionOutcome(False, f"tab 图标点了 {max_clicks} 次仍没切页：{last_err}")
+        return ActionOutcome(False, f"tab 图标点了 {max_clicks} 次目标仍在：{last_err}")
 
     def _do_click(self, ctx: Any, act: Mapping[str, Any], hit: Hit) -> ActionOutcome:
         center: Optional[tuple[int, int]] = None

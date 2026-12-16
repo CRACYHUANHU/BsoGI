@@ -77,10 +77,9 @@ steps:
       kind: close_x
   action:
     type: close_popup
-    min_age: 1.0
+    min_age: 1.2
     after_hold: 1.0
-    stable_diff: 0.015
-    stable_need: 2
+    confirm_need: 2
     poll: 0.4
   expect:
     type: any
@@ -166,10 +165,9 @@ steps:
       kind: close_x
   action:
     type: close_popup
-    min_age: 1.0
+    min_age: 1.2
     after_hold: 1.0
-    stable_diff: 0.015
-    stable_need: 2
+    confirm_need: 2
     poll: 0.4
   expect:
     type: any
@@ -244,20 +242,25 @@ steps:
     - type: template
       name: sell_page_orders
       threshold: 0.82
+      region:
+      - 0
+      - 900
+      - 320
+      - 180
     - type: ocr_text
       keywords:
       - 订单看板
       - 订单看
       min_conf: 0.3
+      region:
+      - 0
+      - 980
+      - 320
+      - 100
   action:
     type: click_tab
-    verify_region:
-    - 200
-    - 60
-    - 1620
-    - 900
-    min_changed: 0.2
     verify_timeout: 2.0
+    verify_poll: 0.4
     max_clicks: 3
   expect:
     type: any
@@ -389,10 +392,9 @@ steps:
       kind: close_x
   action:
     type: close_popup
-    min_age: 1.0
+    min_age: 1.2
     after_hold: 1.0
-    stable_diff: 0.015
-    stable_need: 2
+    confirm_need: 2
     poll: 0.4
   expect:
     type: any

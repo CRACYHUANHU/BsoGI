@@ -646,7 +646,7 @@ class CommissionCtx:
 FAST_CFG = {
     "open_timeout": 0.8, "battle_timeout": 2.0, "return_timeout": 1.5,
     "poll_interval": 0.02, "click_delay": 0.01, "auto_wait": 0.01,
-    "mvp_confirm_wait": 0.1, "mvp_max_clicks": 4,
+    "mvp_click_delay": 0.05, "mvp_confirm_need": 2, "mvp_max_clicks": 4,
     "match_timeout": 1.0, "pvp_enter_timeout": 1.0,
     "pvp_abandon_timeout": 1.0, "pvp_end_timeout": 1.0, "world_timeout": 1.0,
     "giveup_timeout": 1.0, "giveup_grace": 0.1,
@@ -1128,7 +1128,7 @@ check("OCR 把 MVP 读成 TOVTP（旧结算页位置 (373,359,86,34)）→ 仍�
       f"verb={res.verb} mvp={ctx.mvp_clicks} clicks={ctx.clicks} bad={ctx.bad_clicks}")
 
 ctx = CommissionCtx(state="hub", auto_on=True, mvp_stubborn=99)
-res = CommissionActivityTask(dict(FAST_CFG, mvp_max_clicks=2, mvp_confirm_wait=0.05,
+res = CommissionActivityTask(dict(FAST_CFG, mvp_max_clicks=2, mvp_click_delay=0.05,
                                   return_timeout=0.6, poll_interval=0.05)).run(ctx)
 check("始终没变化 → 最多点 mvp_max_clicks=2 次，不点战斗统计，最终 defer 写明结算页",
       res.verb == Verb.DEFER and ctx.mvp_clicks == 2 and ctx.stats_clicks == 0
@@ -1195,10 +1195,13 @@ class MvpFrameCtx:
     def grab_or_none(self):
         self.grab_calls += 1
         base = self._img().copy()
-        if self.anim_left > 0:
-            self.anim_left -= 1
+        step = self.steps[self.idx]
+        if step.get("anim_forever") or self.anim_left > 0:
+            if self.anim_left > 0:
+                self.anim_left -= 1
             self._tick += 1
-            base[100:500, 500:1400] = (20 + (self._tick * 37) % 200, 40, 80)  # 动画帧每次不同
+            # 动画帧每次不同（模拟 MVP 页常驻动画/粒子：整帧像素差永远很大）
+            base[100:500, 500:1400] = (20 + (self._tick * 37) % 200, 40, 80)
         return SimpleNamespace(image=base, offset=(0, 0))
 
     def frame(self, force=False):
@@ -1262,26 +1265,28 @@ _mvp_items = [FakeText("ATP", (1380, 307, 251, 93), 0.61),
               FakeText("战斗统计", (1730, 137, 76, 35), 1.0)]
 _hub_items = [FakeText("委托", (45, 25, 100, 40), 0.95)]      # 委托页锚点
 
-# ① 画面还在动（加载动画）时不能点；稳定后才点；点后等稳定再判断 → 委托页稳定即通过
-ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim": 3},
-                   {"ocr": _hub_items, "image": _blank, "anim": 2}])
-ok = CommissionActivityTask(dict(FAST_CFG, mvp_confirm_wait=0.8, return_timeout=3.0)
+# ① 画面一直动（常驻动画/粒子）但 OCR 稳定：不等整帧静止 → MVP 出现后等固定时间就点；
+#    点后连续 2 次 OCR 无 MVP + 委托页锚点即通过
+ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim_forever": True},
+                   {"ocr": _hub_items, "image": _blank, "anim_forever": True}])
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
                             )._wait_stats_and_return(ctx)
-check("动画中不点：连续稳定后才点 MVP 下方空白 (1505,480)；点后等稳定 → 委托页稳定即通过",
-      ok is True and ctx.clicks == [(1505, 480)] and ctx.clicked_during_anim is False
-      and _has_log(ctx, "info", "[复核] 第1/4次"),
-      f"ok={ok} clicks={ctx.clicks} during_anim={ctx.clicked_during_anim} "
-      f"logs={[t for _, t in ctx.log.lines][-3:]}")
+check("画面一直动但 OCR 稳定：MVP 出现后等固定时间就点 (1505,480)；委托页连续 2 次 OCR 确认即通过",
+      ok is True and ctx.clicks == [(1505, 480)]
+      and _has_log(ctx, "info", "[复核] 第1/4次")
+      and _has_log(ctx, "info", "连续 2 次 OCR 无 MVP")
+      and not _has_log(ctx, "warn", "还在动") and not _has_log(ctx, "warn", "未稳定"),
+      f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-3:]}")
 
-# ② 点后画面变（动画）但 MVP 又回来 → 仍要继续点第 2 次；委托页稳定后才通过
+# ② 点后 MVP 又回来 → 仍要继续点第 2 次；委托页连续 2 次 OCR 确认后才通过
 ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim": 0},
                    {"ocr": _mvp_items, "image": _blank, "anim": 3},
                    {"ocr": _hub_items, "image": _blank, "anim": 2}])
-ok = CommissionActivityTask(dict(FAST_CFG, mvp_confirm_wait=0.8, return_timeout=3.0)
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=3.0)
                             )._wait_stats_and_return(ctx)
-check("点后动画/一帧没 MVP 但 MVP 又回来 → 仍继续点第 2 次；委托页连续稳定后才通过、没点战斗统计",
+check("点后动画/一帧没 MVP 但 MVP 又回来 → 仍继续点第 2 次；委托页连续 2 次 OCR 确认后才通过、没点战斗统计",
       ok is True and ctx.clicks == [(1505, 480), (1505, 480)]
-      and ctx.clicked_during_anim is False and (1772, 157) not in ctx.clicks
+      and (1772, 157) not in ctx.clicks
       and _has_log(ctx, "info", "[复核] 第2/4次"),
       f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
 
@@ -1289,23 +1294,28 @@ check("点后动画/一帧没 MVP 但 MVP 又回来 → 仍继续点第 2 次；
 ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim": 0},
                    {"ocr": [FakeText("其他界面", (500, 500, 100, 30), 0.9)],
                     "image": _blank, "anim": 0}])
-ok = CommissionActivityTask(dict(FAST_CFG, mvp_confirm_wait=0.4, return_timeout=0.6,
+ok = CommissionActivityTask(dict(FAST_CFG, mvp_click_delay=0.05, return_timeout=0.6,
                                  poll_interval=0.05, mvp_max_clicks=1)
                             )._wait_stats_and_return(ctx)
 check("一帧没有 MVP、也没出现委托/大世界/家园锚点 → 不算离开（返回 False、不 ESC）",
       ok is False and ctx.clicks == [(1505, 480)] and ctx.input.presses == [],
       f"ok={ok} clicks={ctx.clicks} presses={ctx.input.presses}")
 
-# ④ MVP 一直在 → 默认最多点 4 次（每次点击/画面变化都有日志），不 ESC、不点战斗统计
+# ④ MVP 一直在 → 默认最多点 4 次（每次点击/复核都有日志），不 ESC、不点战斗统计
 ctx = MvpFrameCtx([{"ocr": _mvp_items, "image": _blank, "anim": 0} for _ in range(6)])
 ok = CommissionActivityTask(dict(FAST_CFG, return_timeout=0.5, poll_interval=0.05,
-                                 mvp_confirm_wait=0.1)
+                                 mvp_click_delay=0.05)
                             )._wait_stats_and_return(ctx)
 check("MVP 一直在 → 默认最多 4 次点空白（每次 [复核] 日志），之后只等待不按 ESC、不点战斗统计",
       ok is False and len(ctx.clicks) == 4 and all(c == (1505, 480) for c in ctx.clicks)
       and (1772, 157) not in ctx.clicks and ctx.input.presses == []
       and _has_log(ctx, "info", "[复核] 第1/4次") and _has_log(ctx, "info", "[复核] 第4/4次"),
       f"ok={ok} clicks={ctx.clicks} presses={ctx.input.presses}")
+_task = CommissionActivityTask({})
+check("MVP 默认参数：出现后等 1.0–1.5s 再点（mvp_click_delay≈1.2s）、连续 2 次 OCR 确认、最多 4 次",
+      1.0 <= _task.mvp_click_delay <= 1.5 and _task.mvp_confirm_need == 2
+      and _task.mvp_max_clicks == 4,
+      f"delay={_task.mvp_click_delay} need={_task.mvp_confirm_need} max={_task.mvp_max_clicks}")
 
 print()
 print("commission_activity（合并）：对决回大世界后直接接 F5 活跃领取")
