@@ -1367,64 +1367,159 @@ class CommissionActivityTask(Task):
         return pick_text_box(items, ("退出挑战", "返回匹配界")) is not None
 
     def _pvp_abandon(self, ctx: TaskContext) -> bool:
-        """战斗中点暂停 →「放弃对决」→ 确认「放弃对决」（录屏 f_81→f_84）。"""
+        """战斗中点上角 ‖（pvp_pause）→「放弃对决」确认框 → 点「放弃对决」→（有二次确认再点）→ 退出页。
+
+        用户实拍（logs/real/pvp_abandon_dialog_user.png）：‖ 点下去直接弹「放弃对决」确认框
+        （标题 放弃对决 / 正文「是否放弃对决?」/ 左 取消 右 放弃对决 / 右上 X）；不是暂停菜单。
+        固定区域找不到正文或「放弃对决」按钮时用全屏 OCR 找（标题与按钮同名：取正文下方那个）；
+        点后抓新帧确认对话框消失/到退出挑战页；没消失就重新识别按钮再点（≤3 次）。
+        """
         deadline = time.time() + max(0.1, self.pvp_abandon_timeout)
         pause_clicks = 0
         last_pause = 0.0
-        clicked_confirm = False
+        confirm_clicks = 0
         while time.time() < deadline:
             if ctx.should_stop():
                 return False
             if self._pvp_exit_present(ctx):
                 return True
             dlg_items = self._read_text(ctx, PVP_ABANDON_DIALOG_REGION)
-            # 1) 确认弹窗：「是否放弃对决？」→ 点右按钮「放弃对决」
-            if pick_text_box(dlg_items, ("是否放弃对决",)) is not None:
-                btn_items = self._read_text(ctx, PVP_ABANDON_CONFIRM_REGION)
-                box = pick_text_box(btn_items, ("放弃对决",))
-                if box is not None:
-                    cx, cy = box_center(box)
-                    ctx.log.action("放弃对决：点确认「放弃对决」(%d,%d)", cx, cy)
-                    ctx.click(cx, cy)
-                else:
+            body_box = pick_text_box(dlg_items, ("是否放弃对决",))
+            scan_items = list(dlg_items)
+            if body_box is None:
+                # 固定区域没读到正文 → 全屏 OCR 找（新 UI 位置/尺寸不同）
+                scan_items = self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3)
+                body_box = pick_text_box(scan_items, ("是否放弃对决",))
+                if body_box is not None:
+                    ctx.log.info("放弃对决：固定对话框区没读到正文 → 全屏 OCR 找到「是否放弃对决」%s",
+                                 tuple(body_box))
+            if body_box is not None:
+                body_cy = int(body_box[1] + body_box[3] // 2)
+                target = None    # (cx, cy, how)
+                # 1) 原确认按钮区 OCR（正文下方）
+                btn_box = pick_text_box(self._read_text(ctx, PVP_ABANDON_CONFIRM_REGION), ("放弃对决",))
+                if btn_box is not None and int(btn_box[1] + btn_box[3] // 2) > body_cy - 40:
+                    target = (int(btn_box[0] + btn_box[2] // 2), int(btn_box[1] + btn_box[3] // 2),
+                              "确认区 OCR")
+                # 2) 全屏 OCR：正文下方最靠下的「放弃对决」（排除同名标题）
+                if target is None:
+                    if scan_items is dlg_items or not scan_items:
+                        scan_items = self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3)
+                    cands = []
+                    for it in scan_items:
+                        txt = str(getattr(it, "text", "") or "")
+                        bx = getattr(it, "box", None)
+                        if "放弃对决" not in txt or "是否" in txt or bx is None or len(bx) < 4:
+                            continue
+                        cy = int(bx[1] + bx[3] // 2)
+                        if cy <= body_cy - 40:
+                            continue        # 正文/按钮行上方的是标题，不是按钮
+                        cands.append((cy, int(bx[0] + bx[2] // 2)))
+                    if cands:
+                        cands.sort()
+                        cy, cx = cands[-1]
+                        target = (cx, cy, "全屏 OCR「放弃对决」")
+                # 3) 模板兜底（确认区 → 全屏）
+                if target is None:
                     m = self._find_template(ctx, "pvp_abandon_btn", PVP_ABANDON_CONFIRM_REGION)
-                    if m is not None:
-                        ctx.log.action("放弃对决：点确认「放弃对决」（模板）")
-                        ctx.click_match(m)
-                    else:
-                        ctx.log.warn("[没找到] 放弃对决确认按钮（OCR/模板都不命中），等待重试")
-                        ctx.sleep(self.poll_interval)
-                        continue
-                ctx.sleep(self.click_delay)
-                clicked_confirm = True
-                break
-            # 2) 暂停菜单里的「放弃对决」项（还没弹确认框）
+                    if m is None:
+                        m = self._find_template(ctx, "pvp_abandon_btn")
+                    if m is not None and int(m.center[1]) > body_cy - 40:
+                        target = (int(m.center[0]), int(m.center[1]),
+                                  f"模板 pvp_abandon_btn ({float(getattr(m, 'score', 0.0) or 0.0):.2f})")
+                if target is None:
+                    ctx.log.warn("[没找到] 放弃对决确认框里的「放弃对决」按钮（确认区/全屏 OCR/模板都没命中），等待重试")
+                    ctx.sleep(self.poll_interval)
+                    continue
+                if confirm_clicks >= 3:
+                    ctx.log.warn("[未确认] 「放弃对决」按钮点了 3 次对话框仍在")
+                    break
+                confirm_clicks += 1
+                ctx.log.action("放弃对决：点确认「放弃对决」(%d,%d)（%s，第%d/3次）",
+                               target[0], target[1], target[2], confirm_clicks)
+                ctx.click(target[0], target[1])
+                ctx.sleep(max(0.2, self.click_delay))
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
+                ctx.sleep(0.5)
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
+                # 抓新帧确认：到退出页 / 二次确认 / 仍在对话框
+                if self._pvp_exit_present(ctx):
+                    ctx.log.info("[确认] 点「放弃对决」→ 对话框关闭，到退出挑战界面")
+                    return True
+                still = pick_text_box(
+                    self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3), ("是否放弃对决",))
+                if still is None:
+                    prompt_items = self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3)
+                    cbox = pick_text_box(prompt_items, ("确认放弃", "确定放弃", "确认", "确定"),
+                                         exclude=("放弃对决", "取消", "是否放弃"))
+                    if cbox is not None:
+                        cx, cy = box_center(cbox)
+                        ctx.log.action("放弃对决：出现二次确认 → 按 OCR 点「确认」(%d,%d)", cx, cy)
+                        ctx.click(cx, cy)
+                        ctx.sleep(max(0.2, self.click_delay))
+                        if hasattr(ctx, "invalidate"):
+                            ctx.invalidate()
+                        ctx.sleep(0.5)
+                        if self._pvp_exit_present(ctx):
+                            ctx.log.info("[确认] 点二次确认「确认」→ 到退出挑战界面")
+                            return True
+                    ctx.log.info("[确认] 点「放弃对决」→ 对话框消失")
+                    return True
+                ctx.log.warn("[未确认] 点「放弃对决」后对话框仍在 → 重新识别按钮再点（第%d/3次）",
+                             confirm_clicks)
+                continue
+            # 2) 旧 UI：暂停菜单里的「放弃对决」项（没有「是否放弃对决」正文）
             menu_box = pick_text_box(dlg_items, ("放弃对决",))
+            if menu_box is None:
+                if scan_items is dlg_items or not scan_items:
+                    scan_items = self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3)
+                menu_box = pick_text_box(scan_items, ("放弃对决",), exclude=("是否放弃对决",))
             if menu_box is not None:
                 cx, cy = box_center(menu_box)
                 ctx.log.action("点暂停菜单「放弃对决」(%d,%d)", cx, cy)
                 ctx.click(cx, cy)
-                ctx.sleep(self.click_delay)
+                ctx.sleep(max(0.2, self.click_delay))
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
                 continue
-            # 3) 还没看到菜单：点暂停（间隔重试，最多 3 次）
+            # 3) 还没看到确认框：点右上角 ‖（模板 pvp_pause；OCR 暂停 兜底）
             now = time.time()
             if pause_clicks < 3 and now - last_pause >= 2.5:
                 m = self._find_template(ctx, "pvp_pause", PVP_PAUSE_REGION)
+                if m is None:
+                    m = self._find_template(ctx, "pvp_pause")
                 if m is not None:
-                    ctx.log.action("点暂停，打开放弃对决菜单")
+                    ctx.log.action("点右上角 ‖（放弃对决），打开「放弃对决」确认框")
                     ctx.click_match(m)
                     pause_clicks += 1
                     last_pause = now
                     ctx.sleep(0.8)
-                else:
-                    ctx.log.warn("[没找到] 暂停按钮模板 pvp_pause，等待重试")
-                    ctx.sleep(self.poll_interval)
+                    if hasattr(ctx, "invalidate"):
+                        ctx.invalidate()
+                    continue
+                pbox = pick_text_box(self._read_text(ctx, PVP_PAUSE_REGION, min_conf=0.3),
+                                     ("‖", "Ⅱ", "||", "暂停"))
+                if pbox is None:
+                    pbox = pick_text_box(self._read_text(ctx, (0, 0, 1920, 1080), min_conf=0.3),
+                                         ("‖", "Ⅱ", "暂停"))
+                if pbox is not None:
+                    cx, cy = box_center(pbox)
+                    ctx.log.action("点右上角暂停/‖（OCR %d,%d），打开「放弃对决」确认框", cx, cy)
+                    ctx.click(cx, cy)
+                    pause_clicks += 1
+                    last_pause = now
+                    ctx.sleep(0.8)
+                    if hasattr(ctx, "invalidate"):
+                        ctx.invalidate()
+                    continue
+                ctx.log.warn("[没找到] 右上角 ‖ 按钮（模板 pvp_pause / OCR 暂停 都没命中），等待重试")
+                ctx.sleep(self.poll_interval)
                 continue
             ctx.sleep(self.poll_interval)
-        if clicked_confirm:
-            return True
-        # 没走放弃确认：可能已经自然打完（退出页出现）也算成功
         return self._pvp_exit_present(ctx)
+
 
     def _pvp_matching_started(self, ctx: TaskContext) -> bool:
         """点「开始匹配」生效：出现 匹配中/取消匹配/匹配成功，或已进对战/退出页。"""

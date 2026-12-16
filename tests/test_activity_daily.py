@@ -2064,6 +2064,126 @@ if _tpl is not None:
           _scores.get("f_90", 0) >= 0.9 and _scores.get("f_93", 0) >= 0.82
           and _scores.get("f_84", 1) < 0.82, str(_scores))
 
+print()
+print("commission_activity：PvP 放弃对决（用户实拍 2560 翻拍已转正裁成 1920x1080 存 logs/real/）")
+_dlg_fp = os.path.join(ROOT, "logs", "real", "pvp_abandon_dialog_user.png")
+_bat_fp = os.path.join(ROOT, "logs", "real", "pvp_battle_user.png")
+if os.path.exists(_dlg_fp) and os.path.exists(_bat_fp):
+    from devtools.frame_scan import ocr_items as _scan_ocr
+    _dlg_items = _scan_ocr(_dlg_fp, None, 0.3)
+    _exit_items = [FakeText("退出挑战", (760, 807, 79, 29)),
+                   FakeText("返回匹配界面", (1150, 805, 123, 35))]
+
+    class _RealOcrPvpCtx:
+        """真实 OCR 结果做的假 ctx；点「放弃对决」按钮（1247,659）后切到退出挑战页。"""
+
+        def __init__(self, items, *, regions_blind=False, exit_items=None, stubborn=0):
+            self.log = FakeLog()
+            self.input = FakeInput(self)
+            self.template_dir = EMPTY_TPL
+            self.ocr = SimpleNamespace(available=True, is_real=True)
+            self.items = list(items)
+            self.exit_items = list(exit_items or [])
+            self.regions_blind = regions_blind
+            self.stubborn = int(stubborn)
+            self.clicks = []
+            self.state = "dialog"
+            self.sleeps = []
+
+        def _cur(self):
+            return self.exit_items if self.state == "exit" else self.items
+
+        def read_text(self, region, min_conf=0.4):
+            r = tuple(int(v) for v in region)
+            if self.regions_blind and r in (tuple(ca.PVP_ABANDON_DIALOG_REGION),
+                                            tuple(ca.PVP_ABANDON_CONFIRM_REGION)):
+                return []
+            rx, ry, rw, rh = r
+            out = []
+            for it in self._cur():
+                if getattr(it, "confidence", 1.0) < min_conf:
+                    continue
+                x, y, w, h = it.box[:4]
+                cx, cy = x + w // 2, y + h // 2
+                if rx <= cx <= rx + rw and ry <= cy <= ry + rh:
+                    out.append(it)
+            return out
+
+        def has(self, name, **kw):
+            return False
+
+        def find(self, name, **kw):
+            return None
+
+        def find_on(self, frame, name, **kw):
+            return None
+
+        def wait(self, name, **kw):
+            return None
+
+        def has_text(self, region, keywords, min_conf=0.4):
+            for it in self.read_text(region, min_conf):
+                if any(k in it.text for k in keywords):
+                    return it.text
+            return None
+
+        def grab_or_none(self):
+            return SimpleNamespace(image=None)
+
+        def frame(self, force=False):
+            return None
+
+        def sleep(self, seconds):
+            self.sleeps.append(round(float(seconds), 6))
+
+        def invalidate(self):
+            pass
+
+        def should_stop(self):
+            return False
+
+        def snapshot(self, tag="snap"):
+            return tag
+
+        def click(self, x, y, button="left", jitter=True):
+            self.clicks.append((int(x), int(y)))
+            if self.state == "dialog" and abs(x - 1247) <= 50 and abs(y - 659) <= 25:
+                if self.stubborn > 0:
+                    self.stubborn -= 1
+                    return
+                self.state = "exit"
+
+    _task_p = CommissionActivityTask(dict(FAST_CFG, pvp_abandon_timeout=2.0))
+    ctx = _RealOcrPvpCtx(_dlg_items, exit_items=_exit_items)
+    ok = _task_p._pvp_abandon(ctx)
+    check("用户实拍「放弃对决」确认框（pvp_abandon_dialog_user.png）：点按钮 (1247,659) → 抓新帧确认对话框消失/到退出挑战页",
+          ok is True and ctx.clicks == [(1247, 659)] and ctx.state == "exit"
+          and any("点确认「放弃对决」(1247,659)" in t for _, t in ctx.log.lines)
+          and any("对话框关闭，到退出挑战界面" in t for _, t in ctx.log.lines),
+          f"ok={ok} clicks={ctx.clicks} state={ctx.state} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+    ctx = _RealOcrPvpCtx(_dlg_items, regions_blind=True, exit_items=_exit_items)
+    ok = _task_p._pvp_abandon(ctx)
+    check("实拍回归（固定对话框区/确认区 OCR 全空 → 全屏 OCR）：找到「是否放弃对决」+ 正文下方的「放弃对决」按钮 (1247,659)，不点标题 (565,433)",
+          ok is True and ctx.clicks == [(1247, 659)] and (565, 433) not in ctx.clicks
+          and any("全屏 OCR 找到「是否放弃对决」" in t for _, t in ctx.log.lines)
+          and any("全屏 OCR「放弃对决」" in t for _, t in ctx.log.lines),
+          f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-5:]}")
+
+    ctx = _RealOcrPvpCtx(_dlg_items, exit_items=_exit_items, stubborn=1)
+    ok = _task_p._pvp_abandon(ctx)
+    check("点「放弃对决」第 1 次对话框仍在 → 重新识别按钮再点（第 2 次）→ 抓新帧确认到退出挑战页",
+          ok is True and ctx.clicks == [(1247, 659), (1247, 659)] and ctx.state == "exit"
+          and any("对话框仍在 → 重新识别按钮再点（第1/3次）" in t for _, t in ctx.log.lines),
+          f"ok={ok} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+    _bat_items = _scan_ocr(_bat_fp, (1500, 650, 418, 250), 0.2) + _scan_ocr(_bat_fp, None, 0.3)
+    _bctx = _RealOcrPvpCtx(_bat_items)
+    _bctx.state = "battle"
+    check("用户实拍战斗图（pvp_battle_user.png）：OCR 旋转镜头/推拉镜头 → _pvp_in_battle 认出战斗页",
+          _task_p._pvp_in_battle(_bctx) is True,
+          f"items={[(it.text, it.box) for it in _bat_items]}")
+
 print("--------------------------------------------------------------")
 if fails == 0:
     print("all ok")

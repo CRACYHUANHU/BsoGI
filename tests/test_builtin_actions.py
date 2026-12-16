@@ -365,6 +365,11 @@ class MailPopupCtx(FakeCtx):
         self.claimed_clicks = 0
         self.popup_closed = False
         self.variant = False
+        self.snaps = []
+
+    def snapshot(self, tag="snap"):
+        self.snaps.append(tag)
+        return tag
 
     @staticmethod
     def _popup_items():
@@ -409,9 +414,100 @@ check("点「全部领取」没弹窗、OCR 画面也没变、按钮仍在 → �
 
 ctx = MailPopupCtx(popup_after_click=False, variant_after_click=True)
 n = ClaimRewardsTask({})._claim_mail(ctx)
-check("点「全部领取」没弹窗但 OCR 画面文本变了 → 不重点，直接返回 0（defer）",
-      n == 0 and ctx.claimed_clicks == 1,
-      f"n={n} claimed_clicks={ctx.claimed_clicks}")
+check("点「全部领取」没弹窗但 OCR 文本变了（非提示框）→ 先存帧 claim-mail-changed + 日志写出新增/消失 → 不重点返回 0",
+      n == 0 and ctx.claimed_clicks == 1
+      and "claim-mail-changed" in ctx.snaps
+      and any("新增 ['邮件已领取']" in t and "消失" in t for _, t in ctx.log.lines)
+      and any("已存帧 claim-mail-changed" in t for _, t in ctx.log.lines),
+      f"n={n} claimed_clicks={ctx.claimed_clicks} snaps={ctx.snaps} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# 点「全部领取」后弹确认/提示框（是否领取全部奖励？确认/取消）：按 OCR 点「确认」→ 按钮消失 → 领取成功（不 defer、不 ESC）
+class MailPromptCtx(FakeCtx):
+    def __init__(self):
+        super().__init__(found={"menu_btn_mail"},
+                         texts=[SimpleNamespace(text="任务", box=(1320, 40, 60, 30), confidence=0.95),
+                                SimpleNamespace(text="全部领取", box=(1500, 700, 100, 30),
+                                                confidence=0.95)])
+        self.claimed_clicks = 0
+        self.prompt_open = False
+        self.claimed_done = False
+        self.snaps = []
+
+    def read_text(self, region, **kw):
+        items = list(self._texts)
+        if self.prompt_open:
+            items = items + [SimpleNamespace(text="提示", box=(900, 300, 80, 30), confidence=0.95),
+                             SimpleNamespace(text="是否领取全部奖励？", box=(700, 380, 440, 44),
+                                             confidence=0.95),
+                             SimpleNamespace(text="取消", box=(760, 500, 60, 24), confidence=0.95),
+                             SimpleNamespace(text="确认", box=(900, 500, 80, 30), confidence=0.95)]
+        elif self.claimed_done:
+            items = [t for t in items if "全部领取" not in getattr(t, "text", "")]
+        return items
+
+    def click(self, x, y, button="left", jitter=True):
+        super().click(x, y, button=button, jitter=jitter)
+        if abs(x - 1550) <= 60 and abs(y - 715) <= 30 and not self.prompt_open \
+                and not self.claimed_done:
+            self.claimed_clicks += 1
+            self.prompt_open = True
+        elif self.prompt_open and abs(x - 940) <= 45 and abs(y - 515) <= 25:
+            self.prompt_open = False
+            self.claimed_done = True
+
+    def snapshot(self, tag="snap"):
+        self.snaps.append(tag)
+        return tag
+
+
+ctx = MailPromptCtx()
+n = ClaimRewardsTask({})._claim_mail(ctx)
+check("点「全部领取」后出现确认框 → 按 OCR 点「确认」(940,515)（不 ESC）→ 按钮消失 → 领取 1 次",
+      n == 1 and ctx.claimed_clicks == 1 and (940, 515) in ctx.clicked
+      and (760, 512) not in ctx.clicked
+      and not any(e[0] == "press" for e in ctx.input.events)
+      and "claim-mail-changed" in ctx.snaps
+      and any("按 OCR 点「确认」" in t for _, t in ctx.log.lines)
+      and any("点掉邮件确认/提示框后「全部领取」按钮消失" in t for _, t in ctx.log.lines),
+      f"n={n} clicks={ctx.clicked} snaps={ctx.snaps} logs={[t for _, t in ctx.log.lines][-4:]}")
+
+# Flow：文本变了但不是提示框 → 存帧在 ESC 之前（ESC 菜单不会掩盖失败画面），defer
+class MailChangedFlowCtx(FakeCtx):
+    def __init__(self):
+        super().__init__(found={"menu_btn_mail"},
+                         texts=[SimpleNamespace(text="任务", box=(1320, 40, 60, 30), confidence=0.95),
+                                SimpleNamespace(text="全部领取", box=(1500, 700, 100, 30),
+                                                confidence=0.95)])
+        self.claimed_clicks = 0
+        self.snaps = []
+
+    def read_text(self, region, **kw):
+        items = list(self._texts)
+        if self.claimed_clicks:
+            items = items + [SimpleNamespace(text="邮件已领取", box=(900, 300, 120, 30),
+                                             confidence=0.9)]
+        return items
+
+    def click(self, x, y, button="left", jitter=True):
+        super().click(x, y, button=button, jitter=jitter)
+        if abs(x - 1550) <= 60 and abs(y - 715) <= 30:
+            self.claimed_clicks += 1
+
+    def snapshot(self, tag="snap"):
+        self.snaps.append(tag)
+        self.input.events.append(("snap", tag))
+        return tag
+
+
+ctx = MailChangedFlowCtx()
+res = ClaimRewardsTask({}).run(ctx)
+_ev = ctx.input.events
+_snap_i = next((i for i, e in enumerate(_ev) if e[0] == "snap"), -1)
+_esc_i = next((i for i, e in enumerate(_ev) if e[0] == "press" and e[1] == 27), -1)
+check("Flow：文本变了不是提示框 → 0/1 次点击不重点、存帧 claim-mail-changed 在 ESC 之前 → 回菜单后 defer",
+      res.verb.value == "defer" and ctx.claimed_clicks == 1
+      and "claim-mail-changed" in ctx.snaps and _snap_i >= 0 and _esc_i >= 0 and _snap_i < _esc_i,
+      f"{res.verb} {res.message} clicks={ctx.claimed_clicks} snaps={ctx.snaps} events={_ev}")
 
 ctx = MailPopupCtx(popup_after_click=False)
 res = ClaimRewardsTask({}).run(ctx)
