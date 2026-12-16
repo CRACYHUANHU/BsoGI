@@ -198,9 +198,11 @@ class CommissionActivityTask(Task):
         self.max_auto_clicks = int(self.config.get("max_auto_clicks", 4))
         self.auto_wait = float(self.config.get("auto_wait", 1.0))
         self.auto_window = float(self.config.get("auto_window", 30.0))
-        # MVP 结算页：只点 MVP 下方空白＝继续（绝不点「战斗统计」）；点后短窗口抓新帧确认
+        # MVP 结算页：只点 MVP 下方空白＝继续（绝不点「战斗统计」）；点前后都先等动画稳定
         self.mvp_confirm_wait = float(self.config.get("mvp_confirm_wait", 1.6))
         self.mvp_max_clicks = max(1, int(self.config.get("mvp_max_clicks", 4)))
+        self.mvp_stable_timeout = float(self.config.get("mvp_stable_timeout", 5.0))
+        self.mvp_stable_diff = float(self.config.get("mvp_stable_diff", 0.015))
         # 「不领取结算」后的「是否放弃领取奖励并结算？」确认框
         self.giveup_timeout = float(self.config.get("giveup_timeout", 25.0))
         self.giveup_grace = float(self.config.get("giveup_grace", 1.5))
@@ -762,22 +764,85 @@ class CommissionActivityTask(Task):
             return int(x), int(y)
         return None
 
-    def _wait_mvp_cleared(self, ctx: TaskContext, timeout: Optional[float] = None) -> bool:
-        """点 MVP 下方空白后，抓新帧确认 MVP 结算页消失（短窗口轮询，不干等 expect 超时）。"""
-        total = float(self.mvp_confirm_wait if timeout is None else timeout)
-        poll = 0.4
-        polls = max(1, int(round(total / poll)))
-        for _ in range(polls):
+    @staticmethod
+    def _frame_image(frame):
+        return getattr(frame, "image", None) if frame is not None else None
+
+    def _grab_image(self, ctx: TaskContext):
+        """抓一张当前画面（ndarray 或 None）；只读截图，不做任何点击。"""
+        try:
+            frame = ctx.grab_or_none()
+        except Exception:  # noqa: BLE001
+            return None
+        return self._frame_image(frame)
+
+    @staticmethod
+    def _img_diff_ratio(a, b, pixel_delta: int = 25) -> float:
+        """两帧画面差异像素占比（0~1）；任一缺失返回 0，尺寸不同视为全变（1.0）。"""
+        if a is None or b is None:
+            return 0.0
+        try:
+            import numpy as _np
+            if a.shape[:2] != b.shape[:2]:
+                return 1.0
+            if getattr(a, "ndim", 2) == 2:
+                d = _np.abs(a.astype("int16") - b.astype("int16"))
+            else:
+                d = _np.abs(a[:, :, :3].astype("int16") - b[:, :, :3].astype("int16")).max(axis=2)
+            return float((d > int(pixel_delta)).mean())
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _wait_screen_stable(self, ctx: TaskContext, *, timeout=None, poll: float = 0.4,
+                            max_diff=None, need: int = 2) -> bool:
+        """等画面稳定：连续 need 次相邻帧（间隔 0.4s）差异 < max_diff（默认 1.5%）才 True。
+
+        MVP 加载/切页有动画，画面还在动时点击没反应 → 点击前、点击后都先等稳定再操作/判断。
+        抓不到画面（None）时按稳定处理（无截图环境不卡住）。
+        """
+        total = float(self.mvp_stable_timeout if timeout is None else timeout)
+        max_diff = float(self.mvp_stable_diff if max_diff is None else max_diff)
+        deadline = time.time() + max(0.1, total)
+        prev = self._grab_image(ctx)
+        same = 0
+        while time.time() < deadline:
             if ctx.should_stop():
                 return False
             try:
                 ctx.sleep(poll)
             except Exception:  # noqa: BLE001
                 pass
-            if hasattr(ctx, "invalidate"):
-                ctx.invalidate()
-            if self._mvp_text_box(ctx) is None:
+            cur = self._grab_image(ctx)
+            if prev is None or cur is None:
                 return True
+            ratio = self._img_diff_ratio(prev, cur)
+            if ratio < max_diff:
+                same += 1
+                if same >= int(need):
+                    return True
+            else:
+                same = 0
+            prev = cur
+        return False
+
+    def _at_after_mvp(self, ctx: TaskContext) -> bool:
+        """离开 MVP 结算页后的下一画面锚点：大世界 HUD / 委托页 / 星协集会 / 危机讨伐 / 家园中枢。"""
+        try:
+            if self._at_world(ctx):
+                return True
+            if self._at_hub(ctx):
+                return True
+            if self._at_region_list(ctx):
+                return True
+            if self._at_crisis_list(ctx):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._has_text_box(ctx, (0, 0, 900, 150), ("家园中枢", "家园中")) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
         return False
 
     def _wait_settle(self, ctx: TaskContext) -> bool:
@@ -971,73 +1036,119 @@ class CommissionActivityTask(Task):
         return clicked > 0
 
     def _wait_stats_and_return(self, ctx: TaskContext) -> bool:
-        """MVP 结算页推进：只点 MVP 下方空白（＝继续），**绝不点「战斗统计」**。
+        """MVP 结算页推进：只点 MVP 下方空白（＝继续），**绝不点「战斗统计」/「返回」/ESC**。
 
-        OCR 认出 MVP（金色大字常读成 AIP/ALP/TVP/TOVTP）后，用 MVP 文字框取下方、避开
-        「战斗统计/返回」按钮区域的空白点点击；点后抓新帧确认 MVP 页消失。没消失就重新
-        识别 MVP 文字框再定位再点（最多 mvp_max_clicks 次），仍没变化继续轮询等画面变化。
-        不是 MVP 结算页（还没出现 MVP）就只等待，不点任何按钮。
+        - 点击前先等画面稳定（加载/切页动画期间点击没反应）；稳定后重新确认还是 MVP 页才点。
+        - 只要当前帧 OCR 还看到 MVP（金色大字常读成 AIP/ATP/ALP/TVP/TOVTP）就点它下方空白，
+          最多 mvp_max_clicks 次（默认 4）；每次点击/画面变化都写日志；到上限仍见 MVP 只等待。
+        - 点后先等动画稳定再判断：MVP 又回来就继续点；连续多帧无 MVP 且出现下一画面锚点
+          （大世界 HUD / 委托页 / 星协集会 / 危机讨伐 / 家园中枢）才返回 True——一帧没有不算过。
         """
         started = time.time()
         deadline = started + max(0.1, self.return_timeout)
+        poll = 0.4
+        stable_polls = max(2, int(round(float(self.mvp_confirm_wait) / poll)))
         mvp_clicks = 0
+        stable = 0
         warned_cap = False
         last_progress_log = started
-        ctx.log.info("结算页：等待 MVP 结算页（最多 %.1fs；只点 MVP 下方空白，不点「战斗统计」）",
-                     self.return_timeout)
+        ctx.log.info("结算页：等待 MVP 结算页（最多 %.1fs；只点 MVP 下方空白，不点「战斗统计」；"
+                     "点击前等动画稳定；离开需连续 %d 帧无 MVP + 下一画面锚点）",
+                     self.return_timeout, stable_polls)
         while time.time() < deadline:
             if ctx.should_stop():
                 return False
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
             mvp_box = self._mvp_text_box(ctx)
             if time.time() - last_progress_log >= 5.0:
                 last_progress_log = time.time()
-                ctx.log.info("结算页等待中：MVP=%s（已点 MVP 下方空白 %d 次；已等 %.0fs）",
-                             mvp_box is not None, mvp_clicks, time.time() - started)
-            if mvp_box is None:
-                # 不是 MVP 结算页（或已经离开结算页）→ 不点任何按钮，等待/由调用方后续处理
-                ctx.sleep(self.poll_interval)
+                ctx.log.info("结算页等待中：MVP=%s 下一画面=%s（已点 MVP 下方空白 %d 次；稳定帧 %d/%d；"
+                             "已等 %.0fs）",
+                             mvp_box is not None,
+                             self._at_after_mvp(ctx) if mvp_box is None else False,
+                             mvp_clicks, stable, stable_polls, time.time() - started)
+            if mvp_box is not None:
+                # MVP 还在（快照里能看到）→ 继续点 MVP 下方空白；不点战斗统计、不按 ESC
+                stable = 0
+                if mvp_clicks >= self.mvp_max_clicks:
+                    if not warned_cap:
+                        warned_cap = True
+                        ctx.log.warn("[未确认] MVP 结算页下方空白点了 %d 次仍看到 MVP，继续等待（不 ESC）",
+                                     mvp_clicks)
+                    ctx.sleep(poll)
+                    continue
+                # ① 点击前先等动画稳定（画面还在动时点击没反应）
+                if not self._wait_screen_stable(ctx):
+                    ctx.log.warn("[未确认] MVP 页面还在动（画面未稳定），先等动画结束再点")
+                    ctx.sleep(poll)
+                    continue
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
+                mvp_box = self._mvp_text_box(ctx)
+                if mvp_box is None:
+                    continue        # 稳定后画面已经变了 → 回循环顶部重新判断
+                pt = self._mvp_blank_point(mvp_box)
+                if pt is None:
+                    ctx.log.warn("[没找到] MVP 下方空白点（避开战斗统计/返回后无可点位置），等待重试")
+                    ctx.sleep(poll)
+                    continue
+                pre_img = self._grab_image(ctx)
+                ctx.log.action("MVP 结算页：点 MVP 下方空白 (%d,%d) 继续（第%d/%d次，不点「战斗统计」）",
+                               pt[0], pt[1], mvp_clicks + 1, self.mvp_max_clicks)
+                ctx.click(*pt)
+                mvp_clicks += 1
+                # 点后也先等动画稳定再判断 MVP 是否消失/换画面
+                if not self._wait_screen_stable(ctx):
+                    ctx.log.warn("[未确认] 点 MVP 下方空白后画面一直在动（未稳定），继续等")
+                    ctx.sleep(poll)
+                    continue
+                post_img = self._grab_image(ctx)
+                changed = (self._img_diff_ratio(pre_img, post_img)
+                           if (pre_img is not None and post_img is not None) else 0.0)
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
+                post_mvp = self._mvp_text_box(ctx)
+                ctx.log.info("[复核] 第%d/%d次点 MVP 下方空白 (%d,%d) → 画面变化 %.1f%%，MVP 仍在=%s",
+                             mvp_clicks, self.mvp_max_clicks, pt[0], pt[1], changed * 100.0,
+                             post_mvp is not None)
+                ctx.sleep(poll)
                 continue
-            if mvp_clicks >= self.mvp_max_clicks:
-                if not warned_cap:
-                    warned_cap = True
-                    ctx.log.warn("[未确认] MVP 结算页下方空白点了 %d 次仍没消失，继续等待画面变化",
-                                 mvp_clicks)
-                ctx.sleep(self.poll_interval)
+            # 这一帧看不到 MVP：必须连续多帧无 MVP 且看到下一画面锚点才算离开
+            if not self._at_after_mvp(ctx):
+                stable = 0
+                ctx.sleep(poll)
                 continue
-            pt = self._mvp_blank_point(mvp_box)
-            if pt is None:
-                ctx.log.warn("[没找到] MVP 下方空白点（避开战斗统计/返回后无可点位置），等待重试")
-                ctx.sleep(self.poll_interval)
-                continue
-            ctx.log.action("MVP 结算页：点 MVP 下方空白 (%d,%d) 继续（不点「战斗统计」）", *pt)
-            ctx.click(*pt)
-            mvp_clicks += 1
-            if self._wait_mvp_cleared(ctx):
-                ctx.log.info("[确认] 点 MVP 下方空白 (%d,%d) → MVP 结算页已消失（点了 %d 次）",
-                             pt[0], pt[1], mvp_clicks)
+            stable += 1
+            if stable >= stable_polls:
+                ctx.log.info("[确认] MVP 结算页已离开：连续 %d 帧无 MVP 且出现下一画面锚点"
+                             "（点了 %d 次 MVP 下方空白）", stable, mvp_clicks)
                 return True
-            ctx.log.warn("[未确认] 点 MVP 下方空白后 MVP 页仍在，重新识别 MVP 再定位再点（第%d/%d次）",
-                         mvp_clicks, self.mvp_max_clicks)
-            if hasattr(ctx, "invalidate"):
-                ctx.invalidate()
+            ctx.sleep(poll)
         return False
 
     def _back_to_world(self, ctx: TaskContext) -> bool:
-        """ESC 直到回到大世界（优先 back_to_main 的 hud_minimap 锚点，再用 OCR 复核）。"""
-        try:
-            back_to_main(ctx, esc_times=5, anchor="hud_minimap")
-        except Exception:  # noqa: BLE001
-            pass
+        """ESC 回大世界（最多 5 次）；MVP 结算页还在时绝不按 ESC（返回 False，调用方回去点空白）。
+
+        每次按 ESC 前后都先看画面：大世界锚点命中直接 True；MVP 还在就停手。
+        """
         for _ in range(5):
             if ctx.should_stop():
                 return False
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
             if self._at_world(ctx):
                 return True
+            if self._mvp_text_box(ctx) is not None:
+                ctx.log.warn("[未确认] 还在 MVP 结算页 → 不按 ESC；回去继续点 MVP 下方空白")
+                return False
             try:
                 get_actions().press(ctx, "escape")
             except Exception:  # noqa: BLE001
                 pass
             ctx.sleep(0.8)
+        if hasattr(ctx, "invalidate"):
+            ctx.invalidate()
         return self._at_world(ctx)
 
     # ── 阶段二：再进一次委托 → 奇波对决 ─────────────────────────────
@@ -1274,17 +1385,41 @@ class CommissionActivityTask(Task):
         # 点「不领取结算」后会出现二次确认框：是否放弃领取奖励并结算？→ 点「确认」
         self._confirm_giveup_dialog(ctx)
         ctx.sleep(1.5)
-        if not self._wait_stats_and_return(ctx):
+        if ctx.should_stop():
+            return False, "被中断"
+        # 离开 MVP 结算页（稳定确认）→ 回大世界；MVP 还在就不 ESC，回去继续点 MVP 下方空白
+        settled = False
+        for _attempt in range(3):
+            if not self._wait_stats_and_return(ctx):
+                if ctx.should_stop():
+                    return False, "被中断"
+                return False, (f"结算页 {self.return_timeout:.0f}s 内没走完"
+                               "「点 MVP 下方空白 → 新帧稳定确认离开 MVP」")
             if ctx.should_stop():
                 return False, "被中断"
-            return False, (f"结算页 {self.return_timeout:.0f}s 内没走完"
-                           "「点 MVP 空白继续 / 战斗统计 → 返回」")
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if self._mvp_text_box(ctx) is not None:
+                ctx.log.warn("[未确认] MVP 结算页仍在 → 不按 ESC，继续点 MVP 下方空白")
+                continue
+            if self._back_to_world(ctx):
+                settled = True
+                break
+            if ctx.should_stop():
+                return False, "被中断"
+            if self._mvp_text_box(ctx) is not None:
+                ctx.log.warn("[未确认] 回大世界途中又看到 MVP 结算页 → 不按 ESC，继续点 MVP 下方空白")
+                continue
+            break
+        if not settled:
+            if ctx.should_stop():
+                return False, "被中断"
+            if self._mvp_text_box(ctx) is not None:
+                return False, "MVP 结算页一直没离开（只在点 MVP 下方空白，未按 ESC）"
+            return False, "ESC 后没回到大世界（未确认到家园中枢/离开家园/HUD）"
         if ctx.should_stop():
             return False, "被中断"
         ctx.log.info("危机讨伐结算返回：回大世界后「再进一次委托」走奇波对决")
-        self._back_to_world(ctx)
-        if ctx.should_stop():
-            return False, "被中断"
         return True, ""
 
     def _cb_crisis_phase(self, ctx: TaskContext, step) -> dict:
