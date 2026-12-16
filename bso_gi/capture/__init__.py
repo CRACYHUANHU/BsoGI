@@ -22,13 +22,18 @@ from .wgc import WgcBackend
 
 log = logging.getLogger(__name__)
 
-# 自动选择顺序：WGC 窗口级抓屏优先（只抓目标窗口客户区，不受遮挡/其它窗口影响），
-# 不可用或失败时按实测速度排序降级：dxgi 65fps > printwindow 32fps ≈ mss 32fps > bitblt（独显下常全黑）。
+# 自动选择顺序（最好 → 最差）：
+#   WGC         窗口级抓屏，只抓目标窗口客户区、不受遮挡/其它窗口影响，最干净
+#   DXGI        DesktopDuplication，实测稳（65fps）
+#   mss         桌面抓屏兜底（窗口要可见/前台）
+#   PrintWindow 走 GDI 渲染，对 D3D 窗口常黑
+#   BitBlt      最差（独显下常全黑）
+# 前一个不可用/启动失败/校验失败/运行中连续抓帧失败都会逐级降级到下一个。
 AUTO_ORDER: tuple[Type[CaptureBackend], ...] = (
     WgcBackend,
     DxcamBackend,
-    PrintWindowBackend,
     MssBackend,
+    PrintWindowBackend,
     BitBltBackend,
 )
 
@@ -42,12 +47,15 @@ BACKEND_NAMES = {
 
 
 class ScreenCapture:
-    """带自动降级的抓图门面。"""
+    """带自动降级的抓图门面。
 
-    #: 连续失败多少次后才尝试重新选一次后端
-    FAIL_STREAK_BEFORE_RESELECT = 3
-    #: 同一个实例最多重建几次后端（失败重试本身不重建）
-    MAX_RESELECTS = 1
+    候选顺序 = AUTO_ORDER（auto）或显式指定的单个后端。启动/校验失败、或运行中
+    连续抓帧失败，都会降级到候选里的下一个后端；失败过的后端不会再被重选回去；
+    候选都试完就停在后端不可用状态（等上层重新 start）。
+    """
+
+    #: 运行中连续抓帧失败多少次后降级到下一个后端
+    FAIL_STREAK_BEFORE_DEGRADE = 3
 
     def __init__(self, hwnd: int, backend: str = "auto", debug_dir: str = "logs/frames"):
         self.hwnd = hwnd
@@ -57,11 +65,12 @@ class ScreenCapture:
         self._lock = threading.RLock()
         self._fail_streak = 0
         self._candidates: list[Type[CaptureBackend]] = []
+        self._candidate_index = -1
         self.last_error: str = ""
-        #: 后端选择失败过：grab 直接报错，不再每次重试都重建后端（外部重新 start 可解）
+        #: 本轮 start 以来降级过的后端及原因（全失败时报错要把每一级都列出来）
+        self._degrade_notes: list[str] = []
+        #: 后端全部不可用：grab 直接报错，不反复重建（外部重新 start 可解）
         self._start_failed = False
-        #: 还能重建几次（失败后的重选上限；start 成功后重置）
-        self._reselects_left = self.MAX_RESELECTS
 
     # ── 生命周期 ────────────────────────────────────────────────────────
     def start(self) -> "ScreenCapture":
@@ -69,6 +78,9 @@ class ScreenCapture:
             if self._backend is not None:
                 return self
             self._start_failed = False
+            self._fail_streak = 0
+            self._candidate_index = -1
+            self._degrade_notes = []
             if self.backend_name != "auto":
                 cls = BACKEND_NAMES.get(self.backend_name)
                 if cls is None:
@@ -86,16 +98,17 @@ class ScreenCapture:
             else:
                 self._candidates = [c for c in AUTO_ORDER if c.is_available()]
             try:
-                self._try_candidates()
+                self._try_candidates(0)
             except CaptureError:
                 self._start_failed = True
                 raise
-            self._reselects_left = self.MAX_RESELECTS
             return self
 
-    def _try_candidates(self) -> None:
-        errors: list[str] = []
-        for cls in self._candidates:
+    def _try_candidates(self, start: int = 0, prefix: str = "") -> None:
+        """从第 start 个候选往后逐个 start+validate；全失败抛 CaptureError（列出各后端原因）。"""
+        errors: list[str] = [prefix] if prefix else []
+        for i in range(max(0, int(start)), len(self._candidates)):
+            cls = self._candidates[i]
             be = cls(self.hwnd)
             try:
                 be.start()
@@ -115,7 +128,9 @@ class ScreenCapture:
                     pass
                 continue
             self._backend = be
+            self._candidate_index = i
             self._fail_streak = 0
+            self.last_error = ""
             log.info("抓图后端已选定: %s", cls.name)
             return
         self.last_error = "; ".join(errors) or "没有可用后端"
@@ -128,7 +143,8 @@ class ScreenCapture:
                 self._backend = None
             self._fail_streak = 0
             self._start_failed = False
-            self._reselects_left = self.MAX_RESELECTS
+            self._candidate_index = -1
+            self._degrade_notes = []
 
     def __enter__(self) -> "ScreenCapture":
         return self.start()
@@ -154,27 +170,38 @@ class ScreenCapture:
             except Exception as e:  # noqa: BLE001
                 self._fail_streak += 1
                 streak = self._fail_streak
-                if retry_on_fail and streak >= self.FAIL_STREAK_BEFORE_RESELECT:
-                    if self._reselects_left > 0:
-                        self._reselects_left -= 1
-                        self._fail_streak = 0
-                        log.warning("抓图连续失败 %d 次，重新选择后端: %s", streak, e)
-                        try:
-                            self._backend.stop()
-                        except Exception:  # noqa: BLE001
-                            pass
-                        self._backend = None
-                        try:
-                            self._try_candidates()
-                        except CaptureError:
-                            self._start_failed = True
-                            raise
-                    elif streak == self.FAIL_STREAK_BEFORE_RESELECT:
-                        # 本实例已经重建过一轮：后面只报错，不再反复拆建
-                        log.warning("抓图连续失败 %d 次（已重建过，不再重建后端）: %s", streak, e)
+                if retry_on_fail and streak >= self.FAIL_STREAK_BEFORE_DEGRADE:
+                    self._degrade(streak, e)
                 raise CaptureError(f"抓帧失败: {e}") from e
             self._fail_streak = 0
             return frame
+
+    def _degrade(self, streak: int, err: Exception) -> None:
+        """当前后端连续失败：停掉它，降级到候选里的下一个（不会重选回已失败的）。"""
+        old = self._backend
+        old_name = old.name if old is not None else "?"
+        try:
+            if old is not None:
+                old.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        self._backend = None
+        self._fail_streak = 0
+        self._degrade_notes.append(f"{old_name}: 连续失败 {streak} 次: {err}")
+        next_index = self._candidate_index + 1
+        if next_index >= len(self._candidates):
+            self._start_failed = True
+            self.last_error = "; ".join(self._degrade_notes) + "（后面没有可降级的后端）"
+            log.warning("抓图连续失败 %d 次，%s 失败（%s），后面没有可降级的后端了",
+                        streak, old_name, err)
+            raise CaptureError(f"抓图后端不可用（等重新 start）: {self.last_error}")
+        next_name = self._candidates[next_index].name
+        log.warning("抓图连续失败 %d 次，%s 失败 → 降级 %s: %s", streak, old_name, next_name, err)
+        try:
+            self._try_candidates(next_index, prefix="; ".join(self._degrade_notes))
+        except CaptureError:
+            self._start_failed = True
+            raise
 
     def grab_or_none(self) -> Optional[Frame]:
         try:

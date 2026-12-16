@@ -1,4 +1,4 @@
-# 抓图方式 capture.backend：auto（按 WGC → DXGI → PrintWindow → mss → BitBlt 自动挑、不可用自动降级）
+# 抓图方式 capture.backend：auto（按 WGC → DXGI → mss → PrintWindow → BitBlt 自动挑、失败逐级降级）
 # 或手动指定 wgc / dxgi / bitblt / printwindow / mss；GUI「截图器设置 → 截屏模式」里也能选。
 capture:
   backend: auto

@@ -104,9 +104,9 @@ def _count_try_candidates(fn):
     state = {"n": 0}
     orig = ScreenCapture._try_candidates
 
-    def wrapped(self):
+    def wrapped(self, *args, **kwargs):
         state["n"] += 1
-        return orig(self)
+        return orig(self, *args, **kwargs)
 
     ScreenCapture._try_candidates = wrapped
     return state, orig
@@ -201,7 +201,7 @@ with _ScreenPatch():
         _restore_try_candidates(orig_try)
 
 print()
-print("三、ScreenCapture 抓失败：重试不重建；连续失败最多重选 1 次，之后不再重建")
+print("三、ScreenCapture 抓失败：重试不重建；连续失败 3 次停掉当前后端（单后端无下一个可降）")
 print("-" * 56)
 
 with _ScreenPatch():
@@ -227,13 +227,15 @@ with _ScreenPatch():
               cap._backend is backend_before and state["n"] == 1 and len(created) == 1,
               f"try={state['n']} created={len(created)}")
 
-        # 第 3 次失败 → 重选一次（此时摄像头 grab 还在失败，重选也起不来）
+        # 第 3 次失败 → 显式单后端没有下一个候选可降级：停掉并进入不可用状态（不重选回自己）
         try:
             cap.grab()
         except CaptureError:
             pass
-        check("连续失败 3 次：只重选 1 次（_try_candidates 由 1 → 2），dxcam.create 仍 1 次",
-              state["n"] == 2 and len(created) == 1, f"try={state['n']} created={len(created)}")
+        check("连续失败 3 次：显式单后端没有下一个 → 后端清空、进入不可用状态，不重建",
+              cap.backend is None and cap._start_failed and state["n"] == 1 and len(created) == 1,
+              f"backend={getattr(cap.backend, 'name', None)} failed={cap._start_failed} "
+              f"try={state['n']} created={len(created)}")
 
         for _ in range(12):
             try:
@@ -241,17 +243,16 @@ with _ScreenPatch():
             except CaptureError:
                 pass
             else:
-                check("后端选不中后 grab 应持续抛错", False)
+                check("后端不可用后 grab 应持续抛错", False)
                 break
-        check("此后 grab 12 次：不再重建（_try_candidates 仍 2、create 仍 1）",
-              state["n"] == 2 and len(created) == 1, f"try={state['n']} created={len(created)}")
+        check("此后 grab 12 次：不再重建（_try_candidates 仍 1、create 仍 1）",
+              state["n"] == 1 and len(created) == 1, f"try={state['n']} created={len(created)}")
 
-        # 外部重新 start（窗口恢复 / App 重绑）：允许再试一轮
-        cap._start_failed = False
+        # 外部重新 start（窗口恢复 / App 重绑）：允许从候选头再试一轮
         cam.fail_grab = False
         cap.start()
         check("外部重新 start（fail 恢复后）：重新选到 dxgi，create 还是 1 次（复用共享摄像头）",
-              cap._backend is not None and len(created) == 1 and state["n"] == 3,
+              cap._backend is not None and len(created) == 1 and state["n"] == 2,
               f"try={state['n']} created={len(created)}")
     finally:
         _restore_try_candidates(orig_try)

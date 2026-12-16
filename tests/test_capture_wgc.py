@@ -53,8 +53,8 @@ check("WgcBackend 是 CaptureBackend 子类", issubclass(WgcBackend, CaptureBack
 check("BACKEND_NAMES 六个键齐全",
       set(BACKEND_NAMES) == {"wgc", "bitblt", "printwindow", "dxgi", "mss"}, str(sorted(BACKEND_NAMES)))
 check("AUTO_ORDER 第一个是 WGC", AUTO_ORDER[0] is WgcBackend)
-check("AUTO_ORDER 顺序 = wgc → dxgi → printwindow → mss → bitblt",
-      [c.name for c in AUTO_ORDER] == ["wgc", "dxgi", "printwindow", "mss", "bitblt"],
+check("AUTO_ORDER 顺序 = wgc → dxgi → mss → printwindow → bitblt（最好 → 最差）",
+      [c.name for c in AUTO_ORDER] == ["wgc", "dxgi", "mss", "printwindow", "bitblt"],
       str([c.name for c in AUTO_ORDER]))
 check("WgcBackend 接口齐全（start/grab/stop/is_available/validate）",
       all(hasattr(WgcBackend, a) for a in ("start", "grab", "stop", "is_available", "validate")))
@@ -123,8 +123,12 @@ class _FakeBase(CaptureBackend):
     #: 类名后小写就是后端名
     avail = True
     ok = True
+    validate_fail = False
+    grab_fail = False
     started = 0
     inited = 0
+    stopped = 0
+    grabs = 0
 
     def __init__(self, hwnd):
         super().__init__(hwnd)
@@ -138,16 +142,36 @@ class _FakeBase(CaptureBackend):
     def start(self):
         type(self).started += 1
         if not self.ok:
-            raise CaptureError(f"{self.name} start 失败")
+            raise CaptureError(f"{self.name} 启动失败（模拟）")
         self._up = True
+
+    def validate(self, retries=3, delay=0.05):
+        if self.validate_fail:
+            return False, f"{self.name} 校验失败（模拟全黑）"
+        return super().validate(retries=retries, delay=delay)
 
     def grab(self):
         if not self._up:
             raise CaptureError("not started")
+        type(self).grabs += 1
+        if self.grab_fail:
+            raise CaptureError(f"{self.name} 抓帧失败（模拟窗口最小化）")
         return Frame(image=_FRAME.copy(), source=self.name)
 
     def stop(self):
+        type(self).stopped += 1
         self._up = False
+
+
+_ORDER_NAMES = ["wgc", "dxgi", "mss", "printwindow", "bitblt"]
+
+
+def _make_fake_backend(nm, *, start_fail=False, validate_fail=False):
+    return type(f"Fake_{nm}", (_FakeBase,), {
+        "name": nm, "avail": True, "ok": not start_fail,
+        "validate_fail": validate_fail, "grab_fail": False,
+        "started": 0, "inited": 0, "stopped": 0, "grabs": 0,
+    })
 
 
 class _WgcDown(_FakeBase):
@@ -235,7 +259,158 @@ finally:
     SCAP.AUTO_ORDER = _old_order
 
 print()
-print("四、配置 / 触发器 / GUI 下拉都认 wgc")
+print("四、逐级兜底：每个后端 start / validate 失败都按顺序落到下一个")
+print("-" * 56)
+_old_order = SCAP.AUTO_ORDER
+try:
+    # 依次让前 k 个后端 start 失败，确认落到第 k 个；前面的每个只试一次并 stop 掉
+    for k in range(len(_ORDER_NAMES)):
+        fakes = tuple(
+            _make_fake_backend(nm, start_fail=(i < k)) for i, nm in enumerate(_ORDER_NAMES)
+        )
+        SCAP.AUTO_ORDER = fakes
+        cap = ScreenCapture(0x1234, backend="auto")
+        err = ""
+        try:
+            cap.start()
+        except CaptureError as e:
+            err = str(e)
+        want = _ORDER_NAMES[k]
+        ok = cap.backend is not None and cap.backend.name == want
+        ok = ok and all(f.started == 1 and f.stopped == 1 for f in fakes[:k])
+        ok = ok and fakes[k].started == 1 and all(f.inited == 0 for f in fakes[k + 1:])
+        check(f"逐级兜底：前 {k} 个 start 失败 → 选到 {want}（每个只试一次、失败即 stop）",
+              ok, f"backend={getattr(cap.backend, 'name', None)} started={[f.started for f in fakes]} err={err}")
+        cap.stop()
+
+    # 候选 start 成功但 validate 失败 → 也要落到下一个
+    fakes = list(_make_fake_backend(nm) for nm in _ORDER_NAMES)
+    fakes[1].validate_fail = True           # dxgi 校验失败
+    SCAP.AUTO_ORDER = (fakes[1], fakes[2], fakes[3])
+    cap = ScreenCapture(0x1234, backend="auto")
+    cap.start()
+    check("逐级兜底：第一个候选 validate 失败 → 跳过它选到下一个（mss），失败的那个被 stop",
+          cap.backend is not None and cap.backend.name == "mss"
+          and fakes[1].started == 1 and fakes[1].stopped == 1,
+          f"backend={getattr(cap.backend, 'name', None)} started={fakes[1].started} stopped={fakes[1].stopped}")
+    cap.stop()
+
+    # 全部失败 → 报错里按顺序列出每个后端的名字和原因
+    fakes = tuple(_make_fake_backend(nm, start_fail=True) for nm in _ORDER_NAMES)
+    SCAP.AUTO_ORDER = fakes
+    err = ""
+    try:
+        ScreenCapture(0x1234, backend="auto").start()
+    except CaptureError as e:
+        err = str(e)
+    pos = [err.find(nm) for nm in _ORDER_NAMES]
+    check("逐级兜底：全失败报错列出 5 个后端的原因，且按顺序出现",
+          "所有抓图后端都不可用" in err and all(p >= 0 for p in pos) and pos == sorted(pos)
+          and err.count("start 失败") == 5, err)
+finally:
+    SCAP.AUTO_ORDER = _old_order
+
+print()
+print("五、运行中 grab 连续失败：逐级降级，不重选回同一个、不无限重建")
+print("-" * 56)
+import logging  # noqa: E402
+
+
+class _LogSpy(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.msgs = []
+
+    def emit(self, record):
+        self.msgs.append(record.getMessage())
+
+
+_spy = _LogSpy()
+_cap_log = logging.getLogger("bso_gi.capture")
+_cap_log.addHandler(_spy)
+_old_order = SCAP.AUTO_ORDER
+try:
+    fakes = [_make_fake_backend(nm) for nm in _ORDER_NAMES]
+    SCAP.AUTO_ORDER = tuple(fakes)
+    _spy.msgs.clear()
+    cap = ScreenCapture(0x1234, backend="auto")
+    cap.start()
+    check("运行中降级：auto 先选到 wgc", cap.backend is not None and cap.backend.name == "wgc")
+
+    for step in range(len(_ORDER_NAMES) - 1):
+        cur_i = cap._candidate_index
+        cur_name = cap.backend.name
+        nxt_name = _ORDER_NAMES[cur_i + 1]
+        fakes[cur_i].grab_fail = True
+        for _ in range(2):
+            try:
+                cap.grab()
+            except CaptureError:
+                pass
+        check(f"{cur_name} 连续失败 2 次（未到 3 次）：还停在本后端、不降级",
+              cap.backend is not None and cap.backend.name == cur_name
+              and fakes[cur_i].stopped == 0, f"backend={getattr(cap.backend, 'name', None)}")
+        try:
+            cap.grab()
+        except CaptureError:
+            pass
+        check(f"{cur_name} 连续失败 3 次 → 降级 {nxt_name}（当前后端记住为 {nxt_name}）",
+              cap.backend is not None and cap.backend.name == nxt_name
+              and cap._candidate_index == cur_i + 1,
+              f"backend={getattr(cap.backend, 'name', None)} idx={cap._candidate_index}")
+        check(f"{cur_name} 被停掉、只 start 过 1 次（不重选回同一个）",
+              fakes[cur_i].stopped == 1 and fakes[cur_i].started == 1,
+              f"started={fakes[cur_i].started} stopped={fakes[cur_i].stopped}")
+        want_log = f"{cur_name} 失败 → 降级 {nxt_name}"
+        check(f"降级日志写清「{cur_name} 失败 → 降级 {nxt_name}」",
+              any(want_log in m for m in _spy.msgs), str(_spy.msgs[-2:]))
+        check(f"只有 {nxt_name} 被新启动（其它后面候选没动）",
+              fakes[cur_i + 1].started == 1 and all(f.inited == 0 for f in fakes[cur_i + 2:]),
+              str([f.inited for f in fakes]))
+
+    # 最后一个后端也连续失败 → 没有下一个了：停掉、进入不可用状态，之后 grab 直接报错、不再重建
+    last_i = len(_ORDER_NAMES) - 1
+    fakes[last_i].grab_fail = True
+    for _ in range(3):
+        try:
+            cap.grab()
+        except CaptureError:
+            pass
+    check("最后一个后端连续失败 3 次：没有下一个 → 后端清空、进入不可用状态",
+          cap.backend is None and cap._start_failed, getattr(cap.backend, "name", None))
+    check("最后一个后端的报错列出这一轮降级过的全部后端及原因（wgc…bitblt）",
+          all(nm in (cap.last_error or "") for nm in _ORDER_NAMES)
+          and "后面没有可降级的后端" in (cap.last_error or ""), cap.last_error)
+    before_started = [f.started for f in fakes]
+    before_grabs = [f.grabs for f in fakes]
+    for _ in range(10):
+        try:
+            cap.grab()
+        except CaptureError:
+            pass
+        else:
+            check("后端不可用后 grab 应持续抛错", False)
+            break
+    check("此后 grab 10 次：不再 start / 不再 grab 任何后端（不无限重建）",
+          [f.started for f in fakes] == before_started and [f.grabs for f in fakes] == before_grabs
+          and all(f.started == 1 for f in fakes),
+          f"started={[f.started for f in fakes]}")
+    check("每个后端全程只 start 过 1 次（按 wgc→dxgi→mss→printwindow→bitblt 逐级降）",
+          [f.started for f in fakes] == [1, 1, 1, 1, 1], str([f.started for f in fakes]))
+
+    # 降级后外部重新 start：从候选头再来一轮（能恢复）
+    for f in fakes:
+        f.grab_fail = False
+    cap.start()
+    check("降级到底后外部重新 start：恢复从 wgc 重新选（可恢复）",
+          cap.backend is not None and cap.backend.name == "wgc", getattr(cap.backend, "name", None))
+    cap.stop()
+finally:
+    _cap_log.removeHandler(_spy)
+    SCAP.AUTO_ORDER = _old_order
+
+print()
+print("六、配置 / 触发器 / GUI 下拉都认 wgc")
 print("-" * 56)
 from bso_gi import config as CFG  # noqa: E402
 
@@ -264,7 +439,7 @@ except ImportError as e:  # pragma: no cover
     print(f"  skip  GUI 模块不可用（{e}）")
 
 print()
-print("五、真机抓帧（有前台窗口且系统支持时）")
+print("七、真机抓帧（有前台窗口且系统支持时）")
 print("-" * 56)
 try:
     if WgcBackend.is_available():
