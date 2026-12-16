@@ -47,6 +47,10 @@
 
 > [!NOTE]
 > 下载地址：[⚡GitHub 下载](https://github.com/CRACYHUANHU/BsoGI/releases)
+>
+> 网盘下载：
+> - 夸克网盘：https://pan.quark.cn/s/b099dccb8c11 （口令：`/~825e3d2qGr~:/`）
+> - 百度网盘：https://pan.baidu.com/s/5U6Ikmg9tKNwInohq-uWmmQ
 
 或者直接克隆：
 
