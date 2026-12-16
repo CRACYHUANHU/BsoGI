@@ -304,7 +304,7 @@ def _is_number(value: Any) -> bool:
 # ════════════════════════════════════════════════════════════════════════
 @dataclass
 class CaptureConfig:
-    backend: str = "auto"  # auto / bitblt / printwindow / dxgi / mss
+    backend: str = "auto"  # auto / wgc / dxgi / bitblt / printwindow / mss
     trigger_interval_ms: int = 50  # 实时触发轮询间隔（毫秒）
     debug_save: bool = False
     debug_dir: str = "logs/frames"
@@ -591,7 +591,7 @@ _SECTION_ORDER: tuple[str, ...] = (
 #: 每个段的字段规格。必须覆盖该段 dataclass 的全部字段（tests/test_config_store.py 会检查）。
 _SECTION_SPECS: dict[str, dict[str, FieldSpec]] = {
     "capture": {
-        "backend": FieldSpec("str", choices=("auto", "bitblt", "printwindow", "dxgi", "mss")),
+        "backend": FieldSpec("str", choices=("auto", "wgc", "bitblt", "printwindow", "dxgi", "mss")),
         "trigger_interval_ms": FieldSpec("int", minimum=1),
         "debug_save": FieldSpec("bool"),
         "debug_dir": FieldSpec("str"),

@@ -23,7 +23,7 @@
   * 点「启动」自动拉起启动器 → 点「启动游戏」→ 等游戏窗口 → 点「开始旅程」→ 进入游戏
 * **实时任务**
   * 识别当前画面（模板 / 颜色 / 蓝图 / OCR），按预设流程自动执行
-  * 抓图后端自动降级（DXGI / PrintWindow / BitBlt / mss），黑屏自动换后端
+  * 抓图后端自动降级（WGC / DXGI / PrintWindow / mss / BitBlt），黑屏自动换后端；抓图方式可在「截图器设置 → 截屏模式」或 `configs/app.yaml` 的 `capture.backend` 切换
   * 输入后端自动探测（SendInput / PostMessage / 虚拟手柄）
 * **独立任务**
   * 邮件 / 签到 / 活跃 / 免费礼包一键领取

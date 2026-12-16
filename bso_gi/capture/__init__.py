@@ -18,13 +18,14 @@ from .base import CaptureBackend, CaptureError
 from .frame import Frame
 from .gdi import BitBltBackend, PrintWindowBackend
 from .screen import DxcamBackend, MssBackend
+from .wgc import WgcBackend
 
 log = logging.getLogger(__name__)
 
-# 自动选择顺序：实测速度排序（2026-12-14，在这台机器 1600x1027 窗口上）
-#   dxgi 65fps > mss 32fps ≈ printwindow 32fps > bitblt（独显下常全黑）
-# DXGI 走显卡复制，不经过 GDI，也不受 DWM 合成影响，所以排第一。
+# 自动选择顺序：WGC 窗口级抓屏优先（只抓目标窗口客户区，不受遮挡/其它窗口影响），
+# 不可用或失败时按实测速度排序降级：dxgi 65fps > printwindow 32fps ≈ mss 32fps > bitblt（独显下常全黑）。
 AUTO_ORDER: tuple[Type[CaptureBackend], ...] = (
+    WgcBackend,
     DxcamBackend,
     PrintWindowBackend,
     MssBackend,
@@ -32,6 +33,7 @@ AUTO_ORDER: tuple[Type[CaptureBackend], ...] = (
 )
 
 BACKEND_NAMES = {
+    "wgc": WgcBackend,
     "bitblt": BitBltBackend,
     "printwindow": PrintWindowBackend,
     "dxgi": DxcamBackend,
@@ -72,7 +74,14 @@ class ScreenCapture:
                 if cls is None:
                     raise CaptureError(f"未知抓图后端: {self.backend_name}")
                 if not cls.is_available():
-                    raise CaptureError(f"后端 {cls.name} 依赖缺失")
+                    why = ""
+                    reason_fn = getattr(cls, "unavailable_reason", None)
+                    if callable(reason_fn):
+                        try:
+                            why = str(reason_fn() or "")
+                        except Exception:  # noqa: BLE001
+                            why = ""
+                    raise CaptureError(f"后端 {cls.name} 依赖缺失" + (f"（{why}）" if why else ""))
                 self._candidates = [cls]
             else:
                 self._candidates = [c for c in AUTO_ORDER if c.is_available()]

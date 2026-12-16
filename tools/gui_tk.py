@@ -604,6 +604,7 @@ def build_pipeline_tasks(plan, registry: Optional[dict] = None) -> list:
 #: 启动页「截屏模式」下拉：显示名 → capture.backend
 CAPTURE_MODE_CHOICES: tuple[tuple[str, str], ...] = (
     ("自动", "auto"),
+    ("WGC", "wgc"),
     ("BitBlt", "bitblt"),
     ("DXGI", "dxgi"),
     ("PrintWindow", "printwindow"),
@@ -3033,7 +3034,7 @@ class AppFrame(ttk.Frame):
         self._label(row, '抓图:', 10, DIM).pack(side='left')
         self.var_capture = tk.StringVar(value='auto')
         cb = ttk.Combobox(row, textvariable=self.var_capture, width=15, state='readonly',
-                          values=['auto', 'bitblt', 'printwindow', 'dxgi', 'mss'])
+                          values=['auto', 'wgc', 'bitblt', 'printwindow', 'dxgi', 'mss'])
         cb.pack(side='left', padx=6)
         self._label(row, '输入:', 10, DIM).pack(side='left', padx=(18, 0))
         self.var_input = tk.StringVar(value='auto')

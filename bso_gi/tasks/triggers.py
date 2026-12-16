@@ -396,7 +396,7 @@ def _read_app_cfg_for_engine(config_dir: Optional[str] = None) -> dict:
 def _capture_backend_from_app_cfg(app_cfg: dict) -> str:
     cap = app_cfg.get("capture") if isinstance(app_cfg, dict) else {}
     backend = str((cap or {}).get("backend") or "auto").strip().lower()
-    return backend if backend in ("auto", "bitblt", "dxgi", "printwindow", "mss") else "auto"
+    return backend if backend in ("auto", "wgc", "bitblt", "dxgi", "printwindow", "mss") else "auto"
 
 
 def _default_capture_factory(hwnd: int, backend: str):

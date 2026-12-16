@@ -1,18 +1,21 @@
 """抓图后端基类。
 
-四个实现，能力与适用场景不同，按需选择：
+五个实现，能力与适用场景不同，按需选择：
 
 ===========================  ==========  ==========  =============  ==================
 后端                          需要前台    后台可用    独显全屏       提速
 ===========================  ==========  ==========  =============  ==================
+WGC（窗口级 Windows Graphics Capture） 否  是        可用           中，需 Win10 2004+
 BitBlt（窗口 DC）             否          是          常拿到全黑     最快
 PrintWindow（PW_RENDERFULLCONTENT）  否   是          通常可用       中
 DXGI DesktopDuplication       否          是          可用           快，需要 dxcam
 mss（GDI 屏幕）               是          否          可用           快
 ===========================  ==========  ==========  =============  ==================
 
-选择顺序（auto）：BitBlt → PrintWindow → DXGI → mss，每个都做「非空帧」校验，
+选择顺序（auto）：WGC → DXGI → PrintWindow → mss → BitBlt，每个都做「非空帧」校验，
 第一个能稳定出图的就地采用。校验失败的落到下一个，并在日志里说明原因。
+切换方式：configs/app.yaml 的 capture.backend 改成 wgc / dxgi / bitblt / printwindow / mss，
+或 GUI 设置页「截图器设置 → 截屏模式」选。
 """
 from __future__ import annotations
 

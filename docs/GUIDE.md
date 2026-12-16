@@ -104,7 +104,7 @@ python tools\capture_set.py --batch 你的清单.yaml
 
 ```yaml
 capture:
-  backend: auto        # dxgi / printwindow / mss / bitblt / auto
+  backend: auto        # auto / wgc / dxgi / bitblt / printwindow / mss
 input:
   backend: auto        # postmessage / sendinput / gamepad / auto
   focus_on_demand: true
@@ -114,7 +114,7 @@ behavior:
   long_pause_every: 40
 ```
 
-改完重启生效。
+改完重启生效。抓图方式也可以不改文件：打开界面「截图器设置 → 截屏模式」下拉选 WGC / DXGI / BitBlt / PrintWindow / 自动（写回 `capture.backend`）；`auto` 按 WGC → DXGI → PrintWindow → mss → BitBlt 自动挑，WGC 不可用会自动降级。
 
 ### `configs\tasks\<名字>.yaml` —— 单任务
 

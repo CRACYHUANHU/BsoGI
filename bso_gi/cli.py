@@ -488,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_probe_input)
 
     p = sub.add_parser("run", help="启动助手（CLI 模式）")
-    p.add_argument("--capture", choices=["auto", "bitblt", "printwindow", "dxgi", "mss"])
+    p.add_argument("--capture", choices=["auto", "wgc", "bitblt", "printwindow", "dxgi", "mss"])
     p.add_argument("--input", choices=["auto", "postmessage", "sendinput", "gamepad"])
     p.add_argument("--task", help="只跑指定任务，逗号分隔")
     p.add_argument("--once", action="store_true", help="所有任务跑一遍就退出")
