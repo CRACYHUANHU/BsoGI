@@ -1300,15 +1300,37 @@ class CommissionActivityTask(Task):
         return pick_text_box(items, ("开始匹配",)) is not None
 
     def _pvp_center_env(self, ctx: TaskContext) -> bool:
-        """再进一次委托 → 星协集会 → 奇波对决中心。"""
+        """再进一次委托 → 星协集会 → 点「奇波对决中心」卡片 → 奇波对决中心。
+
+        卡片标题 OCR 常常读不出（203847 只读出 危机讨伐/日渡尘影）→ 用 pvp_center_card 模板
+        （203847 裁出的「奇波对决中心」卡片标题）在 PVP_CENTER_REGION 找；OCR 读到时优先点
+        文字框中心。点了没反应就重新识别卡片再点（≤3 次），进入后确认顶部 多人对决/地区挑战。
+        """
         if not self._go_region_cards(ctx):
             ctx.log.warn("再进委托后没看到星协集会卡片")
             return False
-        self._click_text_or_template(
-            ctx, template="pvp_center_card", region=PVP_CENTER_REGION,
-            texts=("奇波对决中心",))
-        ctx.sleep(1.0)
-        return self._wait_until(ctx, lambda: self._at_pvp_center(ctx), self.open_timeout)
+        for attempt in range(1, 4):
+            if ctx.should_stop():
+                return False
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if self._at_pvp_center(ctx):
+                return True
+            clicked = self._click_text_or_template(
+                ctx, template="pvp_center_card", region=PVP_CENTER_REGION,
+                texts=("奇波对决中心", "奇波对决", "对决中心"))
+            if not clicked:
+                ctx.sleep(self.poll_interval)
+                continue
+            ctx.sleep(1.0)
+            wait = min(5.0, max(0.2, self.open_timeout))
+            if self._wait_until(ctx, lambda: self._at_pvp_center(ctx), wait):
+                ctx.log.info("[确认] 点「奇波对决中心」卡片 → 进入奇波对决中心（第%d次点击）", attempt)
+                return True
+            ctx.log.warn("[未确认] 点「奇波对决中心」卡片后没进入奇波对决中心 → 重新识别卡片再点"
+                         "（第%d/3次）", attempt)
+        return self._wait_until(ctx, lambda: self._at_pvp_center(ctx),
+                                min(3.0, max(0.2, self.open_timeout)))
 
     def _pvp_in_battle(self, ctx: TaskContext) -> bool:
         if self._find_template(ctx, "pvp_pause", PVP_PAUSE_REGION) is not None:

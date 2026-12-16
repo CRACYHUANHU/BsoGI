@@ -460,7 +460,7 @@ battle_auto_off:
   scales: *id003
 pvp_center_card:
   have: true
-  desc: 星协集会页「奇波对决中心」卡片
+  desc: 星协集会页「奇波对决中心」卡片标题（203847 裁出）
   threshold: 0.88
   scales: *id003
 pvp_pause:

@@ -1005,11 +1005,14 @@ check("home_base YAML：点击篮子/出售/看板的 expect 不含当前页也�
       and "订单看板" not in _kw_flat(_by_id["sell_orders"].expect)
       and "家园中枢" not in _kw_flat(_by_id["seed_close"].expect),
       str({i: _kw_flat(_by_id[i].expect) for i in ("basket1", "sell", "sell_orders", "seed_close")}))
-check("home_base YAML：seed_add 用画面变化确认（不是 expect always/延时）",
-      str((_by_id["seed_add"].expect or {}).get("type")) == "frame_diff"
+check("home_base YAML：seed_add 走回调按 OCR 确认（不用 frame_diff 等 25s；expect 是种子仓库页面锚点）",
+      str((_by_id["seed_add"].action or {}).get("type")) == "call"
+      and str((_by_id["seed_add"].action or {}).get("name")) == "seed_add"
+      and not _has_type(_by_id["seed_add"].expect, "frame_diff")
+      and any(k in _kw_flat(_by_id["seed_add"].expect) for k in ("种子仓库", "优先播种高星种子"))
       and all(str((s.expect or {}).get("type")) != "always" for s in sample.steps)
       and str(_by_id["seed_close"].recognize.get("type")) != "always",
-      str(_by_id["seed_add"].expect))
+      str(_by_id["seed_add"].action) + " " + str(_by_id["seed_add"].expect))
 check("home_base YAML：模板恢复为并列候选（识别/确认里都有 type: template）",
       sum(1 for s in sample.steps if _has_tpl(s.recognize)) >= 8
       and any(_has_tpl(s.expect) for s in sample.steps)
@@ -1480,7 +1483,19 @@ def _home_callbacks(ctx):
         ctx.advance_to(7)          # 订单看板处理完回到家园中枢（画面由回调切换）
         return TaskResult.done("订单看板没有「材料不足」的订单")
 
-    return {"goto_hub": goto_hub, "order_board_and_back": order_board}
+    def seed_add(c, step):
+        ctx.calls.append("seed_add")
+        ctx.click(*SEED_ADD_BTN)   # 真实回调点「一键添加」→ 假画面收到点击后切到 changed 场景
+        return {"ok": True, "value": "✓", "message": "种子仓库一键添加成功（待添加槽已填）"}
+
+    return {"goto_hub": goto_hub, "order_board_and_back": order_board,
+            "seed_add": seed_add}
+
+
+def _seed_add_cb(c, step):
+    c.calls.append("seed_add")
+    c.click(*SEED_ADD_BTN)
+    return {"ok": True, "value": "✓", "message": "种子仓库一键添加成功（待添加槽已填）"}
 
 
 def _fast_flow(flow, timeout=0.25):
@@ -1515,15 +1530,15 @@ expected_clicks = [
 check("每次点击都来自当前画面的识别结果（篮1/弹窗X/篮2/出售/订单看板/耕作/收取/种子管理/一键添加）",
       ctx.clicks == expected_clicks and ctx.bad_clicks == [],
       f"{ctx.clicks} != {expected_clicks} bad={ctx.bad_clicks}")
-check("回调按顺序调用：goto_hub → order_board",
-      ctx.calls == ["goto_hub", "order_board"], str(ctx.calls))
+check("回调按顺序调用：goto_hub → order_board → seed_add",
+      ctx.calls == ["goto_hub", "order_board", "seed_add"], str(ctx.calls))
 check("最后关种子仓库 = escape(VK 27)，没有其它坐标兜底点击",
       ("press", 27) in ctx.input.events and len(ctx.clicks) == len(expected_clicks),
       f"events={ctx.input.events} clicks={ctx.clicks}")
 check("日志有 [流] 命中 / [确认] / [流] 完成",
       log_has(ctx, "[流] 命中 basket1") and log_has(ctx, "[确认] 点basket1 → 看到")
       and log_has(ctx, "[确认] 点sell_orders → 看到")
-      and log_has(ctx, "[确认] 点seed_add → 看到画面变化")
+      and log_has(ctx, "步骤 seed_add ✓")
       and log_has(ctx, "[流] 完成 home_base"), log_text(ctx)[-2000:])
 
 print("\nflow：home_base 被「家园等级提升」挡住 → interrupts 关掉后继续")
@@ -1537,7 +1552,8 @@ def _cb_board_levelup(c, s):
 
 
 res = run_flow(ctx, _fast_flow(sample), callbacks={
-    "goto_hub": lambda c, s: True, "order_board_and_back": _cb_board_levelup})
+    "goto_hub": lambda c, s: True, "order_board_and_back": _cb_board_levelup,
+    "seed_add": _seed_add_cb})
 check("家园等级提升弹窗被 [中断] 点空白关闭 → 继续原流程到 done",
       res.verb is Verb.DONE and any(is_blank_click(ctx, x, y) for x, y in ctx.clicks)
       and ctx.bad_clicks == [],
@@ -1558,7 +1574,8 @@ def _cb_board_fail(c, _step):
 
 
 res = run_flow(ctx, _fast_flow(sample), callbacks={
-    "goto_hub": lambda c, s: True, "order_board_and_back": _cb_board_fail})
+    "goto_hub": lambda c, s: True, "order_board_and_back": _cb_board_fail,
+    "seed_add": _seed_add_cb})
 check("订单看板失败：流程继续 DONE、订单看板记 ×，后续 耕作小屋/一键收取/种子管理/一键添加 都 ✓",
       res.verb is Verb.DONE and res.stats.get("订单看板") == "×"
       and res.stats.get("耕作小屋") == "✓" and res.stats.get("一键收取") == "✓"

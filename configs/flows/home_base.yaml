@@ -451,18 +451,22 @@ steps:
       - 待添加
       min_conf: 0.3
   action:
-    type: click
+    type: call
+    name: seed_add
   expect:
-    type: frame_diff
-    region:
-    - 494
-    - 386
-    - 935
-    - 306
-    min_changed: 0.03
-  timeout: 25.0
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 种子仓库
+      - 优先播种高星种子
+      min_conf: 0.3
+    - type: template
+      name: home_seed_add
+      threshold: 0.95
+  timeout: 30.0
   stats_key: 一键添加
-  retry: 1
+  retry: 0
 - id: seed_close
   recognize:
     type: any

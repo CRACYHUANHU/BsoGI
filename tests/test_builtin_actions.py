@@ -662,6 +662,84 @@ ctx = FakeCtx()
 get_actions().press(ctx, "activity")
 check("动作表里的 activity = VK 116（F5）", presses(ctx) == [("press", 116, 0.03)], str(presses(ctx)))
 
+# 种子仓库「一键添加」：点按钮→抓新帧按 OCR 确认（不要只等 frame_diff）；点前就有种子=已添加
+class SeedAddCtx(FakeCtx):
+    def __init__(self, *, fresh=True, adds_on_click=True):
+        super().__init__(found={"home_seed_add"},
+                         texts=[SimpleNamespace(text="种子仓库", box=(887, 259, 142, 57), confidence=0.97),
+                                SimpleNamespace(text="优先播种高星种子", box=(1409, 766, 151, 23),
+                                                confidence=1.0)])
+        self.fresh = fresh
+        self.adds_on_click = adds_on_click
+        self.added = False
+        self.add_clicks = 0
+
+    def read_text(self, region, **kw):
+        if tuple(region) == (500, 440, 900, 260):
+            if self.fresh and not self.added:
+                return [SimpleNamespace(text="待添加", box=(539 + 155 * k, 645, 57, 22),
+                                        confidence=0.9) for k in range(10)]
+            return [SimpleNamespace(text="609", box=(845, 659, 61, 22), confidence=0.98),
+                    SimpleNamespace(text="寺添加", box=(1326, 650, 50, 21), confidence=0.72)]
+        return list(self._texts)
+
+    def find(self, name, **kw):
+        if name == "home_seed_add":
+            return SimpleNamespace(center=(1696, 949), score=1.0)
+        return None
+
+    def click(self, x, y, button="left", jitter=True):
+        super().click(x, y, button=button, jitter=jitter)
+        if abs(x - 1696) <= 6 and abs(y - 949) <= 6:
+            self.add_clicks += 1
+            if self.adds_on_click:
+                self.added = True
+
+
+ctx = SeedAddCtx(fresh=True, adds_on_click=True)
+res = HomeBaseTask({})._cb_seed_add(ctx, None)
+check("一键添加（全空）：点 (1696,949) 1 次 → 待添加 10 个变 1 个/出现种子数字 → 确认成功",
+      res.get("ok") is True and ctx.add_clicks == 1
+      and any("待添加槽已填入种子" in t for _, t in ctx.log.lines),
+      f"res={res} add_clicks={ctx.add_clicks}")
+
+ctx = SeedAddCtx(fresh=False, adds_on_click=True)
+res = HomeBaseTask({})._cb_seed_add(ctx, None)
+check("一键添加（20:34 已添加过、仓库已满）：点 1 次没变化 → 但槽内已有种子（609 + 1 个待添加）→ 按已添加确认",
+      res.get("ok") is True and ctx.add_clicks == 1
+      and any("已添加过，按完成" in t for _, t in ctx.log.lines),
+      f"res={res} add_clicks={ctx.add_clicks}")
+
+ctx = SeedAddCtx(fresh=True, adds_on_click=False)
+res = HomeBaseTask({})._cb_seed_add(ctx, None)
+check("一键添加（全空、点了没反应）：重新识别再点，共 2 次 → 待添加仍空 → 返回失败（defer），不假 done",
+      res.get("ok") is False and ctx.add_clicks == 2
+      and "仍空着" in str(res.get("message", "")),
+      f"res={res} add_clicks={ctx.add_clicks}")
+
+# 点击点核对：模板中心 (1696,949) 偏上 → 用黄色圆钮质心 (≈1695,967) 点更居中
+import cv2 as _cv2
+import numpy as _np
+_ctx = SeedAddCtx(fresh=False)
+_img = _np.zeros((1080, 1920, 3), _np.uint8)
+_cv2.circle(_img, (1696, 968), 40, (0, 230, 255), -1)
+_ctx.grab_or_none = lambda: SimpleNamespace(image=_img)
+_ctx.frame = lambda force=False: SimpleNamespace(image=_img)
+_pt = HomeBaseTask({})._seed_add_point(_ctx)
+check("一键添加点击点：颜色找黄色圆钮质心 ≈(1696,968)，不是模板中心偏上的 (1696,949)",
+      _pt is not None and abs(_pt[0] - 1696) <= 3 and abs(_pt[1] - 968) <= 3,
+      f"pt={_pt}")
+_fp = os.path.join(ROOT, "logs", "now_seed.png")
+if os.path.exists(_fp):
+    _rimg = _cv2.imread(_fp)
+    _rctx = SeedAddCtx(fresh=False)
+    _rctx.grab_or_none = lambda: SimpleNamespace(image=_rimg)
+    _rctx.frame = lambda force=False: SimpleNamespace(image=_rimg)
+    _rpt = HomeBaseTask({})._seed_add_point(_rctx)
+    check("203455 同类实机帧（now_seed）：一键添加点击点落在黄色圆钮内（≈1695,967）",
+          _rpt is not None and 1655 <= _rpt[0] <= 1740 and 955 <= _rpt[1] <= 1005,
+          f"pt={_rpt}")
+
 set_actions(None)
 
 print("-" * 56)

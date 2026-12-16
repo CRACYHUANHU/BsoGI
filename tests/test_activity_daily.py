@@ -376,7 +376,7 @@ class CommissionCtx:
                  dead=False, target_available=True, pvp_match_ok=True,
                  giveup_dialog=True, giveup_region_blind=False,
                  giveup_spaced_confirm=False, mvp_ocr=None, mvp_stubborn=0,
-                 mvp_next_state="crisis_after"):
+                 mvp_next_state="crisis_after", card_stubborn=0):
         self.log = FakeLog()
         self.input = FakeInput(self)
         self.template_dir = EMPTY_TPL
@@ -397,6 +397,7 @@ class CommissionCtx:
         self.mvp_ocr = mvp_ocr or ("AIP", (1382, 309, 247, 87), 0.55)
         self.mvp_stubborn = int(mvp_stubborn)   # 前 N 次点空白画面不变（模拟点击没生效）
         self.mvp_next_state = mvp_next_state    # 点人物中心成功后切到的画面（默认危机讨伐页）
+        self.card_stubborn = int(card_stubborn)  # 前 N 次点「奇波对决中心」卡片画面不变（模拟没生效）
         self.mvp_clicks = 0
         self._stop = False
         self.clicks = []
@@ -444,7 +445,11 @@ class CommissionCtx:
         elif s == "region" and _near(x, y, 1269, 803, 30):
             self.state = "crisis"; ok = True
         elif s == "region" and _near(x, y, 1356, 279, 25):
-            self.state = "pvp_center"; ok = True
+            if self.card_stubborn > 0:
+                self.card_stubborn -= 1
+                ok = True          # 合法点击但画面没变（重试）
+            else:
+                self.state = "pvp_center"; ok = True
         elif s == "crisis" and _near(x, y, 90, 268, 20):
             self.state = "crisis_lv30"; ok = True
         elif s == "crisis_lv30" and _near(x, y, 326, 208, 30):
@@ -1759,6 +1764,60 @@ check("确认框：OCR 只读「取消」+「耳消」→ 取消按钮右移 200
       _ok is True and (1150, 500) in ctx.clicks
       and any("右移估算确认按钮" in str(x) for x in ctx.log.lines),
       f"ok={_ok} clicks={ctx.clicks}")
+
+print()
+print("commission_activity：星协集会 → 奇波对决中心（203847 快照：OCR 读不出、模板兜底、没反应重试）")
+import cv2 as _cv2
+_tpl = _cv2.imread(os.path.join(ROOT, "templates", "pvp_center_card.png"))
+_fr = _cv2.imread(os.path.join(ROOT, "logs", "frames",
+                               "scheduler-flow-fail-commission_activity-pvp_center-203847.png"))
+if _tpl is not None and _fr is not None:
+    _best = 0.0
+    _pt = None
+    for _sc in (0.95, 0.98, 1.0, 1.02, 1.05):
+        _t = _tpl if _sc == 1.0 else _cv2.resize(_tpl, None, fx=_sc, fy=_sc,
+                                                interpolation=_cv2.INTER_AREA)
+        _r = _cv2.matchTemplate(_fr, _t, _cv2.TM_CCOEFF_NORMED)
+        _, _mx, _, _loc = _cv2.minMaxLoc(_r)
+        if _mx > _best:
+            _best = float(_mx)
+            _pt = (_loc[0] + _t.shape[1] // 2, _loc[1] + _t.shape[0] // 2)
+    check("203847 快照：pvp_center_card 新模板命中「奇波对决中心」卡片标题（≥0.95，中心≈(1352,276)）",
+          _best >= 0.95 and _pt is not None and abs(_pt[0] - 1352) <= 6 and abs(_pt[1] - 276) <= 6,
+          f"score={_best:.3f} pt={_pt}")
+    _other = _cv2.imread(os.path.join(ROOT, "logs", "lead_commission.png"))
+    if _other is not None:
+        _r2 = _cv2.matchTemplate(_other, _tpl, _cv2.TM_CCOEFF_NORMED)
+        _, _mx2, _, _ = _cv2.minMaxLoc(_r2)
+        check("pvp_center_card 新模板在委托首页不误命中（<0.88）", float(_mx2) < 0.88,
+              f"score={float(_mx2):.3f}")
+
+ctx = CommissionCtx(state="region")
+ok = CommissionActivityTask(dict(FAST_CFG))._pvp_center_env(ctx)
+check("星协集会卡片页（OCR 没读出奇波对决中心）→ 模板 pvp_center_card 点 (1356,279) → 奇波对决中心",
+      ok is True and ctx.state == "pvp_center" and ctx.clicks == [(1356, 279)],
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks}")
+
+ctx = CommissionCtx(state="region", card_stubborn=1)
+ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._pvp_center_env(ctx)
+check("点卡片第 1 次没反应 → 重新识别再点（共 2 次）→ 奇波对决中心",
+      ok is True and ctx.state == "pvp_center" and ctx.clicks == [(1356, 279), (1356, 279)]
+      and any("重新识别卡片再点" in t and "第1/3次" in t for _, t in ctx.log.lines),
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks}")
+
+
+class _PvpOcrCtx(CommissionCtx):
+    def read_text(self, region, min_conf=0.4):
+        if tuple(region) == ca.PVP_CENTER_REGION:
+            return [FakeText("奇波对决中心", (1270, 262, 165, 40), 0.8)]
+        return super().read_text(region, min_conf=min_conf)
+
+
+ctx = _PvpOcrCtx(state="region")
+ok = CommissionActivityTask(dict(FAST_CFG))._pvp_center_env(ctx)
+check("OCR 读到「奇波对决中心」→ 点文字框中心 (1352,282) 进入奇波对决中心",
+      ok is True and ctx.state == "pvp_center" and ctx.clicks == [(1352, 282)],
+      f"ok={ok} state={ctx.state} clicks={ctx.clicks}")
 
 print("--------------------------------------------------------------")
 if fails == 0:
