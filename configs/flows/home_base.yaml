@@ -240,7 +240,15 @@ steps:
       - 订单看
       min_conf: 0.3
   action:
-    type: click
+    type: click_tab
+    verify_region:
+    - 200
+    - 60
+    - 1620
+    - 900
+    min_changed: 0.2
+    verify_timeout: 2.0
+    max_clicks: 3
   expect:
     type: any
     of:
@@ -255,7 +263,7 @@ steps:
       - 材料不足
       min_conf: 0.3
   timeout: 40.0
-  retry: 1
+  retry: 0
 - id: order_board
   recognize:
     type: any

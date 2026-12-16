@@ -715,6 +715,8 @@ class FlowRunner:
             return "点空白处关闭"
         if t == "close_popup":
             return "关弹窗（popup_close 模板 → OCR X → 点空白）"
+        if t == "click_tab":
+            return "点 tab 图标（OCR 文字框上方/旁边的图标中心）"
         if t == "click":
             if act.get("template"):
                 return f"点模板 {act['template']}"
@@ -959,6 +961,8 @@ class FlowRunner:
             return ActionOutcome(True, f"形状点击 {kind} ({x},{y})")
         if typ == "close_popup":
             return self._do_close_popup(ctx, act)
+        if typ == "click_tab":
+            return self._do_click_tab(ctx, step, act, hit)
         if typ == "click":
             return self._do_click(ctx, act, hit)
         if typ == "key":
@@ -1053,6 +1057,128 @@ class FlowRunner:
             pass
         _safe_invalidate(ctx)
         return ActionOutcome(True, f"关闭弹窗（{target}）")
+
+    @staticmethod
+    def _frame_changed_ratio(before: Any, after: Any, region=None,
+                             pixel_delta: int = 25) -> float:
+        """两帧画面变化像素占比（0~1）；region 为客户区坐标，图缺失/尺寸不符返回 0。"""
+        a = getattr(before, "image", None)
+        b = getattr(after, "image", None)
+        if a is None or b is None:
+            return 0.0
+        try:
+            import numpy as _np
+            ox, oy = getattr(before, "offset", (0, 0)) or (0, 0)
+            if region is not None:
+                rx, ry, rw, rh = [int(v) for v in region]
+                x0, y0 = rx - int(ox), ry - int(oy)
+                x1, y1 = x0 + rw, y0 + rh
+                if x0 < 0 or y0 < 0:
+                    return 0.0
+                a = a[y0:y1, x0:x1, :3]
+                b = b[y0:y1, x0:x1, :3]
+            else:
+                a = a[:, :, :3]
+                b = b[:, :, :3]
+            if a.size == 0 or b.size == 0 or a.shape != b.shape:
+                return 0.0
+            d = _np.abs(a.astype("int16") - b.astype("int16")).max(axis=2)
+            return float((d > int(pixel_delta)).mean())
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _do_click_tab(self, ctx: Any, step: Any, act: Mapping[str, Any],
+                      hit: Hit) -> ActionOutcome:
+        """点带文字的图标 tab：OCR 文字框 → 图标中心（不点文字），短窗口没变化就重识别再点。
+
+        - 图标位置由 ``shapes.find_tab_icon`` 在文字框上方/旁边定位（形状/颜色）；
+          识别结果若是模板/形状（整个 tab 块），取其下沿当文字带再找图标；都没找到不点文字。
+        - 点后 ≤``verify_timeout``（默认/上限 2s）抓几帧和点前画面比变化；画面没变立即
+          重新识别文字框+图标再点，最多 ``max_clicks``（默认 3）次；仍没变直接失败，
+          不干等 expect 的 25–40s 超时。
+        """
+        max_clicks = max(1, int(act.get("max_clicks", 3) or 3))
+        verify_timeout = min(2.0, max(0.2, float(act.get("verify_timeout", 2.0))))
+        min_changed = float(act.get("min_changed", 0.2))
+        verify_region = act.get("verify_region")
+        if verify_region is not None:
+            verify_region = tuple(int(v) for v in verify_region)
+        poll = max(0.05, float(act.get("verify_poll", 0.4)))
+        grabs = max(1, int(round(verify_timeout / poll)))
+        button = str(act.get("button") or "left")
+        rec_spec = act.get("recognize") or (step.recognize if step is not None else None)
+        cur_hit = hit
+        last_err = ""
+        for click_no in range(1, max_clicks + 1):
+            if ctx.should_stop():
+                return ActionOutcome(False, "已取消")
+            frame = _fresh_frame(ctx)
+            if click_no > 1 and rec_spec is not None:
+                cur_hit = self._recognize(ctx, rec_spec, frame)
+            box = getattr(cur_hit, "box", None) if cur_hit is not None else None
+            kind = str(getattr(cur_hit, "kind", "") or "") if cur_hit is not None else ""
+            point: Optional[tuple[int, int]] = None
+            if box is not None:
+                text_box = tuple(int(v) for v in box)
+                if kind != "ocr_text":
+                    # 模板/形状命中的是整个 tab 块（图标+文字）：取块的下沿当文字带
+                    bx, by, bw, bh = text_box
+                    text_box = (bx, by + int(bh * 0.72), bw, max(1, int(bh * 0.28)))
+                try:
+                    from ..vision.shapes import find_tab_icon
+                    icon = find_tab_icon(frame, text_box)
+                except Exception:  # noqa: BLE001
+                    icon = None
+                if icon is not None:
+                    point = (int(icon.center[0]), int(icon.center[1]))
+                    self._log(ctx, "info",
+                              "[流] tab 图标定位：文字框 %s 上方/旁边图标 %s conf=%.2f（不点文字中心）",
+                              tuple(text_box), point, icon.confidence)
+            if point is None and kind != "ocr_text" and cur_hit is not None \
+                    and cur_hit.center is not None:
+                point = (int(cur_hit.center[0]), int(cur_hit.center[1]))
+            if point is None:
+                last_err = "没找到 tab 图标（文字框上方/旁边没有图标），不点文字"
+                self._log(ctx, "warn", "[没找到] %s（第%d/%d次）", last_err, click_no, max_clicks)
+                continue
+            x, y = point
+            pre = frame
+            self._log(ctx, "action", "[流] 点击 tab 图标 (%d,%d)（第%d/%d次，不点文字中心）",
+                      x, y, click_no, max_clicks)
+            try:
+                ctx.click(x, y, button=button)
+            except TypeError:
+                try:
+                    ctx.click(x, y)
+                except Exception as e:  # noqa: BLE001
+                    return ActionOutcome(False, f"点击 tab 图标失败: {e}")
+            except Exception as e:  # noqa: BLE001
+                return ActionOutcome(False, f"点击 tab 图标失败: {e}")
+            changed_ratio = 0.0
+            changed = False
+            for _ in range(grabs):
+                try:
+                    ctx.sleep(poll)
+                except Exception:  # noqa: BLE001
+                    pass
+                _safe_invalidate(ctx)
+                post = _fresh_frame(ctx)
+                changed_ratio = max(
+                    changed_ratio,
+                    self._frame_changed_ratio(pre, post, verify_region))
+                if changed_ratio >= min_changed:
+                    changed = True
+                    break
+            if changed:
+                self._log(ctx, "info", "[确认] 点 tab 图标 (%d,%d) → 画面变化 %.1f%%（≥%.0f%%）",
+                          x, y, changed_ratio * 100.0, min_changed * 100.0)
+                _safe_invalidate(ctx)
+                return ActionOutcome(True, f"点击 tab 图标 ({x},{y})，画面变化 {changed_ratio:.0%}")
+            last_err = (f"点 tab 图标 ({x},{y}) 后 {verify_timeout:.1f}s 内画面没变"
+                        f"（变化 {changed_ratio:.1%}）")
+            self._log(ctx, "warn", "[未确认] %s，重新识别图标再点（第%d/%d次）",
+                      last_err, click_no, max_clicks)
+        return ActionOutcome(False, f"tab 图标点了 {max_clicks} 次仍没切页：{last_err}")
 
     def _do_click(self, ctx: Any, act: Mapping[str, Any], hit: Hit) -> ActionOutcome:
         center: Optional[tuple[int, int]] = None

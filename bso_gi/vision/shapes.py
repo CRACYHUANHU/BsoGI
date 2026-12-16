@@ -490,10 +490,123 @@ def find_envelope(image: Any, region: Optional[tuple[int, int, int, int]] = None
     return best
 
 
+# ── 4) 带文字的图标 tab：文字框 → 上方/旁边的图标中心 ───────────────────────
+TAB_ICON_UP = 150              # 文字框上方搜索高度（1080p px）
+TAB_ICON_SIDE = 150            # 上方找不到时，文字左右两侧搜索宽度
+TAB_ICON_V_MIN = 160           # 图标亮像素下限（HSV V）
+TAB_ICON_S_MAX = 90            # 图标低饱和上限（挡住彩色背景）
+TAB_ICON_MIN_AREA = 250        # 图标块最小面积（1080p）
+TAB_ICON_MAX_GAP = 80          # 图标底边到文字框顶边的最大间距（1080p）
+TAB_ICON_CLOSE_KERNEL = 5
+
+
+def _tab_icon_candidates(mask: np.ndarray, x0: int, y0: int, min_area: float,
+                         s: float) -> list[dict]:
+    """在 mask 的子区域里找图标块（bbox + 面积）；x0/y0 是子区域在整图里的原点。"""
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
+                              _ellipse(max(3, int(round(TAB_ICON_CLOSE_KERNEL * s)))))
+    n, _labels, stats, _cent = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    out: list[dict] = []
+    for i in range(1, n):
+        x, y, w, h, area = [int(v) for v in stats[i]]
+        if area < min_area:
+            continue
+        ar = w / float(max(1, h))
+        if ar < 0.4 or ar > 2.5:
+            continue
+        out.append({"x": x0 + x, "y": y0 + y, "w": w, "h": h, "area": area})
+    return out
+
+
+def find_tab_icon(image: Any, text_box: tuple[int, int, int, int], *,
+                  v_min: int = TAB_ICON_V_MIN, s_max: int = TAB_ICON_S_MAX,
+                  up: int = TAB_ICON_UP, side: int = TAB_ICON_SIDE,
+                  min_area: int = TAB_ICON_MIN_AREA,
+                  max_gap: int = TAB_ICON_MAX_GAP) -> Optional[ShapeHit]:
+    """找文字标签对应的 tab 图标中心（点图标，不点文字）。
+
+    ``text_box`` 是 OCR 文字框（客户区坐标 x,y,w,h）。先在文字框**上方**找最近的亮色
+    图标块；上方没有再看左右两侧。返回 ``ShapeHit(kind="tab_icon")``，None 表示没找到。
+
+    实测（logs/frames/scheduler-flow-fail-home_base-sell_orders-120642.png，出售页底部 tab）：
+    订单看板文字框 (45,1025,98,29) → 图标 bbox (30,895,122,123) 中心 (91,956)；
+    行商手记文字框 (37,838,105,40) → 白图标 (80,798,34,30) 中心 (97,813)。
+
+    图标可点区域是圆形图标本身，文字中心 (94,1039) 点了不切页，所以点击必须用这里的中心。
+    """
+    img, off_x, off_y = _as_bgr(image)
+    if img is None or text_box is None:
+        return None
+    try:
+        bx, by, bw, bh = [int(v) for v in text_box]
+    except (TypeError, ValueError):
+        return None
+    if bw <= 0 or bh <= 0:
+        return None
+    s = _scale(img)
+    h_img, w_img = img.shape[:2]
+    # 客户区 → 图像坐标
+    tx, ty = bx - off_x, by - off_y
+    if tx >= w_img or ty >= h_img or tx + bw <= 0 or ty + bh <= 0:
+        return None
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    sat, val = hsv[:, :, 1], hsv[:, :, 2]
+    mask = (((val >= int(v_min)) & (sat <= int(s_max))).astype(np.uint8)) * 255
+    area_lo = max(40.0, float(min_area) * s * s)
+    gap_max = max(8, int(round(float(max_gap) * s)))
+    cx = tx + bw / 2.0
+
+    def _best(cands: list[dict], gap_fn) -> Optional[ShapeHit]:
+        best, best_key = None, None
+        for c in cands:
+            gap = gap_fn(c)
+            if gap < -int(4 * s) or gap > gap_max:
+                continue
+            bbox_cx = c["x"] + c["w"] / 2.0
+            key = (gap, -c["area"], abs(bbox_cx - cx))
+            if best_key is None or key < best_key:
+                best, best_key = c, key
+        if best is None:
+            return None
+        fill = best["area"] / float(max(1, best["w"] * best["h"]))
+        conf = _clamp01(0.5 + 0.3 * _clamp01(best["area"] / (4000.0 * s * s)) + 0.2 * fill)
+        return ShapeHit("tab_icon", best["x"] + off_x, best["y"] + off_y,
+                        best["w"], best["h"], round(conf, 3),
+                        {"area": best["area"], "fill": round(fill, 2),
+                         "gap": round(gap_fn(best), 1)})
+
+    # 1) 上方：以文字框中心线为轴，向上 up 像素
+    half = int(max(max(bw, 60 * s) * 1.6, 120 * s))
+    ax0, ax1 = max(0, int(cx - half)), min(w_img, int(cx + half))
+    ay0, ay1 = max(0, ty - int(round(up * s))), max(0, ty - 2)
+    if ax1 > ax0 and ay1 > ay0:
+        sub = mask[ay0:ay1, ax0:ax1]
+        cands = _tab_icon_candidates(sub, ax0, ay0, area_lo, s)
+        hit = _best(cands, lambda c: ty - (c["y"] + c["h"]))
+        if hit is not None:
+            return hit
+    # 2) 左右两侧（若某页 tab 是图标在文字旁边）
+    sx0, sx1 = max(0, tx - int(round(side * s))), min(w_img, tx + bw + int(round(side * s)))
+    sy0, sy1 = max(0, ty - int(round(bh * 0.8))), min(h_img, ty + bh + int(round(bh * 0.8)))
+    if sx1 > sx0 and sy1 > sy0:
+        sub = mask[sy0:sy1, sx0:sx1]
+        cands = _tab_icon_candidates(sub, sx0, sy0, area_lo, s)
+        # 排除压在文字框身上的块
+        side_c = [c for c in cands
+                  if c["x"] + c["w"] <= tx + 2 or c["x"] >= tx + bw - 2]
+        def _side_gap(c: dict) -> float:
+            if c["x"] + c["w"] <= tx + 2:
+                return float(tx - (c["x"] + c["w"]))
+            return float(c["x"] - (tx + bw))
+        return _best(side_c, _side_gap)
+    return None
+
+
 __all__ = [
     "ShapeHit",
     "find_close_x",
     "find_bright_targets",
     "find_icon_shape",
     "find_envelope",
+    "find_tab_icon",
 ]

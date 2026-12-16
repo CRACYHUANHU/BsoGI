@@ -1022,6 +1022,12 @@ check("各 flow 模板恢复为并列候选（home/claim/activity/order/commissi
            for name, f in all_flows.items()}))
 _rp = next(i for i in sample.interrupts if i.id == "reward_popup")
 check("_common reward_popup 的 ESC 限次（≤5）", _rp.max_times <= 5, str(_rp.max_times))
+check("home_base YAML：sell_orders 走 click_tab（点文字上方/旁边图标；≤2s 短确认、最多 3 次、不干等 expect）",
+      str((_by_id["sell_orders"].action or {}).get("type")) == "click_tab"
+      and float(_by_id["sell_orders"].action.get("verify_timeout", 9)) <= 2.0
+      and int(_by_id["sell_orders"].action.get("max_clicks", 0)) == 3
+      and _by_id["sell_orders"].retry == 0,
+      str(_by_id["sell_orders"].action))
 _common_ids = [i.id for i in sample.interrupts]
 check("_common.yaml 自动合并：所有流程带 interrupts（家园等级提升/奖励弹窗/月卡）",
       all(x in _common_ids for x in ("home_level_up", "reward_popup", "monthly_card"))
@@ -1135,6 +1141,69 @@ check("frame_diff：点完画面没变化 → expect 不成立 → defer（不�
       res.verb is Verb.DEFER and ctx.clicks == [], f"{res.verb} {res.message}")
 
 
+print("\nflow：click_tab —— 点 OCR 文字框上方/旁边的图标（不点文字）；短窗口没变化就重识别再点")
+print("-" * 58)
+
+
+def _tab_scene(icon=True):
+    img = make_scene(close_x=False, brights=(), envelope=False)
+    if icon:
+        cv2.circle(img, (100, 950), 20, (225, 228, 232), -1)   # 文字上方的亮色 tab 图标
+    return img
+
+
+# ① 点图标：OCR 文字框 (80,990,40,20) 中心 (100,1000)；图标中心 (100,950) 才是点击点
+ctx = FakeFlowCtx(image=_tab_scene(icon=True))
+ctx.ocr_items = [FakeText("订单看板", (80, 990, 40, 20), 0.98)]
+flow = flow_from_dict({
+    "name": "t_click_tab_ok", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [{"id": "tab", "recognize": {"type": "ocr_text", "keywords": ["订单看板"]},
+               "action": {"type": "click_tab", "verify_region": [200, 60, 1620, 900],
+                          "min_changed": 0.2, "verify_timeout": 0.4, "verify_poll": 0.1,
+                          "max_clicks": 3}}],
+})
+
+
+def _tab_ok_hook(x, y):
+    if (x, y) == (100, 950):
+        img = ctx.image.copy()
+        img[80:850, 250:1600] = (80, 160, 120)      # 模拟切到订单看板页
+        ctx.set_image(img)
+
+
+ctx.click_hook = _tab_ok_hook
+res = run_flow(ctx, flow)
+check("click_tab：点的是文字上方图标中心 (100,950)，不是文字中心 (100,1000)；画面变化后确认成功",
+      res.verb is Verb.DONE and ctx.clicks == [(100, 950)]
+      and log_has(ctx, "tab 图标定位") and not log_has(ctx, "[未确认]"),
+      f"{res.verb} {res.message} clicks={ctx.clicks}")
+
+# ② 点了图标画面不变 → 短窗口（≤2s）内重识别再点，最多 3 次后 defer（不干等 expect 超时）
+ctx = FakeFlowCtx(image=_tab_scene(icon=True))
+ctx.ocr_items = [FakeText("订单看板", (80, 990, 40, 20), 0.98)]
+flow = flow_from_dict({
+    "name": "t_click_tab_nochange", "defaults": {"timeout": 0.2, "poll_interval": 0.01},
+    "steps": [{"id": "tab", "recognize": {"type": "ocr_text", "keywords": ["订单看板"]},
+               "action": {"type": "click_tab", "verify_region": [200, 60, 1620, 900],
+                          "min_changed": 0.2, "verify_timeout": 0.4, "verify_poll": 0.1,
+                          "max_clicks": 3},
+               "expect": {"type": "template", "name": "next_page"}}],
+})
+res = run_flow(ctx, flow)
+check("click_tab：画面没变 → 最多 3 次点图标（每次都重识别），短窗口后立刻 defer、不干等 expect",
+      res.verb is Verb.DEFER and ctx.clicks == [(100, 950)] * 3
+      and sum(ctx.sleeps) <= 3.0 and "3 次" in res.message,
+      f"{res.verb} {res.message} clicks={ctx.clicks} sleeps={ctx.sleeps}")
+
+# ③ 文字上方没有图标 → 不点文字、不盲点，defer
+ctx = FakeFlowCtx(image=_tab_scene(icon=False))
+ctx.ocr_items = [FakeText("订单看板", (80, 990, 40, 20), 0.98)]
+res = run_flow(ctx, flow)
+check("click_tab：文字框上方没有图标 → 不点文字（clicks 为空）→ defer",
+      res.verb is Verb.DEFER and ctx.clicks == [] and log_has(ctx, "不点文字"),
+      f"{res.verb} {res.message} clicks={ctx.clicks}")
+
+
 def _ocr_at(text, x, y):
     return FakeText(text, (x - 20, y - 10, 40, 20), 0.98)
 
@@ -1143,7 +1212,8 @@ def _ocr_at(text, x, y):
 HUB_TEXT = (120, 42)
 POPUP_TEXT = (962, 349)
 SELL_BTN = (305, 850)
-SELL_ORDERS_BTN = (100, 1000)
+SELL_ORDERS_BTN = (100, 1000)       # 「订单看板」文字标签中心（不是可点区域）
+SELL_ORDERS_ICON = (100, 950)       # 文字上方/旁边的 tab 图标中心（真正要点的位置）
 BAG_TEXT = (740, 209)
 FARM_BTN = (1293, 985)
 COLLECT_BTN = (1385, 930)
@@ -1172,16 +1242,20 @@ def _popup_scene():
 
 
 def _sell_scene():
+    img = make_scene(close_x=False, brights=(), envelope=False)
+    cv2.circle(img, SELL_ORDERS_ICON, 20, (225, 228, 232), -1)   # 订单看板 tab 图标（低饱和亮块）
     return {"ocr": [_ocr_at("我的背包", *BAG_TEXT), _ocr_at("订单看板", *SELL_ORDERS_BTN)],
             "tpl": {"sell_page_title": SELL_TITLE, "sell_page_orders": SELL_ORDERS_BTN},
-            "img": make_scene(close_x=False, brights=(), envelope=False)}
+            "img": img}
 
 
 def _board_scene():
+    img = make_scene(close_x=False, brights=(), envelope=False)
+    img[80:850, 250:1600] = (80, 160, 120)      # 订单看板页内容（与出售页画面明显不同）
     return {"ocr": [_ocr_at("订单上限", 1600, 100), _ocr_at("提交材料", 500, 600),
                     _ocr_at("总刷新次数", 1600, 1000)],
             "tpl": {"order_board_title": BOARD_TITLE},
-            "img": make_scene(close_x=False, brights=(), envelope=False)}
+            "img": img}
 
 
 def _farm_scene():
@@ -1209,7 +1283,7 @@ def _home_stages():
         {"scene": _hub_scene(), "click": BASKET2_POS},
         {"scene": _popup_scene(), "click": CLOSE_X_POS},
         {"scene": _hub_scene(), "click": SELL_BTN},
-        {"scene": _sell_scene(), "click": SELL_ORDERS_BTN},
+        {"scene": _sell_scene(), "click": SELL_ORDERS_ICON},
         {"scene": _board_scene(), "click": None},          # order_board 回调把画面带回中枢
         {"scene": _hub_scene(), "click": FARM_BTN},
         {"scene": _farm_scene(), "click": COLLECT_BTN},
@@ -1305,7 +1379,7 @@ check("样板流程 stats 与旧任务字段等价（各步 ✓；订单看板�
       str(res.stats))
 expected_clicks = [
     BASKET1_POS, CLOSE_X_POS, BASKET2_POS, CLOSE_X_POS,
-    SELL_BTN, SELL_ORDERS_BTN, FARM_BTN, COLLECT_BTN,
+    SELL_BTN, SELL_ORDERS_ICON, FARM_BTN, COLLECT_BTN,
     CLOSE_X_POS, SEED_MANAGE_BTN, SEED_ADD_BTN,
 ]
 check("每次点击都来自当前画面的识别结果（篮1/弹窗X/篮2/出售/订单看板/耕作/收取/种子管理/一键添加）",

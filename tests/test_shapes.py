@@ -314,6 +314,37 @@ else:
     check("b_esc_menu 裁剪帧 offset=(150,60) → 信封中心回到 (281,116)",
           e_sub is not None and near(e_sub.center, (281, 116), 4), e_sub.describe() if e_sub else "None")
 
+# ════════════════════════════════════════════════════════════════════════
+print()
+print("五、真实帧：find_tab_icon（带文字的图标 tab → 点文字上方的图标，不点文字）")
+print("-" * 56)
+
+sell_fail = load("frames/scheduler-flow-fail-home_base-sell_orders-120642.png")
+if sell_fail is None:
+    print("  跳过（缺少 logs/frames/scheduler-flow-fail-home_base-sell_orders-120642.png）")
+else:
+    h = S.find_tab_icon(sell_fail, (45, 1025, 98, 29))
+    check("120642 出售页：订单看板文字框 (45,1025,98,29) → 上方图标中心≈(91,956)，不是文字中心 (94,1039)",
+          h is not None and h.kind == "tab_icon" and near(h.center, (91, 956), 6)
+          and abs(h.center[1] - 1039) > 40, h.describe() if h else "None")
+    check("tab_icon 特征带 area/fill/gap",
+          h is not None and all(k in h.features for k in ("area", "fill", "gap")),
+          str(h.features if h else None))
+    h2 = S.find_tab_icon(sell_fail, (37, 838, 105, 40))
+    check("120642 出售页：行商手记文字框 → 上方图标中心≈(97,813)",
+          h2 is not None and near(h2.center, (97, 813), 8), h2.describe() if h2 else "None")
+    h3 = S.find_tab_icon(sell_fail, (666, 184, 140, 51))
+    check("120642：「我的背包」是面板标题、上方没有 tab 图标 → None（不误点）",
+          h3 is None, h3.describe() if h3 else "None")
+    # 合成图：文字上方画亮色图标 → 找到；不画 → None
+    syn_tab = np.full((300, 300, 3), 40, np.uint8)
+    cv2.circle(syn_tab, (150, 220), 25, (228, 232, 236), -1)
+    ht = S.find_tab_icon(syn_tab, (120, 270, 60, 20))
+    check("合成：文字上方亮色图标 → 中心 (150,220)",
+          ht is not None and near(ht.center, (150, 220), 4), ht.describe() if ht else "None")
+    check("合成：文字上方没有图标 → None", S.find_tab_icon(np.full((300, 300, 3), 40, np.uint8),
+                                                          (120, 270, 60, 20)) is None)
+
 print()
 print("-" * 56)
 print("全部通过" if fails == 0 else f"{fails} 个失败")
