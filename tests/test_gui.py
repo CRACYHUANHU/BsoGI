@@ -47,17 +47,19 @@ root.update_idletasks()
 check("AppFrame 建好了", app is not None)
 
 # 首页：8 个导航入口（启动 / 实时触发 / 独立任务 / 一条龙 /
-# 辅助操控 / 运行日志 / 环境检测 / 设置）
+# 运行日志 / 环境检测 / 设置 / 开发者（最下面））
 check("有左侧导航按钮", hasattr(app, "_nav_buttons") and len(app._nav_buttons) == 8,
       str(getattr(app, "_nav_buttons", None) and len(app._nav_buttons)))
-check("有 8 个主页面 + 旧页签别名", hasattr(app, "_pages") and len(app._pages) == 10,
+check("有 8 个主页面 + 旧页签别名", hasattr(app, "_pages") and len(app._pages) == 11,
       str(getattr(app, "_pages", None) and len(app._pages)))
 names = list(app._nav_buttons.keys())
-check("页面键名完整",
-      names == ["home", "trigger", "tasks", "pipeline", "tools", "log", "status", "settings"],
+check("页面键名完整（开发者单独一项在导航最下面）",
+      names == ["home", "trigger", "tasks", "pipeline", "log", "status", "settings", "developer"],
       str(names))
 check("首页和旧页签容器都存在",
       all(k in app._pages for k in ("home", "status", "task", "log", "tool")))
+check("开发者页承载原辅助操控整页工具（tools/tool 是 developer 别名）",
+      app._pages["developer"] is app._pages["tools"] is app._pages["tool"] and hasattr(app, "txt_tool"))
 
 # 切换页面不抛异常
 try:
@@ -152,10 +154,43 @@ root2.withdraw()
 app2 = gui_tk.AppFrame(root2, config_dir=tmp_cfg)
 root2.update_idletasks()
 
+# 设置页「检查更新」控件
+check("设置页有检查更新（当前版本/检查更新按钮/下载页按钮/状态标签）",
+      all(hasattr(app2, _a) for _a in (
+          "lbl_update_version", "btn_check_update", "btn_update_download", "lbl_update_status")))
+check("当前版本从 bso_gi.__version__ 读取",
+      gui_tk.app_version() in app2.lbl_update_version.cget("text"),
+      app2.lbl_update_version.cget("text"))
+# 纯逻辑：已是最新 / 发现新版本 / 网络失败（不真正联网）
+import gui_tk as _gt
+_cur = _gt.app_version()
+_info_new = app2._apply_update_result(_cur, {"tag_name": "v9.9.9", "name": "新版本", "html_url": "https://example.com/dl"})
+check("检查更新：发现新版本 → 显示 发现新版本 v9.9.9 + 记录下载页 URL",
+      _info_new.get("has_update") is True and "发现新版本" in app2.lbl_update_status.cget("text")
+      and "v9.9.9" in app2.lbl_update_status.cget("text")
+      and app2._update_download_url == "https://example.com/dl", app2.lbl_update_status.cget("text"))
+_opened = []
+_old_open = _gt.webbrowser.open
+_gt.webbrowser.open = lambda url: (_opened.append(url), True)[1]
+try:
+    _ok_dl = app2._open_update_download()
+finally:
+    _gt.webbrowser.open = _old_open
+check("打开下载页按钮 → webbrowser.open(html_url)", _ok_dl is True and _opened == ["https://example.com/dl"], str(_opened))
+_info_latest = app2._apply_update_result(_cur, {"tag_name": "v0.0.1", "name": "", "html_url": "https://example.com/x"})
+check("检查更新：版本不旧 → 已是最新 v当前版本",
+      _info_latest.get("has_update") is False and f"已是最新 v{_cur}" in app2.lbl_update_status.cget("text"),
+      app2.lbl_update_status.cget("text"))
+_info_err = app2._apply_update_result(_cur, None, "URLError: offline")
+check("检查更新：网络失败 → 提示检查更新失败、不崩、下载 URL 清空",
+      _info_err.get("has_update") is False and "检查更新失败" in app2.lbl_update_status.cget("text")
+      and app2._update_download_url == "", app2.lbl_update_status.cget("text"))
+app2._apply_update_result(_cur, {"tag_name": "v9.9.9", "name": "", "html_url": "https://example.com/dl"})
+
 # 页面能切过去
 _ok_switch = True
 try:
-    for _key in ("pipeline", "trigger", "tasks"):
+    for _key in ("pipeline", "trigger", "tasks", "developer", "tools"):
         app2._show_page(_key)
         root2.update_idletasks()
 except Exception as _e:  # noqa: BLE001
@@ -568,6 +603,23 @@ _visible_registry = [n for n, c in _registry.items()
                      if not getattr(c, "hide_in_task_list", False)]
 check("独立任务页是卡片列表（每任务一张卡）",
       bool(_cards) and list(_cards.keys()) == _visible_registry, str(list(_cards.keys())))
+check("独立任务卡片隐藏 示例任务/通道（内部用）",
+      "example" not in _cards and "bridge" not in _cards
+      and all(not getattr(c, "hide_in_task_list", False) for n, c in
+              ((n, _registry[n]) for n in _cards)),
+      str(list(_cards)))
+check("任务声明框架：参数 schema 在任务类上（order_board/home_base）",
+      any(s.key == "produce" for s in getattr(_registry.get("order_board"), "param_schema", ()))
+      and any(s.key == "feed_enabled" for s in getattr(_registry.get("home_base"), "param_schema", ()))
+      and all(hasattr(c, "param_schema") for c in _registry.values()),
+      str([n for n, c in _registry.items() if not hasattr(c, "param_schema")]))
+from types import SimpleNamespace as _SN
+_DummyCls = _SN(label="临时", default_enabled=False, default_interval=120, hide_in_task_list=False,
+                param_schema=(_gt.ParamSpec("foo", "Foo 参数", "int", minimum=0),))
+_dummy_specs = _gt.param_specs_for("dummy_new_task", {"foo": 3, "enabled": False}, registry={"dummy_new_task": _DummyCls})
+check("新增任务只要类上声明 param_schema：GUI 自动生成 启用/间隔 + 自定义参数行",
+      [s.key for s in _dummy_specs] == ["enabled", "interval", "foo"]
+      and _dummy_specs[2].label == "Foo 参数", str([s.key for s in _dummy_specs]))
 _card_keys = ("badge", "title", "desc", "var", "check", "run_btn", "arrow", "body", "config_btn")
 check("卡片有徽章 / 标题 / 说明 / 启用开关 / ▶ 启动 / 箭头 / 配置按钮",
       bool(_cards) and all(all(k in c for k in _card_keys) for c in _cards.values()),
@@ -732,6 +784,94 @@ _ok_del = app2._trigger_delete("测试状态触发")
 check("删除触发器写回 configs/triggers.yaml",
       _ok_del and not any(it.get("name") == "测试状态触发"
                           for it in gui_tk.load_trigger_items(tmp_cfg)))
+
+# ── 实时触发：新条件（OCR/模板/YOLO/AI）+ 新动作（按键/点击/通知）──
+_tv_types = tuple(app2.cb_trg_type.cget("values"))
+_tv_acts = tuple(app2.cb_trg_action.cget("values"))
+check("实时触发：条件类型下拉含 画面状态/OCR关键词/模板/YOLO类别/AI兜底/定时总是/窗口",
+      all(any(x in v for v in _tv_types) for x in ("画面状态", "OCR 关键词", "模板", "YOLO 类别", "AI 兜底", "定时 / 总是", "游戏窗口存在")),
+      str(_tv_types))
+check("实时触发：动作类型下拉含 运行任务/按键/点击/通知",
+      all(any(x in v for v in _tv_acts) for x in ("运行任务", "按键", "点击", "通知")), str(_tv_acts))
+
+app2._trigger_clear_form()
+app2.var_trg_name.set("测试OCR通知")
+app2.var_trg_type.set("OCR 关键词")
+app2.var_trg_interval.set("9")
+app2.var_trg_keywords.set("恭喜获得, 点击下方空白处关闭")
+app2.var_trg_action_type.set("通知")
+app2.var_trg_notify_msg.set("出现奖励弹窗")
+_ok_n1 = app2._trigger_save()
+_it1 = next((it for it in gui_tk.load_trigger_items(tmp_cfg) if it.get("name") == "测试OCR通知"), {})
+check("新触发器 OCR关键词 + 通知 写回 condition/action",
+      _ok_n1 and _it1.get("type") == "ocr"
+      and (_it1.get("condition") or {}).get("keywords") == ["恭喜获得", "点击下方空白处关闭"]
+      and (_it1.get("action") or {}).get("type") == "notify"
+      and (_it1.get("action") or {}).get("message") == "出现奖励弹窗",
+      str(_it1))
+_ok_e1 = app2._trigger_edit("测试OCR通知")
+check("编辑回填：OCR关键词 / 通知内容 / 动作类型",
+      _ok_e1 and app2.var_trg_type.get() == "OCR 关键词"
+      and app2.var_trg_keywords.get() == "恭喜获得, 点击下方空白处关闭"
+      and app2.var_trg_action_type.get() == "通知"
+      and app2.var_trg_notify_msg.get() == "出现奖励弹窗",
+      f"{app2.var_trg_type.get()} / {app2.var_trg_keywords.get()} / {app2.var_trg_action_type.get()}")
+
+app2._trigger_clear_form()
+app2.var_trg_name.set("测试模板按键")
+app2.var_trg_type.set("模板")
+app2.var_trg_interval.set("6")
+app2.var_trg_template.set("hud_minimap")
+app2.var_trg_threshold.set("0.82")
+app2.var_trg_action_type.set("按键")
+app2.var_trg_key.set("escape")
+_ok_n2 = app2._trigger_save()
+_it2 = next((it for it in gui_tk.load_trigger_items(tmp_cfg) if it.get("name") == "测试模板按键"), {})
+check("新触发器 模板 + 按键 写回 condition/action",
+      _ok_n2 and _it2.get("type") == "template"
+      and (_it2.get("condition") or {}).get("template") == "hud_minimap"
+      and abs(float((_it2.get("condition") or {}).get("threshold", 0)) - 0.82) < 1e-6
+      and (_it2.get("action") or {}).get("type") == "key"
+      and (_it2.get("action") or {}).get("key") == "escape", str(_it2))
+
+app2._trigger_clear_form()
+app2.var_trg_name.set("测试YOLO点击")
+app2.var_trg_type.set("YOLO 类别")
+app2.var_trg_interval.set("8")
+app2.var_trg_yolo_classes.set("enemy, boss")
+app2.var_trg_yolo_model.set("combat")
+app2.var_trg_action_type.set("点击")
+app2.var_trg_click_text.set("开始战斗")
+_ok_n3 = app2._trigger_save()
+_it3 = next((it for it in gui_tk.load_trigger_items(tmp_cfg) if it.get("name") == "测试YOLO点击"), {})
+check("新触发器 YOLO类别 + 点击文字 写回 condition/action",
+      _ok_n3 and _it3.get("type") == "yolo"
+      and (_it3.get("condition") or {}).get("classes") == ["enemy", "boss"]
+      and (_it3.get("condition") or {}).get("model") == "combat"
+      and (_it3.get("action") or {}).get("type") == "click"
+      and (_it3.get("action") or {}).get("text") == "开始战斗", str(_it3))
+
+app2._trigger_clear_form()
+app2.var_trg_name.set("测试AI点击坐标")
+app2.var_trg_type.set("AI 兜底")
+app2.var_trg_interval.set("10")
+app2.var_trg_ai_prompt.set("画面里出现确认按钮时点它")
+app2.var_trg_action_type.set("点击")
+app2.var_trg_click_x.set("960")
+app2.var_trg_click_y.set("540")
+_ok_n4 = app2._trigger_save()
+_it4 = next((it for it in gui_tk.load_trigger_items(tmp_cfg) if it.get("name") == "测试AI点击坐标"), {})
+check("新触发器 AI兜底 + 点击坐标 写回 condition/action",
+      _ok_n4 and _it4.get("type") == "ai"
+      and (_it4.get("condition") or {}).get("prompt") == "画面里出现确认按钮时点它"
+      and (_it4.get("action") or {}).get("type") == "click"
+      and (_it4.get("action") or {}).get("x") == 960 and (_it4.get("action") or {}).get("y") == 540,
+      str(_it4))
+for _nm in ("测试OCR通知", "测试模板按键", "测试YOLO点击", "测试AI点击坐标"):
+    app2._trigger_delete(_nm)
+check("新触发器删除干净",
+      not any(it.get("name") in ("测试OCR通知", "测试模板按键", "测试YOLO点击", "测试AI点击坐标")
+              for it in gui_tk.load_trigger_items(tmp_cfg)))
 
 # 执行器启停：先把所有触发器关掉，避免测试中真的去抓游戏画面
 for _e in list(app2._trigger_entries):

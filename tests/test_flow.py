@@ -933,23 +933,24 @@ check("color HSV 模式命中绿色块（min_ratio 过滤）",
 try:
     import cv2 as _cv2
     from bso_gi.tasks.builtin.activity_daily import milestone_box_lit, milestone_color_points
-    _rf = os.path.join(ROOT, "logs", "rec", "v2", "f_0.png")
-    _rimg = _cv2.imread(_rf) if os.path.exists(_rf) else None
-    if _rimg is not None:
-        _lit = [k for k, (x, y) in {"20": (800, 1015), "40": (1016, 1015), "60": (1234, 1015),
-                                     "80": (1439, 1015), "100": (1637, 1015)}.items()
-                if milestone_box_lit(_rimg, x, y)]
-        _cpts = milestone_color_points(_rimg)
-        check("真实帧(v2/f_0)颜色识别能给出亮块候选（多结果）",
-              bool(_lit) and len(_cpts) >= 1,
-              f"lit={_lit} color_pts={_cpts[:3]}")
-        _near_lit = all(any(abs(c[1] - x) <= 45 and abs(c[2] - y) <= 45 for c in _cpts)
-                        for label in _lit
-                        for x, y in [{"20": (800, 1015), "40": (1016, 1015),
-                                      "60": (1234, 1015), "80": (1439, 1015),
-                                      "100": (1637, 1015)}[label]])
-        check("真实帧(v2/f_0)亮块候选与 OCR 40/60 盒位置对齐（≈±45px）",
-              bool(_lit) and _near_lit, f"lit={_lit} color_pts={_cpts[:4]}")
+    _pts_ref = {"20": (796, 993), "40": (1016, 993), "60": (1216, 993),
+                "80": (1426, 993), "100": (1638, 993)}
+    _bp = os.path.join(ROOT, "logs", "b_act_after1.png")
+    if os.path.exists(_bp):
+        _bimg = _cv2.imread(_bp)
+        _lit = [k for k, (x, y) in _pts_ref.items() if milestone_box_lit(_bimg, x, y)]
+        check("真实帧 b_act_after1（日常页 20 盒可领取高亮+红!）：只有 20 盒亮；40..100 不亮",
+              _lit == ["20"], f"lit={_lit}")
+        _cpts = milestone_color_points(_bimg)
+        check("真实帧 b_act_after1：颜色探针只给可领取盒候选（20 盒附近）",
+              any(abs(c[1] - 796) <= 45 and abs(c[2] - 993) <= 50 for c in _cpts)
+              and all(abs(c[1] - 796) <= 60 for c in _cpts), f"cps={_cpts[:4]}")
+    _wp = os.path.join(ROOT, "logs", "real", "activity_weekly_claimed.png")
+    if os.path.exists(_wp):
+        _wimg = _cv2.imread(_wp)
+        _wlit = [k for k, (x, y) in _pts_ref.items() if milestone_box_lit(_wimg, x, y)]
+        check("真实帧 activity_weekly_claimed（周常页 100 盒可领取高亮+红!）：只有 100 盒亮",
+              _wlit == ["100"], f"lit={_wlit}")
     # 颜色双保险/难度选中态辅助函数
     from bso_gi.tasks.builtin.activity_daily import claim_button_claimed_color
     from bso_gi.tasks.builtin.commission_activity import CommissionActivityTask
@@ -1116,9 +1117,16 @@ check("home_base YAML：模板恢复为并列候选（识别/确认里都有 typ
       and any(_has_tpl(s.expect) for s in sample.steps)
       and sum(1 for s in sample.steps if _has_type(s.recognize, "shape")) >= 2,
       str([(s.id, _has_tpl(s.recognize), _has_tpl(s.expect)) for s in sample.steps]))
+_beta_flow_names = {
+    "home_planting", "home_watering", "home_processing", "home_dining",
+    "weekly_tasks", "abyss_shade", "star_atlas", "achievements",
+    "daily_checkin", "monthly_card", "event_checkin", "exploration_collect",
+    "dungeon_event", "shop_economy", "character_growth", "social_association",
+}
 check("各 flow 模板恢复为并列候选（home/claim/activity/order/commission 都含 template）",
       all(any(_has_tpl(s.recognize) or _has_tpl(s.expect) for s in f.steps)
-          for name, f in all_flows.items() if name != "menu_roundtrip"),
+          for name, f in all_flows.items()
+          if name != "menu_roundtrip" and name not in _beta_flow_names),
       str({name: sum(1 for s in f.steps if _has_tpl(s.recognize) or _has_tpl(s.expect))
            for name, f in all_flows.items()}))
 _rp = next(i for i in sample.interrupts if i.id == "reward_popup")

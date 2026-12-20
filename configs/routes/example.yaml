@@ -1,0 +1,57 @@
+# 大世界路线示例。世界坐标（米）按 maps/<map> 的标定换算：
+#   tools/map_learn.py 采底图时用 --origin-x/--origin-y/--meters-per-pixel 写标定，
+#   或者采集后手动改 maps/<map>/map.json 的 calibration。
+# 下面坐标都是占位示例，需要按自己的底图 / 实机标定后替换。
+schema_version: 1
+name: example
+description: 示例路线（家园 → 采集点 → 交互点 → 传送回家园）
+map: maps/main_area
+move:
+  forward_vk: W
+  px_per_deg: 3.0          # 镜头灵敏度：转 1° 需要的鼠标像素（真机标定）
+  turn_tolerance_deg: 10.0
+  arrive_tolerance_m: 0.8
+  key_hold: 0.35           # 每拍按住 W 的秒数
+  tick: 0.15
+  max_seconds: 60          # 单段移动超时
+  turn_max_seconds: 8      # 到点后对齐朝向超时
+  return_timeout: 60       # 闪光暂停后回到原位超时
+flash:
+  enabled: true
+  poll: 0.2
+teleports:
+  home_hub:
+    world: [0.0, 0.0]      # 传送落地点的世界坐标（用来确认到达）
+    click: [960, 540]      # 地图界面上传送点的客户区坐标
+    confirm: [1100, 760]   # 「传送」确认按钮；没有就删掉这一行
+    map_key: M
+    map_wait: 1.0
+    click_wait: 0.8
+    wait: 4.0
+    confirm_timeout: 8.0
+points:
+  - id: start
+    world: [0.0, 0.0]
+    label: 起点
+  - id: gather_1
+    world: [12.5, 6.0]
+    heading: 90
+    label: 采集点
+    action: collect
+    params:
+      vk: F
+      wait: 1.2
+      retries: 2
+      confirm: change
+  - id: talk_1
+    world: [18.0, 12.0]
+    action: interact
+    params:
+      vk: F
+      wait: 1.0
+      confirm: change
+  - id: teleport_hub
+    world: [0.0, 0.0]
+    action: teleport
+    params:
+      to: home_hub

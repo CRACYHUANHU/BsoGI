@@ -12,6 +12,7 @@ configs:
   默认配置:
     order:
     - open_game
+    - game_update
     - self_check
     - claim_rewards
     - daily_commission
@@ -21,6 +22,7 @@ configs:
     - menu_roundtrip
     enabled:
       open_game: true
+      game_update: true
       self_check: true
       claim_rewards: true
       daily_commission: false

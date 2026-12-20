@@ -1,0 +1,74 @@
+name: star_atlas
+description: 星临图志（beta）：菜单→星临图志→领取
+done_message: 星临图志领取完成（beta）
+defer_seconds: 600
+beta: true
+defaults:
+  timeout: 18
+  poll_interval: 0.5
+  retry: 1
+steps:
+- id: open_menu
+  recognize:
+    type: always
+  skip_if: &id001
+    type: ocr_text
+    keywords:
+    - 任务
+    - 成就
+    - 背包
+    - 邮件
+    - 好友
+    - 设置
+    region:
+    - 0
+    - 80
+    - 520
+    - 920
+    min_conf: 0.35
+  skip_to: open_atlas
+  action:
+    type: key
+    name: escape
+  expect: *id001
+  timeout: 10
+  retry: 0
+- id: open_atlas
+  recognize:
+    type: ocr_text
+    keywords:
+    - 星临图志
+    - 图志
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 星临图志
+    - 图志
+    - 领取
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: claim
+  recognize:
+    type: ocr_text
+    keywords:
+    - 一键领取
+    - 全部领取
+    - 领取
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 已领取
+    - 星临图志
+    - 领取
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false

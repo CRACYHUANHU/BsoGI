@@ -516,6 +516,8 @@ class WgcBackend(CaptureBackend):
             oy = int(st) - int(wr.top)
             cw, ch = int(cr.width), int(cr.height)
         except Exception:  # noqa: BLE001 - 拿不到窗口几何就返回整窗
+            if not api.user32.IsWindow(int(self.hwnd)):
+                raise CaptureError(f"目标窗口 0x{int(self.hwnd):X} 已不存在")
             return Frame(image=full, source=self.name)
         if cw <= 0 or ch <= 0:
             return Frame(image=full, source=self.name)
@@ -531,6 +533,9 @@ class WgcBackend(CaptureBackend):
         with self._lock:
             if self._session is None:
                 raise CaptureError("WGC 后端未 start()")
+            # 窗口没了（已关闭/进程已退出）必须报错，不能把缓存旧帧当当前画面
+            if not api.user32.IsWindow(int(self.hwnd)):
+                raise CaptureError(f"目标窗口 0x{int(self.hwnd):X} 已不存在")
             _init_winrt("抓帧")
             try:
                 full = self._grab_raw(max_wait=self.grab_timeout)
@@ -539,6 +544,8 @@ class WgcBackend(CaptureBackend):
             except Exception as e:  # noqa: BLE001
                 raise CaptureError(f"WGC 抓帧异常：{type(e).__name__}: {e}") from e
             if full is None:
+                if not api.user32.IsWindow(int(self.hwnd)):
+                    raise CaptureError(f"目标窗口 0x{int(self.hwnd):X} 已不存在")
                 if self._last is not None:
                     return self._crop_to_client(self._last)
                 raise CaptureError(

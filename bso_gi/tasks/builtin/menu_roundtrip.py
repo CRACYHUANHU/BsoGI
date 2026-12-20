@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import time
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from . import get_actions
 
 # 键位在 configs/actions.yaml 的动作表里：ESC = 动作 "escape"（不再写死 VK）。
@@ -27,6 +27,12 @@ class MenuRoundTripTask(Task):
     description = "ESC 开菜单再关掉，只靠画面识别，用来验证整条链路"
     default_interval = 3600
     default_enabled = True
+    hide_in_task_list = False
+    param_schema = (
+        ParamSpec("hud", "主界面锚点", "text", hint="模板名"),
+        ParamSpec("menu", "菜单锚点", "text", hint="模板名"),
+        ParamSpec("threshold", "匹配阈值", "float", minimum=0.0, maximum=1.0),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)

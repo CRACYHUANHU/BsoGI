@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from ..common.ui import back_to_main, click_if_found, dismiss_popups
 
 DEFAULT_POPUPS = ("popup_close", "popup_confirm", "popup_ok", "energy_insufficient")
@@ -25,6 +25,18 @@ class DailyCommissionTask(Task):
     description = "进委托、选关、自动战斗、领奖、连刷直到体力不足"
     default_interval = 30 * 60
     default_enabled = True
+    hide_in_task_list = False
+    param_schema = (
+        ParamSpec("max_runs", "最多连刷次数", "int", minimum=1),
+        ParamSpec("battle_timeout", "战斗超时（秒）", "int", minimum=10),
+        ParamSpec("loop_delay", "每轮间隔（秒）", "float", minimum=0.0),
+        ParamSpec("entry", "委托入口模板", "text"),
+        ParamSpec("start_button", "开始按钮模板", "text"),
+        ParamSpec("repeat_button", "再次挑战模板", "text"),
+        ParamSpec("settle_button", "结算按钮模板", "text"),
+        ParamSpec("ocr.enabled", "OCR 判断体力", "bool"),
+        ParamSpec("ocr.min_stamina", "最低体力", "int", minimum=0),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)

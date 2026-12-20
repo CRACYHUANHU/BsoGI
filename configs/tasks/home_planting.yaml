@@ -1,0 +1,4 @@
+enabled: false
+interval: 21600
+beta: true
+description: beta 占位流程：按 OCR 文案导航，未实机验证；默认停用，首次运行请人在旁边看着。

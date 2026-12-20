@@ -39,12 +39,16 @@ from .heading import (
     vector_to_heading,
 )
 from .route import ROUTE_FORMAT, ROUTE_VERSION, Route, RouteStep
+from .grid_builder import build_grid_from_map
+from .worldmap import MapCalibration, WorldMap, WorldPose
 
 __all__ = [
     # 数据模型
     "GRID_FORMAT", "GRID_VERSION", "Cell", "NavGrid", "Waypoint", "SpecialPoint",
     # 路线
     "ROUTE_FORMAT", "ROUTE_VERSION", "Route", "RouteStep",
+    # 底图与小地图定位
+    "WorldMap", "WorldPose", "MapCalibration", "build_grid_from_map",
     # 寻路
     "SearchOptions", "find_route", "find_path", "astar",
     # 朝向换算

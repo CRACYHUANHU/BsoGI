@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
@@ -211,13 +212,17 @@ class InputController:
 
     def __init__(self, hwnd: int, backend: str = "auto", focus_on_demand: bool = True,
                  auto_fallback: bool = True, max_failures: int = 3,
-                 key_mode: str = "vk"):
+                 key_mode: str = "vk", auto_scale: bool = True,
+                 reference_size: tuple[int, int] = (1920, 1080)):
         self.hwnd = hwnd
         self.backend_name = backend
         self.focus_on_demand = focus_on_demand
         self.auto_fallback = auto_fallback
         self.max_failures = max_failures
         self.key_mode = key_mode
+        self.auto_scale = bool(auto_scale)
+        self.reference_size = (int(reference_size[0]), int(reference_size[1]))
+        self._last_focus_warning = 0.0
         self._backend: Optional[InputBackend] = None
         self._probe_results: list[ProbeResult] = []
         self._candidates: list[str] = []
@@ -328,14 +333,54 @@ class InputController:
 
     # ── 便捷操作 ────────────────────────────────────────────────────────
     def ensure_focus(self) -> bool:
+        try:
+            from ..win32 import api as _api
+            if _api.user32.IsIconic(self.hwnd):
+                log.warning("输入：游戏窗口已最小化（hwnd=0x%X），尝试恢复窗口", self.hwnd)
+                _api.user32.ShowWindow(self.hwnd, 9)  # SW_RESTORE
+                time.sleep(0.2)
+        except Exception:  # noqa: BLE001
+            pass
         if api.is_foreground(self.hwnd):
             return True
         if not self.focus_on_demand:
+            log.debug("输入：游戏窗口不在前台（focus_on_demand=false，使用后台投递）")
             return False
-        return api.try_set_foreground(self.hwnd)
+        ok = api.try_set_foreground(self.hwnd)
+        if not ok:
+            now = time.monotonic()
+            if now - getattr(self, "_last_focus_warning", 0.0) >= 5.0:
+                self._last_focus_warning = now
+                log.warning("输入：游戏窗口失焦且置前失败（hwnd=0x%X），SendInput 可能无效", self.hwnd)
+        return ok
+
+    # ── 分辨率适配 ──────────────────────────────────────────────────────
+    def client_size(self) -> tuple[int, int]:
+        """当前客户区尺寸；查询失败返回参考尺寸（等价于不缩放）。"""
+        try:
+            r = api.get_client_rect(self.hwnd)
+            w, h = int(r.width), int(r.height)
+            if w > 0 and h > 0:
+                return w, h
+        except Exception:  # noqa: BLE001
+            pass
+        return getattr(self, "reference_size", (1920, 1080))
+
+    def map_point(self, x: int, y: int) -> tuple[int, int]:
+        """参考坐标（1920x1080）→ 当前窗口客户区坐标；正好 1920x1080 原样返回。"""
+        if not getattr(self, "auto_scale", True):
+            return int(x), int(y)
+        from .coords import scale_point
+        return scale_point(int(x), int(y), self.client_size(),
+                           getattr(self, "reference_size", (1920, 1080)))
 
     def click(self, x: int, y: int, button: str = "left", hold: float = 0.02) -> None:
-        self._call("click", x, y, button, hold)
+        mx, my = self.map_point(x, y)
+        self._call("click", mx, my, button, hold)
+
+    def double_click(self, x: int, y: int, button: str = "left", gap: float = 0.06) -> None:
+        mx, my = self.map_point(x, y)
+        self._call("double_click", mx, my, button, gap)
 
     def key_press(self, vk: int, hold: float = 0.03) -> None:
         self._call("key_press", vk, hold)

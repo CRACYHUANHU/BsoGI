@@ -1,0 +1,111 @@
+name: home_watering
+description: 家园浇水（beta）：家园中枢→耕作小屋→浇水
+done_message: 家园浇水流程完成（beta）
+defer_seconds: 600
+beta: true
+defaults:
+  timeout: 18
+  poll_interval: 0.5
+  retry: 1
+steps:
+- id: open_menu
+  recognize:
+    type: always
+  skip_if: &id001
+    type: ocr_text
+    keywords:
+    - 任务
+    - 成就
+    - 背包
+    - 邮件
+    - 好友
+    - 设置
+    region:
+    - 0
+    - 80
+    - 520
+    - 920
+    min_conf: 0.35
+  skip_to: goto_hub
+  action:
+    type: key
+    name: escape
+  expect: *id001
+  timeout: 10
+  retry: 0
+- id: goto_hub
+  recognize:
+    type: ocr_text
+    keywords:
+    - 家园中枢
+    - 家园
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 家园中枢
+    - 耕作小屋
+    - 家居
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: open_farm
+  recognize:
+    type: ocr_text
+    keywords:
+    - 耕作小屋
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 种子管理
+    - 浇水
+    - 一键收取
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: water
+  recognize:
+    type: ocr_text
+    keywords:
+    - 一键浇水
+    - 全部浇水
+    - 浇水
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 确认
+    - 浇水
+    - 已浇水
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: confirm
+  recognize:
+    type: ocr_text
+    keywords:
+    - 确认
+    - 确定
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 浇水
+    - 已浇水
+    - 种子管理
+    min_conf: 0.3
+  timeout: 6
+  retry: 1
+  optional: true

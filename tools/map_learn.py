@@ -46,11 +46,22 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=os.path.join(ROOT, "maps", "main_area.npz"))
     ap.add_argument("--raw-dir", default=os.path.join(ROOT, "maps", "_samples"))
     ap.add_argument("--circular", action="store_true", help="小地图是圆形时加遮罩")
+    ap.add_argument("--name", default="", help="底图/路线引用的名字（默认取 --out 文件名）")
+    ap.add_argument("--map-dir", default="", help="WorldMap 目录（默认 maps/<name>）")
+    ap.add_argument("--origin-x", type=float, default=0.0,
+                    help="底图像素 (0,0) 对应的世界坐标 X（米）")
+    ap.add_argument("--origin-y", type=float, default=0.0,
+                    help="底图像素 (0,0) 对应的世界坐标 Y（米）")
+    ap.add_argument("--meters-per-pixel", type=float, default=1.0,
+                    help="底图 1 像素 = 多少米")
+    ap.add_argument("--rotation", type=float, default=0.0,
+                    help="底图相对世界坐标的旋转（顺时针，度；建网格要求 0）")
     args = ap.parse_args(argv)
 
     import cv2
 
     from bso_gi.capture import ScreenCapture
+    from bso_gi.navigation.worldmap import MapCalibration, WorldMap
     from bso_gi.vision.minimap import MinimapConfig, MiniMapLocator, save_samples, stitch
     from bso_gi.win32 import api
     from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
@@ -119,6 +130,13 @@ def main(argv=None) -> int:
     loc.save(args.out)
     cv2.imwrite(os.path.join(os.path.dirname(args.out), "map_preview.png"), big)
 
+    name = args.name or os.path.splitext(os.path.basename(args.out))[0]
+    map_dir = args.map_dir or os.path.join(ROOT, "maps", name)
+    cal = MapCalibration(origin_x=args.origin_x, origin_y=args.origin_y,
+                         meters_per_pixel=args.meters_per_pixel,
+                         rotation_deg=args.rotation)
+    WorldMap(name, big, cfg2, calibration=cal).save(map_dir)
+
     meta = {
         "region": region,
         "samples": len(samples),
@@ -126,6 +144,9 @@ def main(argv=None) -> int:
         "features": len(loc.kp_base),
         "detector": "SIFT" if loc._use_sift else "ORB",
         "out": args.out,
+        "name": name,
+        "map_dir": map_dir,
+        "calibration": cal.to_dict(),
     }
     with open(os.path.splitext(args.out)[0] + ".json", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -134,9 +155,12 @@ def main(argv=None) -> int:
     print(f"特征点: {len(loc.kp_base)}（{'SIFT' if loc._use_sift else 'ORB'}）")
     print(f"预览: {os.path.join(os.path.dirname(args.out), 'map_preview.png')}")
     print(f"样本: {args.raw_dir}")
+    print(f"WorldMap 目录: {map_dir}（标定 origin=({cal.origin_x}, {cal.origin_y}) "
+          f"米/像素={cal.meters_per_pixel} 旋转={cal.rotation_deg}°）")
     print("\n之后在任务里可以这样定位：")
     print(f'  loc = MiniMapLocator.load(r"{args.out}")')
     print("  pose = loc.locate(frame)")
+    print(f'  # 或走 WorldMap：wmap = WorldMap.load(r"{map_dir}"); wmap.locate(frame)')
     return 0
 
 

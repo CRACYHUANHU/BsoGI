@@ -1,17 +1,44 @@
 # 实时触发配置（GUI「实时触发」页维护，也可以手改）
 #
-# 规范写法（GUI 的「触发器编辑」保存出来的就是这种）：
+# 每条触发器：name / type / interval / condition / action / enabled
+#   type 条件类型：state 画面状态 | ocr OCR关键词 | template 模板 | yolo YOLO类别 |
+#                  ai AI兜底(ai_assist) | always 定时总是 | window 游戏窗口存在
+#   action.type 动作：run_task 运行任务 | key 按键 | click 点击(OCR文字或坐标) | notify 通知
+#
+# 完整写法示例（取消注释前先把 enabled 设 true 才会执行）：
 #   triggers:
 #     - name: 检测到主界面就领奖励
-#       type: state          # state=画面状态 / always=定时或总是 / window=游戏窗口存在
-#       interval: 30         # 间隔（秒）：也当冷却时间，两次触发至少隔这么久
-#       state: main_hud      # type=state 时要等的画面状态
-#       task: claim_rewards  # 触发后运行的任务名（bso_gi.tasks.registry 里的名字）
-#       enabled: false       # 也可以写成 enable / switch
+#       type: state
+#       interval: 30
+#       condition: {type: state, state: main_hud}
+#       action: {type: run_task, task: claim_rewards}
+#       enabled: false
+#     - name: 看到获得弹窗就通知
+#       type: ocr
+#       interval: 60
+#       condition: {type: ocr, keywords: [恭喜获得, 点击下方空白处关闭], min_conf: 0.4, match: any}
+#       action: {type: notify, message: 出现奖励弹窗}
+#       enabled: false
+#     - name: 模板出现就按键
+#       type: template
+#       interval: 30
+#       condition: {type: template, template: hud_minimap, threshold: 0.85}
+#       action: {type: key, key: escape}
+#       enabled: false
+#     - name: 检测到敌人就点击文字
+#       type: yolo
+#       interval: 10
+#       condition: {type: yolo, classes: [enemy], model: combat, conf: 0.5}
+#       action: {type: click, text: 开始战斗}
+#       enabled: false
+#     - name: AI 兜底判断后点击坐标
+#       type: ai
+#       interval: 60
+#       condition: {type: ai, prompt: 画面里有确认按钮吗, min_conf: 0.5}
+#       action: {type: click, x: 960, y: 540}
+#       enabled: false
 #
-# 也兼容旧写法：label / when: {state: ...} / action: {task: ...} / cooldown: 300，
-# 以及在 triggers_*.yaml 里用列表 / 映射写的其它触发器（GUI 里同样能勾选开关）。
-#
+# 也兼容旧写法：label / when: {state: ...} / action: {task: ...} / cooldown: 300。
 # 页面上的「启用实时触发（轮询执行器）」打开后，会按 configs/app.yaml 的
-# capture.trigger_interval_ms 轮询画面，满足条件时调用对应任务的 run。
+# capture.trigger_interval_ms 轮询画面，命中后按 interval 秒限频执行动作。
 triggers: []

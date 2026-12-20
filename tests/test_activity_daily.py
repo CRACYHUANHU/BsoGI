@@ -211,7 +211,7 @@ class ActivityCtx:
             x1 = int(round((cx + 24) * sx))
             y0 = int(round((cy - 24) * sy))
             y1 = int(round((cy + 24) * sy))
-            img[y0:y1, x0:x1] = (220, 140, 100)  # BGR：max-min=120 > 55
+            img[y0:y1, x0:x1] = (120, 220, 255)  # BGR：可领取高亮（max=255，差=135 → 强亮像素）
         return img
 
     def grab_or_none(self):
@@ -771,7 +771,7 @@ sx, sy = 480 / 1920.0, 270 / 1080.0
 for label in ("20",):
     cx, cy = MILESTONE_BOX_CENTERS[label]
     img_lit[int((cy - 24) * sy):int((cy + 24) * sy),
-            int((cx - 24) * sx):int((cx + 24) * sx)] = (220, 140, 100)
+            int((cx - 24) * sx):int((cx + 24) * sx)] = (120, 220, 255)
 check("milestone_box_lit：20 号盒亮起 → True", milestone_box_lit(img_lit, 800, 1015) is True)
 check("milestone_box_lit：40 号灰盒 → False", milestone_box_lit(img_lit, 1016, 1015) is False)
 check("milestone_box_lit：无图 → False", milestone_box_lit(None, 800, 1015) is False)
@@ -2018,8 +2018,8 @@ ok = CommissionActivityTask(dict(FAST_CFG, open_timeout=0.2))._run_pvp(ctx)
 check("PvP「退出挑战」第 1 次点了没反应 → 重新识别再点（第 2 次回大世界）",
       ok is True and ctx.state == "world" and len(ctx.clicks) >= 2
       and ctx.clicks[0] == ctx.clicks[1] == (799, 821)
-      and any("点「退出挑战」后没进下一页" in t and "第1/3次" in t for _, t in ctx.log.lines)
-      and any("退出挑战：进入下一页（第2次点击）" in t for _, t in ctx.log.lines),
+      and sum(1 for _, t in ctx.log.lines if "点击文字 退出挑战" in t) == 2
+      and any("[确认] 退出挑战 → 加载完回到大世界" in t for _, t in ctx.log.lines),
       f"ok={ok} state={ctx.state} clicks={ctx.clicks} logs={[t for _, t in ctx.log.lines][-4:]}")
 
 # ③ 点了 3 次都没反应 → 直接失败（不再干等 open_timeout）
@@ -2406,6 +2406,144 @@ if os.path.exists(_crisis_photo) and os.path.exists(_home_photo):
           and any("[确认] ESC 1 次 → 到「委托」首页" in t for _, t in _pctx.log.lines)
           and any("点「奇波对决中心」卡片" in t for _, t in _pctx.log.lines),
           f"ok={ok} state={_pctx.state} presses={_pctx.input.presses} clicks={_pctx.clicks} logs={[t for _, t in _pctx.log.lines][-5:]}")
+
+print()
+print("commission_activity：130855 快照回归（退出挑战后的大世界 HUD：动作表情/星结奇波/开启骑乘轮盘）")
+_fp130855 = os.path.join(ROOT, "logs", "frames",
+                         "scheduler-flow-fail-commission_activity-pvp_phase-130855.png")
+if os.path.exists(_fp130855):
+    _items130855 = _scan_ocr(_fp130855, None, 0.3)
+    _wctx = _RealOcrPvpCtx(_items130855)
+    _ctask = CommissionActivityTask(FAST_CFG)
+    check("130855 真实帧：大世界 HUD OCR 读到 动作表情/星结奇波/开启骑乘轮盘 → _at_world=True（不再判不是大世界）",
+          _ctask._at_world(_wctx) is True,
+          f"items={[(it.text, it.box) for it in _items130855]}")
+    check("130855 真实帧：确实没有「家园中枢/离开家园」（旧关键词认不出），也没有 hud_minimap 模板",
+          not any(("家园中枢" in it.text or "离开家园" in it.text) for it in _items130855)
+          and _wctx.find("hud_minimap") is None,
+          str([it.text for it in _items130855]))
+else:
+    print("  skip  130855 帧不存在")
+
+print()
+print("activity_daily：134944 实拍周常页（宝箱全是已领取暗淡态）→ 不点宝箱、不 defer，判定回归")
+import cv2 as _cv2  # noqa: E402
+from devtools.frame_scan import ocr_items as _scan_ms  # noqa: E402
+from bso_gi.tasks.builtin.activity_daily import milestone_color_points  # noqa: E402
+
+
+class _MilestoneRealCtx:
+    def __init__(self, image, items):
+        self.image = image
+        self.items = list(items)
+        self.log = FakeLog()
+        self.input = FakeInput(self)
+        self.template_dir = EMPTY_TPL
+        self.ocr = SimpleNamespace(available=True, is_real=True)
+        self.clicks = []
+        self.sleeps = []
+
+    def read_text(self, region, min_conf=0.4):
+        r = (0, 0, 1920, 1080) if region is None else tuple(int(v) for v in region)
+        rx, ry, rw, rh = r
+        out = []
+        for it in self.items:
+            if getattr(it, "confidence", 1.0) < min_conf:
+                continue
+            x, y, w, h = it.box[:4]
+            cx, cy = x + w // 2, y + h // 2
+            if rx <= cx <= rx + rw and ry <= cy <= ry + rh:
+                out.append(it)
+        return out
+
+    def has(self, *a, **k):
+        return False
+
+    def find(self, *a, **k):
+        return None
+
+    def find_on(self, *a, **k):
+        return None
+
+    def has_text(self, region, keywords, min_conf=0.4):
+        for it in self.read_text(region, min_conf):
+            if any(k in it.text for k in keywords):
+                return it.text
+        return None
+
+    def grab_or_none(self):
+        return SimpleNamespace(image=self.image)
+
+    def frame(self, force=False):
+        return SimpleNamespace(image=self.image)
+
+    def sleep(self, seconds):
+        self.sleeps.append(round(float(seconds), 6))
+
+    def invalidate(self):
+        pass
+
+    def should_stop(self):
+        return False
+
+    def snapshot(self, tag="snap"):
+        return tag
+
+    def click(self, x, y, button="left", jitter=True):
+        self.clicks.append((int(x), int(y)))
+
+    def click_match(self, m):
+        self.click(*m.center)
+
+
+_wf = os.path.join(ROOT, "logs", "frames",
+                   "scheduler-flow-fail-activity_daily-weekly_boxes-134944.png")
+if os.path.exists(_wf):
+    _wimg = _cv2.imread(_wf)
+    _witems = _scan_ms(_wf, MILESTONE_REGION, 0.3)
+    _wctx = _MilestoneRealCtx(_wimg, _witems)
+    _wtask = ActivityDailyTask({"confirm_wait": 0.01})
+    _wn = _wtask._claim_milestones(_wctx, "weekly")
+    _wres = _wtask._milestone_result(_wctx, "周常", _wn)
+    check("134944 实拍周常页（5 任务已领取/周活跃 100/100，5 个宝箱全是暗淡已领取态）：0 个可领 → 不点任何宝箱；结果 ok=True『没有可领取的宝箱』不 defer",
+          _wn == 0 and _wctx.clicks == [] and _wres.get("ok") is True
+          and "没有可领取的宝箱" in str(_wres.get("message", ""))
+          and _wtask._last_milestone.get("unconfirmed") == 0
+          and _wtask._last_milestone.get("no_image") == 0
+          and _wtask._last_milestone.get("recognized") is True,
+          f"n={_wn} clicks={_wctx.clicks} res={_wres} last={_wtask._last_milestone}")
+else:
+    print("  skip  134944 周常帧不存在")
+
+_ref_centers = {"20": (796, 993), "40": (1016, 993), "60": (1216, 993),
+                "80": (1426, 993), "100": (1638, 993)}
+_refs = [
+    ("logs/real/activity_weekly_claimed.png", {"100"}),
+    ("logs/real/activity_weekly80.png", set()),
+    ("logs/real/activity_daily100.png", set()),
+    ("logs/b_act_after1.png", {"20"}),
+    ("logs/frames/scheduler-flow-fail-activity_daily-weekly_boxes-134944.png", set()),
+    ("logs/frames/scheduler-flow-fail-activity_daily-daily_boxes-023011.png", set()),
+]
+for _rel, _expect in _refs:
+    _fp = os.path.join(ROOT, _rel)
+    if not os.path.exists(_fp):
+        continue
+    _im = _cv2.imread(_fp)
+    _lit = {k for k, (x, y) in _ref_centers.items() if milestone_box_lit(_im, x, y)}
+    check(f"亮/灰判定 {os.path.basename(_rel)}：可领取高亮盒 = {sorted(_expect) or '无'}",
+          _lit == _expect, f"lit={sorted(_lit)} expect={sorted(_expect)}")
+
+for _rel, _bx, _by in (("logs/b_act_after1.png", 796, 993),
+                       ("logs/real/activity_weekly_claimed.png", 1638, 993)):
+    _fp = os.path.join(ROOT, _rel)
+    if not os.path.exists(_fp):
+        continue
+    _cps = milestone_color_points(_cv2.imread(_fp))
+    check(f"颜色探针 {os.path.basename(_rel)}：候选落在可领盒附近 ({_bx},{_by})，不再报底部角落 UI",
+          any(abs(c[1] - _bx) <= 45 and abs(c[2] - _by) <= 50 for c in _cps)
+          and all(abs(c[1] - _bx) <= 250 for c in _cps),
+          f"cps={_cps[:5]}")
 
 print("--------------------------------------------------------------")
 if fails == 0:

@@ -79,3 +79,20 @@ interrupts:
     threshold: 0.82
   max_times: 10
   log: 报刊/财经弹窗
+- id: sell_settlement
+  when:
+    type: any
+    of:
+    - type: ocr_text
+      keywords:
+      - 出货结算
+      - 昨日总收入
+      min_conf: 0.45
+  then:
+    type: click
+    ocr:
+      keywords:
+      - 确认
+      min_conf: 0.45
+  max_times: 6
+  log: 出货结算弹窗 → 点「确认」

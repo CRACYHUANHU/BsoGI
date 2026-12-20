@@ -22,14 +22,18 @@ from .builtin.order_board import OrderBoardTask
 from .builtin.menu_roundtrip import MenuRoundTripTask
 from .builtin.open_game import OpenGameTask
 from .builtin.self_check import SelfCheckTask
+from .builtin.game_update import GameUpdateTask
 from .builtin.activity_daily import ActivityDailyTask
 from .builtin.commission_activity import CommissionActivityTask
+from .builtin.beta_tasks import BETA_TASKS
+from .routes import WorldRouteTask
 
 log = logging.getLogger(__name__)
 
 BUILTIN: dict[str, Type[Task]] = {
     OpenGameTask.name: OpenGameTask,
     SelfCheckTask.name: SelfCheckTask,
+    GameUpdateTask.name: GameUpdateTask,
     MenuRoundTripTask.name: MenuRoundTripTask,
     ClaimRewardsTask.name: ClaimRewardsTask,
     DailyCommissionTask.name: DailyCommissionTask,
@@ -38,7 +42,10 @@ BUILTIN: dict[str, Type[Task]] = {
     ActivityDailyTask.name: ActivityDailyTask,
     CommissionActivityTask.name: CommissionActivityTask,
     CombatTask.name: CombatTask,
+    WorldRouteTask.name: WorldRouteTask,
 }
+for _beta_cls in BETA_TASKS:
+    BUILTIN[_beta_cls.name] = _beta_cls
 
 
 def _load_plugins() -> dict[str, Type[Task]]:

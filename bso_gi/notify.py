@@ -42,6 +42,7 @@ import logging
 import os
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
 
@@ -55,7 +56,11 @@ DEFAULT_NOTIFY_EVENTS: tuple[str, ...] = ("finish", "error", "pipeline_finish")
 NOTIFY_EVENT_KINDS: tuple[str, ...] = (
     "start", "finish", "timeout", "cancelled", "error",
     "pipeline_finish", "window", "after_action",
+    "task_done", "task_fail", "task_timeout", "pipeline_done",
+    "shiny_pause",
 )
+WEBHOOK_TYPES: tuple[str, ...] = ("wecom", "dingtalk", "feishu", "generic")
+WEBHOOK_TIMEOUT_DEFAULT = 3.0
 NOTIFY_LOG_PATH = os.path.join(LOG_DIR, "notify.log")
 EVENT_KEYS_FIELD = "event"
 
@@ -67,6 +72,10 @@ class NotifySettings:
     enabled: bool = False
     events: list[str] = field(default_factory=lambda: list(DEFAULT_NOTIFY_EVENTS))
     source: str = ""
+    #: webhook 推送：type = wecom / dingtalk / feishu / generic；url 为空 = 不推送
+    type: str = ""
+    url: str = ""
+    timeout: float = WEBHOOK_TIMEOUT_DEFAULT
 
 
 def _parse_events(raw: Any) -> list[str]:
@@ -97,11 +106,97 @@ def load_notify_settings(config_path: Optional[str] = None,
     cfg = data.get("notify") if isinstance(data, dict) else None
     if not isinstance(cfg, dict):
         cfg = {}
+    hook = cfg.get("webhook") if isinstance(cfg.get("webhook"), dict) else {}
+    wtype = str(cfg.get("type", hook.get("type", "generic")) or "generic").strip().lower()
+    if wtype not in WEBHOOK_TYPES:
+        wtype = "generic"
+    wurl = str(cfg.get("url", hook.get("url", "")) or "").strip()
+    try:
+        wtimeout = float(cfg.get("timeout", hook.get("timeout", WEBHOOK_TIMEOUT_DEFAULT)) or WEBHOOK_TIMEOUT_DEFAULT)
+    except (TypeError, ValueError):
+        wtimeout = WEBHOOK_TIMEOUT_DEFAULT
+    wtimeout = max(0.5, min(10.0, wtimeout))
     return NotifySettings(
         enabled=bool(cfg.get("enabled", False)),
         events=_parse_events(cfg.get("events")),
         source=str(path),
+        type=wtype, url=wurl, timeout=wtimeout,
     )
+
+
+def _http_post_json(url: str, payload: dict, timeout: float) -> tuple[int, str]:
+    """POST JSON（只在 webhook 发送里用；测试可注入 poster 替换）。"""
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": "application/json; charset=utf-8",
+                                          "User-Agent": "BsoGI-Notifier/1.0"})
+    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:  # noqa: S310
+        return int(getattr(resp, "status", 200) or 200), resp.read().decode("utf-8", "replace")
+
+
+def build_webhook_payload(webhook_type: str, title: str, message: str, *,
+                          event: str = "", level: str = "info",
+                          task: str = "", run_id: str = "") -> dict:
+    """按 webhook 类型拼请求体：企业微信/钉钉 markdown，飞书 text，generic {text}。"""
+    wt = str(webhook_type or "generic").strip().lower()
+    title = str(title or "")
+    message = str(message or "")
+    if wt == "wecom":
+        content = (f"### {title}\n{message}" if title else message)
+        return {"msgtype": "markdown", "markdown": {"content": content}}
+    if wt == "dingtalk":
+        return {"msgtype": "markdown",
+                "markdown": {"title": title or "BsoGI", "text": f"### {title}\n\n{message}"}}
+    if wt == "feishu":
+        return {"msg_type": "text", "content": {"text": f"{title}\n{message}".strip()}}
+    return {"text": f"{title}\n{message}".strip()}
+
+
+def send_webhook(url: str, webhook_type: str, title: str, message: str, *,
+                 timeout: float = WEBHOOK_TIMEOUT_DEFAULT, event: str = "",
+                 level: str = "info", task: str = "", run_id: str = "",
+                 poster: Optional[Callable[[str, dict, float], Any]] = None,
+                 logger: Any = None) -> dict:
+    """发 webhook；任何异常都吞掉只记日志，返回 {sent, type, status, error}。"""
+    res: dict[str, Any] = {"sent": False, "type": str(webhook_type or ""), "status": None, "error": ""}
+    url = str(url or "").strip()
+    if not url:
+        res["error"] = "url empty"
+        return res
+    if not url.lower().startswith(("http://", "https://")):
+        res["error"] = "invalid url"
+        (logger or log).warning("webhook 未发送：url 不是 http(s) 地址")
+        return res
+    payload = build_webhook_payload(webhook_type, title, message, event=event,
+                                    level=level, task=task, run_id=run_id)
+    try:
+        fn = poster or _http_post_json
+        out = fn(url, payload, float(timeout))
+        if isinstance(out, tuple) and len(out) >= 2:
+            res["status"], body = out[0], out[1]
+        else:
+            res["status"], body = (out or 200), ""
+        body_s = str(body or "")
+        # 企业微信/钉钉/飞书 HTTP 200 也带 errcode（非 0 = 业务失败）
+        try:
+            parsed = json.loads(body_s) if body_s.strip().startswith("{") else None
+        except Exception:  # noqa: BLE001
+            parsed = None
+        if isinstance(parsed, dict):
+            errcode = parsed.get("errcode", parsed.get("code", parsed.get("StatusCode")))
+            if errcode not in (None, 0, "0"):
+                res["error"] = f"errcode={errcode}"
+                (logger or log).warning("webhook 发送失败（%s）：%s", webhook_type, parsed)
+                return res
+        res["sent"] = True
+        return res
+    except Exception as e:  # noqa: BLE001
+        res["error"] = f"{type(e).__name__}: {e}"
+        try:
+            (logger or log).warning("webhook 发送失败（%s）：%s", webhook_type, res["error"])
+        except Exception:  # noqa: BLE001
+            pass
+        return res
 
 
 # ── 可选：Windows 托盘气泡（ctypes Shell_NotifyIcon，best-effort）─────────────
@@ -248,6 +343,7 @@ class Notifier:
         gui: Optional[Callable[[str, str, str], Any]] = None,
         logger: Any = None,
         clock: Optional[Callable[[], float]] = None,
+        webhook_poster: Optional[Callable[[str, dict, float], Any]] = None,
     ):
         self.config_path = config_path
         self.config_dir = config_dir
@@ -260,6 +356,7 @@ class Notifier:
             self._gui_callbacks.append(gui)
         self._logger = logger
         self._clock = clock or time.time
+        self._webhook_poster = webhook_poster
         self._lock = threading.RLock()
 
     # ── 配置 / 回调 ────────────────────────────────────────────────────
@@ -365,7 +462,7 @@ class Notifier:
 
     def notify(self, title: str, message: str, level: str = "info", *,
                event: Any = "", source: str = "", task: str = "", run_id: str = "",
-               extra: Optional[dict] = None) -> dict:
+               extra: Optional[dict] = None, aliases: Optional[Sequence[str]] = None) -> dict:
         """发一条通知。开关关 / 事件被过滤 → 跳过；其余步骤异常一律吞掉。返回结果 dict。"""
         result: dict[str, Any] = {
             "sent": False, "written": False, "displayed": [], "skipped": "",
@@ -376,7 +473,11 @@ class Notifier:
             if not st.enabled:
                 result["skipped"] = "disabled"
                 return result
-            if event and not self.wants_event(event, st):
+            cand: list[str] = []
+            if event:
+                cand.extend([event] if isinstance(event, str) else [str(k) for k in event])
+            cand.extend([str(a) for a in (aliases or [])])
+            if cand and not self.wants_event(cand, st):
                 result["skipped"] = "event_filtered"
                 return result
             now = float(self._clock())
@@ -407,6 +508,20 @@ class Notifier:
                 result["displayed"] = self.display(title, message, level)
             except Exception:  # noqa: BLE001
                 result["displayed"] = []
+            if st.url:
+                try:
+                    wh = send_webhook(
+                        st.url, st.type, title, message, timeout=st.timeout,
+                        event=self._event_text(event), level=level, task=task,
+                        run_id=run_id, poster=self._webhook_poster,
+                        logger=(self._logger if self._logger is not None else log))
+                    result["webhook"] = wh
+                    if wh.get("sent"):
+                        displayed = list(result.get("displayed") or [])
+                        displayed.append("webhook")
+                        result["displayed"] = displayed
+                except Exception as e:  # noqa: BLE001
+                    result["webhook"] = {"sent": False, "error": f"{type(e).__name__}: {e}"}
             result["sent"] = True
             return result
         except Exception as e:  # noqa: BLE001 - 最外层兜底：通知绝不外抛
@@ -550,6 +665,24 @@ def format_coordinator_notification(ev: Any) -> dict:
     return info
 
 
+def notice_alias_keys(ev: Any) -> list[str]:
+    """webhook 友好事件别名（task_done/task_fail/task_timeout/pipeline_done），不改旧事件键。"""
+    kind = str(getattr(ev, "kind", "") or "")
+    result = getattr(ev, "result", None)
+    verb = str(getattr(getattr(result, "verb", None), "value", "") or "")
+    reason = str(getattr(result, "reason", "") or "")
+    out: list[str] = []
+    if kind == "finish":
+        out.append("task_done" if verb == "done" else "task_fail")
+        if reason == "timeout":
+            out.append("task_timeout")
+    elif kind == "error":
+        out.append("task_fail")
+    elif kind == "pipeline_finish":
+        out.append("pipeline_done")
+    return out
+
+
 def notify_coordinator_event(ev: Any, notifier: Optional[Notifier] = None) -> Optional[dict]:
     """把协调器事件按 notify.enabled / notify.events 过滤后推成通知（异常全吞）。"""
     try:
@@ -562,6 +695,7 @@ def notify_coordinator_event(ev: Any, notifier: Optional[Notifier] = None) -> Op
             level=info.get("level", "info"), event=info["event"],
             source=info.get("source", ""), task=info.get("task", ""),
             run_id=info.get("run_id", ""),
+            aliases=notice_alias_keys(ev),
         )
     except Exception:  # noqa: BLE001
         return None
@@ -573,4 +707,6 @@ __all__ = [
     "get_notifier", "set_notifier", "reset_notifier", "notify",
     "notify_keys_for_event", "format_coordinator_notification",
     "notify_coordinator_event",
+    "notice_alias_keys",
+    "WEBHOOK_TYPES", "build_webhook_payload", "send_webhook",
 ]

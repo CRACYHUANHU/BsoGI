@@ -202,7 +202,7 @@ cfg0 = AppConfig()
 check("CONFIG_SCHEMA_VERSION == 1", CONFIG_SCHEMA_VERSION == 1)
 check("AppConfig 默认 schema_version = 当前版本", cfg0.schema_version == CONFIG_SCHEMA_VERSION)
 check("AppConfig 默认分段齐全",
-      all(hasattr(cfg0, s) for s in ("capture", "input", "window", "behavior", "ocr", "hotkey", "log", "launch", "notify")))
+      all(hasattr(cfg0, s) for s in ("capture", "input", "window", "behavior", "ocr", "hotkey", "log", "launch", "notify", "recovery")))
 check("AppConfig 默认值保持原样",
       cfg0.input.backend == "auto" and cfg0.behavior.jitter == 3 and cfg0.window.exe_names == ["azurpromilia.exe"]
       and cfg0.capture.trigger_interval_ms == 50 and cfg0.window.hwnd == 0
@@ -216,6 +216,8 @@ section_types = {
     "capture": config.CaptureConfig, "input": config.InputConfig, "window": config.WindowConfig,
     "behavior": config.BehaviorConfig, "ocr": config.OcrConfig, "hotkey": config.HotkeyConfig,
     "log": config.LogConfig, "launch": config.LaunchConfig, "notify": config.NotifyConfig,
+    "recovery": config.RecoveryConfig, "unattended": config.UnattendedConfig,
+    "failure_policy": config.FailurePolicyConfig,
 }
 missing = []
 for sec, cls in section_types.items():

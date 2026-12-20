@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from ..combat import CombatConfig, CombatController
 
 
@@ -21,6 +21,11 @@ class CombatTask(Task):
     description = "按技能图标亮暗自己打（需先标定技能栏坐标）"
     default_interval = 1800
     default_enabled = False
+    hide_in_task_list = False
+    param_schema = (
+        ParamSpec("timeout", "战斗超时（秒）", "int", minimum=10),
+        ParamSpec("low_hp_ratio", "低血量比例", "float", minimum=0.0, maximum=1.0),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)

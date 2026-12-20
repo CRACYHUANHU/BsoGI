@@ -330,6 +330,8 @@ class WindowConfig:
     path_hints: list[str] = field(default_factory=list)
     auto_focus: bool = True
     hwnd: int = 0  # 上次绑定的窗口句柄（0 = 没记录）
+    title_match: str = ""  # 多开时按窗口标题子串选（空 = 自动）
+    remember_last: bool = True  # 记住上次成功的窗口（写回 hwnd）
 
 
 @dataclass
@@ -360,6 +362,10 @@ class HotkeyConfig:
     stop: str = "ctrl+alt+f10"
     pause: str = "ctrl+alt+f11"
     screenshot: str = "ctrl+alt+f12"
+    #: 全局热键：开始/停止一条龙（toggle）；留空 = 不注册
+    toggle_pipeline: str = "f9"
+    #: 全局热键：大世界路线闪光暂停后继续；留空 = 不注册
+    continue_route: str = "ctrl+alt+f8"
 
 
 @dataclass
@@ -381,9 +387,47 @@ class LaunchConfig:
 
 @dataclass
 class NotifyConfig:
-    """通知开关（当前版本只写运行日志）。"""
+    """通知开关 + webhook 推送（wecom / dingtalk / feishu / generic）。"""
 
     enabled: bool = False
+    type: str = "generic"
+    url: str = ""
+    timeout: float = 3.0
+    events: list[str] = field(
+        default_factory=lambda: ["task_done", "task_fail", "pipeline_done"])
+
+
+@dataclass
+class RecoveryConfig:
+    """一条龙运行中的掉线 / 卡死恢复。"""
+
+    enabled: bool = True
+    max_restarts: int = 1
+    stall_seconds: float = 20.0
+    poll_seconds: float = 1.0
+    nudge_max: int = 2
+    nudge_cooldown: float = 10.0
+
+
+@dataclass
+class UnattendedConfig:
+    """长时间运行的无人值守策略。"""
+
+    enabled: bool = True
+    stay_for_schedules: bool = True
+    auto_restart: bool = False
+    max_restarts: int = 3
+    restart_cooldown: float = 60.0
+
+
+@dataclass
+class FailurePolicyConfig:
+    """任务失败后的重试 / 跳过 / 停止策略。"""
+
+    enabled: bool = True
+    task_retries: int = 0
+    retry_delay: float = 1.0
+    on_failure: str = ""
 
 
 @dataclass
@@ -397,6 +441,9 @@ class AppConfig:
     hotkey: HotkeyConfig = field(default_factory=HotkeyConfig)
     launch: LaunchConfig = field(default_factory=LaunchConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
+    recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
+    unattended: UnattendedConfig = field(default_factory=UnattendedConfig)
+    failure_policy: FailurePolicyConfig = field(default_factory=FailurePolicyConfig)
     enable_tasks: list[str] = field(default_factory=list)
     disabled_tasks: list[str] = field(default_factory=list)
     schema_version: int = CONFIG_SCHEMA_VERSION
@@ -585,7 +632,7 @@ class AppConfig:
 # 段的保存顺序（和 configs/app.yaml 现有顺序一致，diff 干净些）
 _SECTION_ORDER: tuple[str, ...] = (
     "capture", "input", "window", "behavior", "ocr", "hotkey", "log",
-    "launch", "notify",
+    "launch", "notify", "recovery", "unattended", "failure_policy",
 )
 
 #: 每个段的字段规格。必须覆盖该段 dataclass 的全部字段（tests/test_config_store.py 会检查）。
@@ -610,6 +657,8 @@ _SECTION_SPECS: dict[str, dict[str, FieldSpec]] = {
         "path_hints": FieldSpec("str_list"),
         "auto_focus": FieldSpec("bool"),
         "hwnd": FieldSpec("int", minimum=0),
+        "title_match": FieldSpec("str"),
+        "remember_last": FieldSpec("bool"),
     },
     "behavior": {
         "jitter": FieldSpec("int", minimum=0),
@@ -632,6 +681,8 @@ _SECTION_SPECS: dict[str, dict[str, FieldSpec]] = {
         "stop": FieldSpec("str"),
         "pause": FieldSpec("str"),
         "screenshot": FieldSpec("str"),
+        "toggle_pipeline": FieldSpec("str"),
+        "continue_route": FieldSpec("str"),
     },
     "log": {
         "level": FieldSpec("str"),
@@ -646,6 +697,31 @@ _SECTION_SPECS: dict[str, dict[str, FieldSpec]] = {
     },
     "notify": {
         "enabled": FieldSpec("bool"),
+        "type": FieldSpec("str", choices=("wecom", "dingtalk", "feishu", "generic")),
+        "url": FieldSpec("str"),
+        "timeout": FieldSpec("float", minimum=0.0),
+        "events": FieldSpec("str_list"),
+    },
+    "recovery": {
+        "enabled": FieldSpec("bool"),
+        "max_restarts": FieldSpec("int", minimum=0),
+        "stall_seconds": FieldSpec("float", minimum=0.0),
+        "poll_seconds": FieldSpec("float", minimum=0.05),
+        "nudge_max": FieldSpec("int", minimum=0),
+        "nudge_cooldown": FieldSpec("float", minimum=0.0),
+    },
+    "unattended": {
+        "enabled": FieldSpec("bool"),
+        "stay_for_schedules": FieldSpec("bool"),
+        "auto_restart": FieldSpec("bool"),
+        "max_restarts": FieldSpec("int", minimum=0),
+        "restart_cooldown": FieldSpec("float", minimum=0.0),
+    },
+    "failure_policy": {
+        "enabled": FieldSpec("bool"),
+        "task_retries": FieldSpec("int", minimum=0),
+        "retry_delay": FieldSpec("float", minimum=0.0),
+        "on_failure": FieldSpec("str", choices=("", "retry", "skip", "stop")),
     },
 }
 

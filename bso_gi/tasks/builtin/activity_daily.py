@@ -20,7 +20,7 @@ import os
 import time
 from typing import Any, Iterable, Optional
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from . import get_actions
 
 # ── 1920x1080 客户区坐标（录屏帧 1918x1056 按 1920/1918、1080/1056 换算）────────
@@ -38,6 +38,12 @@ SCROLL_CLICKS = 3
 #: 只认 OCR 命中的数字（数字中心正上方 offset_y 即盒子）；OCR 没读到的档位**不盲点**。
 MILESTONE_NUMBERS = ("20", "40", "60", "80", "100")
 MILESTONE_REGION = (650, 975, 1220, 105)
+# 宝箱图标所在横带（颜色探针只扫这里，排除底部角落的时钟/星形 UI 误报）
+MILESTONE_ICON_REGION = (650, 950, 1220, 72)
+# 可领取高亮判据：红色提醒角标像素 / 星芒+白圈强亮高饱和像素（已领取/未达成盒两者都接近 0）
+MILESTONE_LIT_HALF = 34
+MILESTONE_LIT_MIN_RED = 10
+MILESTONE_LIT_MIN_GLOW = 100
 MILESTONE_OFFSET_Y = 36
 #: 盒子亮起（可领）判定：ROI 内高饱和像素占比（录屏实测亮起的 20 号盒 302–480 像素；灰盒 0）
 MILESTONE_LIT_MIN_RATIO = 0.02
@@ -174,10 +180,16 @@ def milestone_click_points(items: Iterable[Any], *,
 
 
 def milestone_box_lit(image: Any, cx: int, cy: int) -> bool:
-    """盒子图标是否亮起（可领状态）。
+    """盒子图标是否「可领取」高亮态（星芒/白圈 + 红色提醒角标）。
 
-    取盒子图标中心周围 48x48 客户区像素，统计「高饱和/高亮度」像素占比：录屏里亮起的
-    20 号盒占 13–21%，灰色（已领/未达成）盒为 0。无图/图太小返回 False。
+    已领取/未达成是暗淡的同色系盒子（周常橙金、日常蓝灰），饱和像素仍有 0.16~0.39，
+    只看高饱和会把已领取盒误判成亮盒（13:49 weeklyfail_134944、dailyfail_023011）。
+    用实拍帧校准：
+      可领取：红色提醒角标（R>150,G<120,B<120,R-G>55）≥10 或 强亮高饱和像素
+              （max>228 且 max-min>70）≥100；b_act_after1 的 20 号盒 red=94/glow=373、
+              activity_weekly_claimed 的 100 号盒 red=78/glow=1073；
+      已领取/未达成：red=0，glow≤7（134944/weekly80/daily100/dailyfail 全盒）。
+    无图/图太小返回 False。
     """
     if image is None:
         return False
@@ -189,7 +201,7 @@ def milestone_box_lit(image: Any, cx: int, cy: int) -> bool:
         return False
     if w < 200 or h < 200:
         return False
-    half = 24
+    half = MILESTONE_LIT_HALF
     x0 = int(round((cx - half) * w / 1920.0))
     x1 = int(round((cx + half) * w / 1920.0))
     y0 = int(round((cy - half) * h / 1080.0))
@@ -198,18 +210,16 @@ def milestone_box_lit(image: Any, cx: int, cy: int) -> bool:
     x1, y1 = min(w, max(x0 + 1, x1)), min(h, max(y0 + 1, y1))
     try:
         roi = np.asarray(image[y0:y1, x0:x1]).astype(int)
-        if roi.ndim == 3 and roi.shape[2] >= 3:
-            rgb = roi[:, :, :3]
-        else:
+        if roi.ndim != 3 or roi.shape[2] < 3:
             return False
-        mx = rgb.max(axis=2)
-        mn = rgb.min(axis=2)
-        colored = int((((mx - mn) > 55) & (mx > 130)).sum())
-        area = int(rgb.shape[0]) * int(rgb.shape[1])
-        return area > 0 and colored >= max(20, int(area * MILESTONE_LIT_MIN_RATIO))
+        b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+        mx = roi[:, :, :3].max(axis=2)
+        diff = mx - roi[:, :, :3].min(axis=2)
+        red = int(((r > 150) & (g < 120) & (b < 120) & ((r - g) > 55)).sum())
+        glow = int(((mx > 228) & (diff > 70)).sum())
+        return red >= MILESTONE_LIT_MIN_RED or glow >= MILESTONE_LIT_MIN_GLOW
     except Exception:  # noqa: BLE001
         return False
-
 
 def milestone_color_points(image: Any) -> list[tuple[str, int, int, str]]:
     """颜色识别亮起的活跃度盒子（多结果）：ROI 内高饱和亮色连通域 → 1920 坐标中心。
@@ -230,7 +240,7 @@ def milestone_color_points(image: Any) -> list[tuple[str, int, int, str]]:
     except Exception:  # noqa: BLE001
         return []
     sx, sy = w / 1920.0, h / 1080.0
-    rx, ry, rw, rh = MILESTONE_REGION
+    rx, ry, rw, rh = MILESTONE_ICON_REGION
     region = (max(0, int(rx * sx)), max(0, int(ry * sy)),
               max(1, int(rw * sx)), max(1, int(rh * sy)))
     min_area = max(4, int(24 * sx * sy))
@@ -242,12 +252,16 @@ def milestone_color_points(image: Any) -> list[tuple[str, int, int, str]]:
         "rgb_mode": "bright",
         "min_ratio": 0.0002, "min_area": min_area, "max_results": 10,
     })
-    # 去掉过小噪点（缩放到 1920 后宽度 < 40 的碎块；真实录屏亮盒连通域宽约 168-212）
-    matches = [m for m in matches if (m.w / sx) >= 40 or (m.h / sy) >= 40]
+    # 去掉坏噪点：横线/碎块（高度 < 8）与底部角落 UI（x 不在宝箱列 700~1720 内）
+    matches = [m for m in matches
+               if (m.h / sy) >= 8 and (m.w / sx) >= 12
+               and 700 <= (m.center[0] / sx) <= 1720]
     out: list[tuple[str, int, int, str]] = []
     for i, m in enumerate(matches, 1):
         cx = int(round(m.center[0] / sx))
         cy = int(round(m.center[1] / sy))
+        if not milestone_box_lit(image, cx, cy):
+            continue
         out.append((f"色{i}", cx, cy, f"color {m.score:.3f}"))
     return out
 
@@ -310,6 +324,11 @@ class ActivityDailyTask(Task):
     description = "F5 活跃页：日常活跃 / 周常活跃 逐项领取（不点前往/进行中）"
     default_interval = 6 * 3600
     default_enabled = True
+    param_schema = (
+        ParamSpec("max_claims", "每页最多领取项数", "int", minimum=1),
+        ParamSpec("scroll", "列表滚动领取", "bool"),
+        ParamSpec("claim_retries", "领取重试次数", "int", minimum=0, maximum=5),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)
@@ -607,7 +626,8 @@ class ActivityDailyTask(Task):
         # 颜色多结果：亮起的盒子（高饱和）才点；OCR 已读到的按 x 去重补全
         try:
             _img0 = self._grab_image(ctx)
-            color_pts = milestone_color_points(_img0)
+            color_pts = [cp for cp in milestone_color_points(_img0)
+                         if milestone_box_lit(_img0, cp[1], cp[2])]
             added = []
             for cp in color_pts:
                 if all(abs(cp[1] - p[1]) > 45 for p in points):

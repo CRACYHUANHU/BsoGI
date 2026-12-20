@@ -434,6 +434,24 @@ class TaskContext:
         return self.capture.save_debug(name)
 
 
+@dataclass(frozen=True)
+class ParamSpec:
+    """任务参数控件描述（任务类上的 ``param_schema`` 用；GUI 自动生成参数行）。
+
+    ``kind``：bool（开关）/ int / float（数字）/ choice（下拉）/ text（文本框）/
+    csv（逗号分隔列表）/ point（两个小数 x,y）。
+    """
+
+    key: str
+    label: str = ""
+    kind: str = "text"
+    choices: tuple = ()
+    hint: str = ""
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    default: Any = None
+
+
 class Task(abc.ABC):
     """任务基类。
 
@@ -446,6 +464,10 @@ class Task(abc.ABC):
     default_interval: float = 6 * 3600
     default_enabled: bool = True
     requires: tuple[str, ...] = ()
+    #: True = 只做内部/子流程使用，不在「独立任务」卡片与列表里显示
+    hide_in_task_list: bool = False
+    #: 参数 schema（ParamSpec 元组）：GUI 配置卡片 / 参数弹窗自动生成参数行并读写 configs/tasks/<name>.yaml
+    param_schema: tuple[ParamSpec, ...] = ()
     #: 单次执行最大超时（秒）；None = 用默认 300s；0 = 不限。配置里也可写 ``run_timeout`` 覆盖。
     run_timeout: Optional[float] = None
 

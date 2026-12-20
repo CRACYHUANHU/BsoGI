@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from types import SimpleNamespace
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from ..common.ui import back_to_main
 from . import get_actions
 from .activity_daily import box_center, pick_text_box
@@ -24,6 +24,9 @@ MENU_TEXTS = ("任务", "成就", "背包", "家园中枢", "邮件")
 # 「获得」弹窗（中心标题 + 提示文字）
 REWARD_REGION = (520, 220, 880, 260)
 REWARD_TEXTS = ("点击下方空白处关闭", "获得", "恭喜获得")
+# 邮件页左侧分类栏（全部邮件/未读邮件/收藏邮件）与「未读邮件 0」的 0 字形模板
+MAIL_SIDEBAR_REGION = (180, 230, 260, 460)
+MAIL_UNREAD_ZERO_TPL = "mail_unread_zero.png"
 
 
 class ClaimRewardsTask(Task):
@@ -32,6 +35,10 @@ class ClaimRewardsTask(Task):
     description = "邮件全部领取（暂时不进活动页）"
     default_interval = 4 * 3600
     default_enabled = True
+    hide_in_task_list = False
+    param_schema = (
+        ParamSpec("max_rounds", "活跃领取最多轮数", "int", minimum=1),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)
@@ -40,6 +47,7 @@ class ClaimRewardsTask(Task):
         self.page_timeout = float(self.config.get("page_timeout", 25.0))
         self.poll_interval = float(self.config.get("poll_interval", 0.5))
         self._claimed = 0
+        self._unread_zero_seen = False
 
     # ── 小工具 ────────────────────────────────────────────────────────
     def _menu_visible(self, ctx: TaskContext) -> bool:
@@ -317,6 +325,91 @@ class ClaimRewardsTask(Task):
             return ""
         return "|".join(sorted(str(getattr(x, "text", "") or "") for x in items))
 
+    @staticmethod
+    def _texts_delta(before, after, ratio=0.75):
+        """OCR 文本前后差异（可容忍抖动）：完全相同先抵消；近似文本（相似度≥ratio）配对忽略。"""
+        from difflib import SequenceMatcher
+        removed = list(before or [])
+        added = list(after or [])
+        for t in list(added):
+            if t in removed:
+                removed.remove(t)
+                added.remove(t)
+        i = 0
+        while i < len(removed):
+            best_j, best_r = -1, 0.0
+            for j, a in enumerate(added):
+                r = SequenceMatcher(None, removed[i], a).ratio()
+                if r > best_r:
+                    best_j, best_r = j, r
+            if best_j >= 0 and best_r >= ratio:
+                del removed[i]
+                del added[best_j]
+            else:
+                i += 1
+        return added, removed
+
+    def _mail_unread_is_zero(self, ctx: TaskContext) -> bool:
+        """截图确认邮件页侧栏「未读邮件 0」：OCR 定位标签 → 模板匹配标签下方计数里的单个『0』。"""
+        try:
+            items = list(ctx.read_text(MAIL_SIDEBAR_REGION, min_conf=0.3) or [])
+        except Exception:  # noqa: BLE001
+            return False
+        box = None
+        for it in items:
+            if "未读邮件" in str(getattr(it, "text", "") or ""):
+                b = getattr(it, "box", None)
+                if b is not None and len(b) >= 4:
+                    box = tuple(b[:4])
+                    break
+        if box is None:
+            return False
+        try:
+            frame = None
+            try:
+                frame = ctx.frame(force=True)
+            except Exception:  # noqa: BLE001
+                frame = None
+            if frame is None:
+                frame = ctx.grab_or_none()
+            img = getattr(frame, "image", None) if frame is not None else None
+            if img is None:
+                return False
+            import cv2
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if getattr(img, "ndim", 2) == 3 else img
+            h, w = gray.shape[:2]
+            sx, sy = w / 1920.0, h / 1080.0
+            bx, by, bw, bh = [float(v) for v in box]
+            x0 = int(max(0, round((bx - 15) * sx)))
+            x1 = int(min(w, round((bx + bw + 15) * sx)))
+            y0 = int(max(0, round((by + bh + 2) * sy)))
+            y1 = int(min(h, round((by + bh + 34) * sy)))
+            roi = gray[y0:y1, x0:x1]
+            if roi.size == 0:
+                return False
+            ys, xs = (roi > 90).nonzero()
+            if len(xs) < 15 or len(xs) > 80:
+                return False
+            gw = int(xs.max() - xs.min() + 1)
+            gh = int(ys.max() - ys.min() + 1)
+            if gw > round(12 * sx) or not (round(6 * sy) <= gh <= round(16 * sy)):
+                return False
+            from ...paths import TEMPLATE_DIR
+            tpl = cv2.imread(os.path.join(TEMPLATE_DIR, MAIL_UNREAD_ZERO_TPL), cv2.IMREAD_GRAYSCALE)
+            if tpl is None:
+                return False
+            if abs(sx - 1.0) > 0.03 or abs(sy - 1.0) > 0.03:
+                tpl = cv2.resize(tpl, (max(1, round(tpl.shape[1] * sx)),
+                                       max(1, round(tpl.shape[0] * sy))),
+                                 interpolation=cv2.INTER_AREA)
+            if tpl.shape[0] > roi.shape[0] or tpl.shape[1] > roi.shape[1]:
+                return False
+            res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+            score = float(res.max()) if res.size else 0.0
+            return score >= 0.80
+        except Exception:  # noqa: BLE001
+            return False
+
     def _claim_mail(self, ctx: TaskContext) -> int:
         """邮件页「全部领取」：点后先抓新帧看奖励弹窗/确认框，最多点 2 次，不连点。
 
@@ -380,9 +473,10 @@ class ClaimRewardsTask(Task):
                 ctx.log.info("[确认] 点「全部领取」→ 按钮消失（没有奖励弹窗），领取成功")
                 return 1
             after = self._mail_page_texts(ctx)
-            if after != before:
-                added = [t for t in after if t not in before]
-                removed = [t for t in before if t not in after]
+            added, removed = self._texts_delta(before, after) if after != before else ([], [])
+            if after != before and not added and not removed:
+                ctx.log.info("邮件页：点「全部领取」后 OCR 文本差异只是抖动（近似文本配对后无实质变化）→ 视为画面没变")
+            if added or removed:
                 ctx.log.info("邮件页：点「全部领取」后按钮仍在、OCR 文本变了 → 新增 %s；消失 %s"
                              "（点前 %d 条 → 点后 %d 条）",
                              added or "无", removed or "无", len(before), len(after))
@@ -415,6 +509,10 @@ class ClaimRewardsTask(Task):
                 return 0
             ctx.log.warn("[未确认] 点「全部领取」后没有奖励弹窗、OCR 画面也没变、按钮仍在"
                          "（第%d/2次）%s", clicks, "→ 再点一次" if clicks < 2 else "")
+            if self._mail_unread_is_zero(ctx):
+                ctx.log.info("[确认] 邮件页侧栏「未读邮件 0」→ 没有可领取的邮件，不再点「全部领取」")
+                self._unread_zero_seen = True
+                return 0
             if clicks >= 2:
                 break
             ctx.sleep(0.4)
@@ -430,7 +528,8 @@ class ClaimRewardsTask(Task):
         """已在邮件页（YAML 的 open_mail 已确认 mail_claim_all）：全部领取 + ESC 回菜单。"""
         n = self._claim_mail(ctx)
         self._claimed += n
-        if n <= 0:
+        nothing = n <= 0 and self._unread_zero_seen
+        if n <= 0 and not nothing:
             # 按 ESC 回菜单前先存帧：失败时画面不被 ESC 菜单掩盖
             self._snapshot_mail_change(ctx, "claim-mail-changed")
         get_actions().press(ctx, "escape")
@@ -438,6 +537,8 @@ class ClaimRewardsTask(Task):
             if not self._ensure_menu(ctx):
                 return {"ok": False, "message": "关邮件后回不到 ESC 菜单",
                         "value": f"领取 {n} 次"}
+        if nothing:
+            return {"ok": True, "value": "无未读邮件", "message": "未读邮件 0，没有可领取的邮件"}
         if n <= 0:
             return {"ok": False, "value": 0,
                     "message": "点了「全部领取」但没确认到领取成功（按钮仍在/没找到按钮）"}
@@ -471,6 +572,7 @@ class ClaimRewardsTask(Task):
     # ── 主流程（Flow 引擎）────────────────────────────────────────────
     def run(self, ctx: TaskContext) -> TaskResult:
         self._claimed = 0
+        self._unread_zero_seen = False
         path = self._flow_path()
         if not path:
             return TaskResult.defer(600, "找不到流程定义 configs/flows/claim_rewards.yaml")
@@ -490,10 +592,11 @@ class ClaimRewardsTask(Task):
                 res.message = "被中断"
                 res.reason = "cancelled"
             return res
-        if self._claimed == 0:
+        if self._claimed == 0 and not self._unread_zero_seen:
             # 0 次领取不能判完成：入口/按钮/确认任一处没对上都要写明步骤，交回 defer
             return TaskResult.defer(
                 1800.0, "邮件领取未完成：一次领取都没确认到"
                         "（没找到「全部领取」或点后按钮没消失），不判完成", **res.stats)
-        res.message = f"共领取 {self._claimed} 次"
+        res.message = ("没有可领取的邮件（未读邮件 0）" if self._claimed == 0
+                       else f"共领取 {self._claimed} 次")
         return res

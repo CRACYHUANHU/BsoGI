@@ -8,5 +8,5 @@
 - ``tasks``    任务（调度器 + 内置任务 + 插件）
 """
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 __app_name__ = "BsoGI"

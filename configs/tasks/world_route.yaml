@@ -1,0 +1,7 @@
+enabled: false
+interval: 21600
+route: example
+map: ''
+checkpoint: ''
+resume: true
+flash: true

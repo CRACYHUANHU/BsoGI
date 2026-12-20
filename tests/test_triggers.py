@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -482,6 +483,168 @@ time.sleep(0.18)
 check("再停用后即使过了冷却也不再触发",
       len(coord7.calls) == 1, str(len(coord7.calls)))
 engine7.stop()
+
+# ── 8. 扩展条件 / 动作（OCR / 模板 / YOLO / AI，按键 / 点击 / 通知）────────
+print("\n数据模型：扩展条件/动作")
+rec8 = trigger_record_from_item({
+    "name": "OCR弹窗通知", "type": "ocr", "interval": 12,
+    "condition": {"type": "ocr", "keywords": ["恭喜获得", "点击下方空白处关闭"],
+                  "region": [500, 200, 800, 300], "min_conf": 0.5, "match": "all"},
+    "action": {"type": "notify", "message": "出现奖励弹窗"},
+    "enabled": True,
+})
+check("OCR 条件：keywords 列表 / region / min_conf / match 保留",
+      rec8["type"] == "ocr" and rec8["condition"]["keywords"] == ["恭喜获得", "点击下方空白处关闭"]
+      and rec8["condition"]["region"] == [500, 200, 800, 300]
+      and rec8["condition"]["min_conf"] == 0.5 and rec8["condition"]["match"] == "all"
+      and rec8["action"] == {"type": "notify", "message": "出现奖励弹窗"}, str(rec8))
+rec8t = trigger_record_from_item({
+    "name": "模板", "type": "template", "interval": 8,
+    "condition": {"template": "hud_minimap", "threshold": 0.82},
+    "action": {"type": "key", "key": "escape"}, "enabled": True,
+})
+check("模板条件 + 按键动作规整", rec8t["condition"]["template"] == "hud_minimap"
+      and rec8t["condition"]["threshold"] == 0.82
+      and rec8t["action"] == {"type": "key", "key": "escape"}, str(rec8t))
+rec8y = trigger_record_from_item({
+    "name": "YOLO", "type": "yolo", "interval": 8,
+    "condition": {"classes": "enemy, boss", "model": "combat", "conf": 0.6},
+    "action": {"type": "click", "text": "开始战斗"}, "enabled": True,
+})
+check("YOLO 条件 classes 逗号拆分 + 点击文字动作", rec8y["condition"]["classes"] == ["enemy", "boss"]
+      and rec8y["condition"]["model"] == "combat" and rec8y["condition"]["conf"] == 0.6
+      and rec8y["action"] == {"type": "click", "text": "开始战斗", "button": "left"}, str(rec8y))
+rec8a = trigger_record_from_item({
+    "name": "AI", "type": "ai", "interval": 8,
+    "condition": {"prompt": "画面里有确认按钮吗"}, "action": {"type": "click", "x": 960, "y": 540},
+    "enabled": True,
+})
+check("AI 条件 prompt + 点击坐标动作", rec8a["condition"]["prompt"] == "画面里有确认按钮吗"
+      and rec8a["action"]["x"] == 960 and rec8a["action"]["y"] == 540, str(rec8a))
+t8 = Trigger.from_item({"name": "富触发器", "type": "ocr", "interval": 6,
+                        "condition": {"type": "ocr", "keywords": ["获得"]},
+                        "action": {"type": "notify", "message": "有奖励"}, "enabled": True})
+check("Trigger.to_item：扩展条件/动作带上 condition/action；summary 展示条件与动作",
+      t8.to_item().get("condition", {}).get("keywords") == ["获得"]
+      and t8.to_item().get("action", {}).get("type") == "notify"
+      and "OCR" in t8.summary() and "通知" in t8.summary(), f"{t8.to_item()} / {t8.summary()}")
+
+print("\nTriggerEngine：OCR / 模板 / YOLO / AI 条件 + 按键 / 点击 / 通知动作")
+cfg8 = make_cfg_dir("engine8", ms=20, triggers=[
+    {"name": "OCR通知", "type": "ocr", "interval": 5, "enabled": True,
+     "condition": {"type": "ocr", "keywords": ["恭喜获得", "开始战斗"], "match": "all", "min_conf": 0.5},
+     "action": {"type": "notify", "message": "弹窗出现"}},
+    {"name": "模板按键", "type": "template", "interval": 5, "enabled": True,
+     "condition": {"type": "template", "template": "btn_ok", "threshold": 0.9},
+     "action": {"type": "key", "key": "escape"}},
+    {"name": "YOLO点击文字", "type": "yolo", "interval": 5, "enabled": True,
+     "condition": {"type": "yolo", "classes": ["enemy"], "model": "m1", "conf": 0.6},
+     "action": {"type": "click", "text": "开始战斗"}},
+    {"name": "AI点击坐标", "type": "ai", "interval": 5, "enabled": True,
+     "condition": {"type": "ai", "prompt": "确认按钮", "min_conf": 0.5},
+     "action": {"type": "click", "x": 960, "y": 540}},
+    {"name": "不满足条件", "type": "ocr", "interval": 5, "enabled": True,
+     "condition": {"type": "ocr", "keywords": ["不存在的字"], "match": "any"},
+     "action": {"type": "notify", "message": "不应出现"}},
+])
+calls8 = {"ocr": [], "tpl": [], "yolo": [], "ai": [], "ops": [], "notify": []}
+events8 = []
+clock8 = Clock(100.0)
+coord8 = FakeCoordinator()
+
+
+class _FakeInput8:
+    def key_press(self, vk, hold=0.03):
+        calls8["ops"].append(("key", int(vk)))
+
+    def click(self, x, y, button="left"):
+        calls8["ops"].append(("click", int(x), int(y), button))
+
+
+def _ocr8(frame, region, min_conf):
+    calls8["ocr"].append((getattr(frame, "tag", ""), region, min_conf))
+    return [
+        SimpleNamespace(text="恭喜获得", box=(100, 200, 60, 30), confidence=0.99),
+        SimpleNamespace(text="开始战斗", box=(400, 300, 80, 30), confidence=0.98),
+    ]
+
+
+def _tpl8(frame, name, threshold, region):
+    calls8["tpl"].append((name, threshold, region))
+    return name == "btn_ok"
+
+
+def _yolo8(frame, model, conf):
+    calls8["yolo"].append((model, conf))
+    return [SimpleNamespace(cls="enemy", label="enemy", conf=0.8, box=(10, 10, 40, 60))] if model == "m1" else []
+
+
+def _ai8(frame, *, step="", goal=""):
+    calls8["ai"].append((step, goal))
+    return {"action": "click", "x": 10, "y": 20, "confidence": 0.9, "reason": "确认"}
+
+
+engine8 = TriggerEngine(
+    coordinator=coord8, config_dir=cfg8,
+    capture_factory=lambda hwnd, backend: FakeCapture(hwnd, backend),
+    hwnd_resolver=lambda: 1234, state_detector=lambda frame: "main_hud",
+    ocr_reader=_ocr8, template_matcher=_tpl8, yolo_detector=_yolo8, ai_assist=_ai8,
+    input_factory=lambda hwnd: _FakeInput8(), notifier=lambda msg, trig: calls8["notify"].append((msg, getattr(trig, "name", ""))),
+    clock=clock8, on_event=events8.append, min_tick=0.01,
+)
+engine8.start()
+_fire_names = lambda: [e.get("name") for e in events8 if e.get("kind") == "fire"]
+check("四种扩展条件都命中（OCR关键词 all / 模板 / YOLO类别 / AI兜底）",
+      wait_until(lambda: set(_fire_names()) >= {"OCR通知", "模板按键", "YOLO点击文字", "AI点击坐标"}, 3.0),
+      f"fired={_fire_names()} events={events8[-8:]}")
+check("不满足条件的触发器不命中", "不满足条件" not in _fire_names(), str(_fire_names()))
+check("通知动作：写通知回调 + fire 事件（含 message/action）",
+      any(m == "弹窗出现" and n == "OCR通知" for m, n in calls8["notify"])
+      and any(e.get("kind") == "fire" and e.get("name") == "OCR通知" and e.get("action") == "notify"
+              and e.get("message") == "弹窗出现" for e in events8), str(events8)[-300:])
+check("按键动作：escape → 输入后端 key_press(27)",
+      ("key", 27) in calls8["ops"], str(calls8["ops"]))
+check("点击动作：OCR 文字「开始战斗」→ 点其中心 (440,315)；坐标动作 → (960,540)",
+      ("click", 440, 315, "left") in calls8["ops"] and ("click", 960, 540, "left") in calls8["ops"],
+      str(calls8["ops"]))
+check("依赖调用参数正确：OCR region/min_conf、模板 threshold、YOLO model/conf、AI prompt",
+      any(r is None and abs(mc - 0.5) < 1e-9 for _, r, mc in calls8["ocr"])
+      and any(n == "btn_ok" and abs(th - 0.9) < 1e-9 for n, th, _ in calls8["tpl"])
+      and ("m1", 0.6) in [(m, round(c, 3)) for m, c in calls8["yolo"]]
+      and any("确认按钮" in g for _, g in calls8["ai"]),
+      f"ocr={calls8['ocr'][:1]} tpl={calls8['tpl'][:1]} yolo={calls8['yolo'][:1]} ai={calls8['ai'][:1]}")
+_limit = len([e for e in events8 if e.get("kind") == "fire"])
+clock8.advance(2.0)
+time.sleep(0.12)
+check("命中限频：间隔未到（2s < 5s）不再重复触发",
+      len([e for e in events8 if e.get("kind") == "fire"]) == _limit, str(_limit))
+clock8.advance(4.0)
+check("过冷却后按 interval 再次触发",
+      wait_until(lambda: len([e for e in events8 if e.get("kind") == "fire"]) > _limit, 2.0), "")
+engine8.stop()
+
+print("\nTriggerEngine：点击文字找不到 → miss 事件 + 按间隔节流（不刷屏）")
+cfg9 = make_cfg_dir("engine9", ms=20, triggers=[
+    {"name": "点不到", "type": "always", "interval": 5, "enabled": True,
+     "action": {"type": "click", "text": "永远没有的字"}},
+])
+events9 = []
+clock9 = Clock(100.0)
+engine9 = TriggerEngine(
+    coordinator=FakeCoordinator(), config_dir=cfg9,
+    capture_factory=lambda hwnd, backend: FakeCapture(hwnd, backend),
+    hwnd_resolver=lambda: 1234, state_detector=lambda frame: "main_hud",
+    ocr_reader=lambda frame, region, mc: [], input_factory=lambda hwnd: _FakeInput8(),
+    clock=clock9, on_event=events9.append, min_tick=0.01,
+)
+engine9.start()
+check("OCR 找不到目标文字 → 发 miss 事件、不点击",
+      wait_until(lambda: any(e.get("kind") == "miss" for e in events9), 2.0)
+      and not any(e.get("kind") == "fire" for e in events9), str(events9[-4:]))
+time.sleep(0.1)
+_miss_n = sum(1 for e in events9 if e.get("kind") == "miss")
+check("miss 也按 interval 节流（5s 内只尝试 1 次）", _miss_n == 1, str(_miss_n))
+engine9.stop()
 
 print("-" * 58)
 print("全部通过" if fails == 0 else f"{fails} 个失败")

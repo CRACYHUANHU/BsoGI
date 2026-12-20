@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 import re
 
-from ..base import Task, TaskContext, TaskResult, Verb
+from ..base import ParamSpec, Task, TaskContext, TaskResult, Verb
 from . import get_actions
 from .activity_daily import box_center, pick_text_box
 
@@ -42,6 +42,12 @@ class HomeBaseTask(Task):
     description = "声明式流程：家园中枢→两个小篮子→货品出售/订单看板→耕作小屋宝箱→种子管理(优先高星+一键添加)"
     default_interval = 4 * 3600
     default_enabled = True
+    hide_in_task_list = False
+    param_schema = (
+        ParamSpec("load_timeout", "加载超时（秒）", "int", minimum=1),
+        ParamSpec("feed_enabled", "喂食奇波（feed_enabled）", "bool"),
+        ParamSpec("feed_golden", "金色食物优先（feed_golden）", "bool"),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)
@@ -151,6 +157,17 @@ class HomeBaseTask(Task):
         ctx.log.warn("[没找到] 菜单「家园中枢」，等待重试")
         return False
 
+    @staticmethod
+    def _at_sell_board(ctx: TaskContext) -> bool:
+        """是否在货品出售/订单看板页（含订单看板标题、订单上限、总刷新次数、提交材料、行商手记等）。"""
+        try:
+            items = list(ctx.read_text((0, 0, 1920, 1080), min_conf=0.3) or [])
+        except Exception:  # noqa: BLE001
+            return False
+        joined = " ".join(str(getattr(t, "text", "") or "") for t in items)
+        return any(k in joined for k in ("订单看板", "订单上限", "总刷新次数",
+                                         "提交材料", "行商手记", "货品出售"))
+
     def _goto_hub(self, ctx: TaskContext) -> bool:
         """确保进入「家园中枢」：先认画面（中枢/菜单/大世界/其它），再决定点哪里或按 ESC。
 
@@ -163,6 +180,7 @@ class HomeBaseTask(Task):
         esc_count = 0
         menu_clicks = 0
         unknown_esc = 0
+        board_esc = 0
         idle_logged = False
         interval = 0.5
         polls = max(1, int(round(self.page_timeout / interval)))
@@ -198,6 +216,22 @@ class HomeBaseTask(Task):
                 ctx.log.action("[家园] 大世界画面 → 按 ESC 打开菜单（第%d次）", esc_count)
                 ctx.sleep(1.0)
                 ctx.invalidate()
+                continue
+            # 货品出售/订单看板页：按 ESC 回 ESC 菜单，再点「家园中枢」（最多 2 次，不在看板乱点）
+            if self._at_sell_board(ctx):
+                if board_esc >= 2:
+                    if not idle_logged:
+                        ctx.log.warn("[家园] 货品出售/订单看板页按过 2 次 ESC 仍没回到菜单/中枢，等待重试")
+                        idle_logged = True
+                    ctx.sleep(interval)
+                    continue
+                board_esc += 1
+                get_actions().press(ctx, "escape")
+                ctx.log.action("[家园] 当前在货品出售/订单看板页 → 按 ESC 回菜单再进家园中枢（第%d次）",
+                               board_esc)
+                ctx.sleep(1.0)
+                if hasattr(ctx, "invalidate"):
+                    ctx.invalidate()
                 continue
             # 看不到中枢/菜单/大世界（加载中或未知弹窗）：最多按一次 ESC，之后只等待与重查
             if unknown_esc == 0:

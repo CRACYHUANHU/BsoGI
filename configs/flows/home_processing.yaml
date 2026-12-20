@@ -1,0 +1,114 @@
+name: home_processing
+description: 家园加工（beta）：家园中枢→加工坊→加工/领取
+done_message: 家园加工流程完成（beta）
+defer_seconds: 600
+beta: true
+defaults:
+  timeout: 18
+  poll_interval: 0.5
+  retry: 1
+steps:
+- id: open_menu
+  recognize:
+    type: always
+  skip_if: &id001
+    type: ocr_text
+    keywords:
+    - 任务
+    - 成就
+    - 背包
+    - 邮件
+    - 好友
+    - 设置
+    region:
+    - 0
+    - 80
+    - 520
+    - 920
+    min_conf: 0.35
+  skip_to: goto_hub
+  action:
+    type: key
+    name: escape
+  expect: *id001
+  timeout: 10
+  retry: 0
+- id: goto_hub
+  recognize:
+    type: ocr_text
+    keywords:
+    - 家园中枢
+    - 家园
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 家园中枢
+    - 加工坊
+    - 加工
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: open_processing
+  recognize:
+    type: ocr_text
+    keywords:
+    - 加工坊
+    - 加工
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 一键加工
+    - 开始加工
+    - 领取
+    - 加工
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: do_processing
+  recognize:
+    type: ocr_text
+    keywords:
+    - 一键加工
+    - 开始加工
+    - 领取
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 确认
+    - 加工
+    - 已领取
+    - 制作
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: confirm
+  recognize:
+    type: ocr_text
+    keywords:
+    - 确认
+    - 确定
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 加工
+    - 制作
+    - 领取
+    min_conf: 0.3
+  timeout: 6
+  retry: 1
+  optional: true

@@ -582,3 +582,8 @@ menu_btn_commission_v2:
   - 1.0
   - 1.02
   - 1.05
+mail_unread_zero:
+  have: true
+  desc: 邮件页侧栏「未读邮件」计数 0 的字形（确认未读邮件为 0）
+  threshold: 0.8
+  scales: [1.0]

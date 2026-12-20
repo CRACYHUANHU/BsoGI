@@ -164,6 +164,12 @@ def describe(spec: Optional[Mapping[str, Any]]) -> str:
                 + (f"(阈值 {float(th):.2f})" if th is not None else ""))
     if t == "color":
         return f"颜色 {spec.get('name', '')} {spec.get('region', '')} 占比≥{spec.get('min_ratio', 0)}"
+    if t == "yolo":
+        nm = spec.get("name", "")
+        md = spec.get("model", "")
+        return ("YOLO " + ("/".join(_keywords(nm)) if isinstance(nm, (list, tuple)) else str(nm or "任意类别"))
+                + (f" @{md}" if md else "")
+                + (f" conf≥{float(spec.get('min_conf', 0)):.2f}" if spec.get("min_conf") is not None else ""))
     if t in ("ocr_text", "ocr_all"):
         kws = _keywords(spec.get("keywords"))
         if kws:
@@ -205,10 +211,16 @@ class FlowRunner:
         state_detector: Optional[Callable[[Any], Any]] = None,
         default_timeout: Optional[float] = None,
         default_poll: Optional[float] = None,
+        ai_assist: Any = None,
+        yolo_backend: Any = None,
     ):
         self.flow = flow
         self.callbacks: dict[str, Callable[..., Any]] = dict(callbacks or {})
         self.state_detector = state_detector
+        self.yolo_backend = yolo_backend
+        self.ai_assist = ai_assist
+        self._ai_obj: Any = None
+        self._ai_loaded = False
         defaults = getattr(flow, "defaults", {}) or {}
         self.default_timeout = float(
             defaults.get("timeout", DEFAULT_TIMEOUT if default_timeout is None else default_timeout))
@@ -266,6 +278,8 @@ class FlowRunner:
                 return self._recognize_ocr_all(ctx, spec, frame)
             if t == "color":
                 return self._recognize_color(ctx, spec, frame)
+            if t == "yolo":
+                return self._recognize_yolo(ctx, spec, frame)
             if t == "ocr_text":
                 items = self._ocr_items(ctx, spec, frame)
                 hit = _match_ocr_text(items, spec)
@@ -398,6 +412,57 @@ class FlowRunner:
         return Hit(ok=True, kind="ocr_all", desc=f"OCR×{len(hits)}（首个 {first.text!r}）",
                    center=first.center, box=first.box, text=first.text, score=first.score,
                    raw=items_raw, items=hits)
+
+    def _recognize_yolo(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
+        """YOLO 检测识别：返回与 template 同级的 Hit（框中心可点击）。"""
+        try:
+            from ..vision.yolo import get_registry
+            registry = get_registry()
+            model_key = str(spec.get("model") or "").strip() or None
+            backend = self.yolo_backend if self.yolo_backend is not None else getattr(ctx, "yolo_backend", None)
+            det = registry.detector(model_key, backend=backend)
+            model_spec = det.spec
+            conf_kw = {"conf": float(spec["min_conf"])} if spec.get("min_conf") is not None else {}
+            if frame is None:
+                frame = _fresh_frame(ctx)
+            raw_name = spec.get("name")
+            if raw_name is None or raw_name == "":
+                names = []
+            elif isinstance(raw_name, (list, tuple, set)):
+                names = [str(x).strip() for x in raw_name if str(x).strip()]
+            else:
+                names = [x.strip() for x in str(raw_name).split(",") if x.strip()]
+            want = {n.lower() for n in names}
+            region = spec.get("region")
+            if region is not None:
+                rx, ry, rw, rh = [int(v) for v in region]
+            else:
+                rx = ry = rw = rh = None
+            dets = det.detect(frame, **conf_kw)
+            picked = []
+            for d in dets:
+                if want and str(d.cls).lower() not in want and str(d.label).lower() not in want:
+                    continue
+                if rx is not None:
+                    cx, cy = d.center
+                    if not (rx <= cx <= rx + rw and ry <= cy <= ry + rh):
+                        continue
+                picked.append(d)
+            if not picked:
+                return Hit.miss(describe(spec))
+            picked.sort(key=lambda d: d.conf, reverse=True)
+            items = [
+                Hit(ok=True, kind="yolo", desc=f"YOLO {d.cls}({d.label}) {d.conf:.2f} @{d.center[0]},{d.center[1]}",
+                    center=d.center, box=d.box, text=d.cls, score=float(d.conf), raw=d)
+                for d in picked
+            ]
+            first = items[0]
+            first.kind = "yolo"
+            first.desc = f"YOLO {first.desc[len('YOLO '):] if first.desc.startswith('YOLO ') else first.desc}"
+            return Hit(ok=True, kind="yolo", desc=first.desc, center=first.center, box=first.box,
+                       text=first.text, score=first.score, raw=first.raw, items=items)
+        except Exception as e:  # noqa: BLE001
+            return Hit.miss(f"YOLO 不可用/未命中: {e}")
 
     def _recognize_color(self, ctx: Any, spec: Mapping[str, Any], frame: Any) -> Hit:
         try:
@@ -1491,6 +1556,133 @@ class FlowRunner:
         except Exception:  # noqa: BLE001
             pass
 
+    def _get_ai(self, ctx: Any) -> Any:
+        if self._ai_loaded:
+            return self._ai_obj
+        self._ai_loaded = True
+        self._ai_obj = self.ai_assist
+        if self._ai_obj is None:
+            try:
+                from ..vision.ai_assist import get_assist
+                self._ai_obj = get_assist(getattr(ctx, "config", None))
+            except Exception:  # noqa: BLE001
+                self._ai_obj = None
+        return self._ai_obj
+
+    def _try_ai_fallback(self, ctx: Any, step: Any, stage: str) -> Optional[dict[str, Any]]:
+        """现有识别/动作/expect 重试用尽后，若 ai.enabled：截图问 AI → 点 → 新帧确认。"""
+        ai = self._get_ai(ctx)
+        if ai is None or not bool(getattr(ai, "available", False)):
+            return None
+        if getattr(ctx, "_ai_fallback_active", False):
+            return None
+        try:
+            ctx._ai_fallback_active = True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            before = _fresh_frame(ctx)
+            if before is None:
+                before = ctx.grab_or_none() if hasattr(ctx, "grab_or_none") else None
+            goal = describe(step.recognize) if stage == "recognize" else (
+                describe(step.expect) if step.expect is not None else describe(step.recognize))
+            res = ai.assist(before, step=str(step.id), goal=goal,
+                            allowed_actions=("click", "key", "wait", "none"))
+            if not isinstance(res, Mapping):
+                self._log(ctx, "warn", "[AI兜底] 步骤 %s（%s）AI 无结果：%s → 照旧 defer",
+                          step.id, stage, getattr(ai, "last_error", "") or "无返回")
+                self._save_fail_frame(ctx, f"{step.id}-ai")
+                return None
+            if str(res.get("action")) != "click":
+                self._log(ctx, "info", "[AI兜底] 步骤 %s（%s）AI 建议 %s（conf=%.2f，%s）→ 不执行",
+                          step.id, stage, res.get("action"), float(res.get("confidence", 0.0) or 0.0),
+                          res.get("reason", ""))
+                self._save_fail_frame(ctx, f"{step.id}-ai")
+                return None
+            x, y = int(res["x"]), int(res["y"])
+            # 坐标范围校验（1920x1080，或当前帧实际尺寸）
+            max_w, max_h = 1920, 1080
+            img = getattr(before, "image", None)
+            if img is not None and len(getattr(img, "shape", ())) >= 2:
+                max_h, max_w = int(img.shape[0]), int(img.shape[1])
+            if x < 0 or y < 0 or x >= max_w or y >= max_h:
+                self._log(ctx, "warn", "[AI兜底] 步骤 %s：AI 返回坐标 (%d,%d) 越界 → 照旧 defer",
+                          step.id, x, y)
+                self._save_fail_frame(ctx, f"{step.id}-ai")
+                return None
+            self._log(ctx, "action",
+                      "[AI兜底] 步骤 %s（%s）：AI 建议点击 (%d,%d) conf=%.2f reason=%s",
+                      step.id, stage, x, y, float(res.get("confidence", 0.0) or 0.0),
+                      res.get("reason", ""))
+            try:
+                ctx.click(x, y)
+            except TypeError:
+                ctx.click(x, y)
+            try:
+                ctx.sleep(0.4)
+            except Exception:  # noqa: BLE001
+                pass
+            _safe_invalidate(ctx)
+            try:
+                after = _fresh_frame(ctx)
+            except Exception:  # noqa: BLE001
+                after = None
+            confirmed = False
+            detail = ""
+            if step.expect is not None:
+                try:
+                    exp_to = min(max(1.0, float(self._step_timeout(step))), 5.0)
+                    exp = self._wait_recognize(ctx, step.expect, exp_to,
+                                               self._step_poll(step), step_id=step.id)
+                    if exp.ok:
+                        confirmed = True
+                        detail = f"expect: {exp.desc}"
+                except Exception:  # noqa: BLE001
+                    pass
+            if not confirmed:
+                try:
+                    b_img = getattr(before, "image", None)
+                    a_img = getattr(after, "image", None) if after is not None else None
+                    if b_img is not None and a_img is not None and getattr(b_img, "shape", None) == getattr(a_img, "shape", None):
+                        import numpy as np
+                        diff = float(np.abs(np.asarray(a_img, dtype=np.int16)
+                                            - np.asarray(b_img, dtype=np.int16)).mean())
+                        if diff >= 0.8:
+                            confirmed = True
+                            detail = f"新帧画面变化 diff={diff:.2f}"
+                except Exception:  # noqa: BLE001
+                    pass
+            if not confirmed:
+                try:
+                    rhit = self._recognize(ctx, step.recognize, after)
+                    if rhit.ok:
+                        confirmed = True
+                        detail = f"目标出现: {rhit.desc}"
+                except Exception:  # noqa: BLE001
+                    pass
+            if not confirmed:
+                self._log(ctx, "warn",
+                          "[AI兜底] 步骤 %s：AI 点击 (%d,%d) 后新帧未确认变化 → 照旧 defer",
+                          step.id, x, y)
+                self._save_fail_frame(ctx, f"{step.id}-ai")
+                return None
+            self._log(ctx, "info", "[AI兜底] 步骤 %s 由 AI 定位点击 (%d,%d) 成功（%s）",
+                      step.id, x, y, detail)
+            return {"action": "click", "x": x, "y": y,
+                    "confidence": res.get("confidence", 0.0), "detail": detail}
+        except Exception as e:  # noqa: BLE001
+            self._log(ctx, "warn", "[AI兜底] 步骤 %s 异常：%s → 照旧 defer", step.id, e)
+            try:
+                self._save_fail_frame(ctx, f"{step.id}-ai")
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+        finally:
+            try:
+                ctx._ai_fallback_active = False
+            except Exception:  # noqa: BLE001
+                pass
+
     def _save_fail_frame(self, ctx: Any, step_id: str) -> None:
         """失败/没命中时把 fresh frame 存进 logs/frames（名字带流程名与步骤），便于重裁模板。"""
         try:
@@ -1559,6 +1751,10 @@ class FlowRunner:
                               step.id, attempt, attempts - 1)
                     ctx.sleep(poll)
                     continue
+                ai_res = self._try_ai_fallback(ctx, step, "recognize")
+                if ai_res is not None:
+                    return StepOutcome(True, f"AI兜底点击 ({ai_res['x']},{ai_res['y']})",
+                                       value="AI兜底")
                 return StepOutcome(False, last_err)
             self._log(ctx, "info", "[流] 命中 %s: %s", step.id, hit.desc)
             self._emit_recognition(ctx, step.id, "recognize", hit)
@@ -1577,6 +1773,10 @@ class FlowRunner:
                               step.id, attempt, attempts - 1)
                     ctx.sleep(poll)
                     continue
+                ai_res = self._try_ai_fallback(ctx, step, "action")
+                if ai_res is not None:
+                    return StepOutcome(True, f"AI兜底点击 ({ai_res['x']},{ai_res['y']})",
+                                       value="AI兜底")
                 self._save_fail_frame(ctx, step.id)
                 return StepOutcome(False, f"动作失败: {last_err}")
             if getattr(act_out, "skip", False):
@@ -1600,6 +1800,10 @@ class FlowRunner:
                     if attempt < attempts:
                         ctx.sleep(poll)
                         continue
+                    ai_res = self._try_ai_fallback(ctx, step, "expect")
+                    if ai_res is not None:
+                        return StepOutcome(True, f"AI兜底点击 ({ai_res['x']},{ai_res['y']})",
+                                           value=act_out.value or "AI兜底")
                     self._save_fail_frame(ctx, step.id)
                     return StepOutcome(False, last_err, value=act_out.value)
                 self._log(ctx, "info", "[确认] 点%s → 看到%s", step.id, exp.desc)
@@ -1628,6 +1832,7 @@ class FlowRunner:
                 stats.setdefault(s.stats_key, "×")
         idx: Optional[int] = 0
         executed: list[dict[str, Any]] = []
+        timings: list[tuple[str, float]] = []
         steps_run = 0
         max_steps = max(50, len(steps) * 20)
         while idx is not None and steps_run < max_steps:
@@ -1660,7 +1865,12 @@ class FlowRunner:
                     else:
                         idx = idx + 1 if idx + 1 < len(steps) else None
                     continue
+            _t0 = time.perf_counter()
             out = self._run_step(ctx, step)
+            _ms = (time.perf_counter() - _t0) * 1000.0
+            timings.append((step.id, _ms))
+            self._log(ctx, "info", "[耗时] 步骤 %s：%.0f ms（%s）",
+                      step.id, _ms, "ok" if out.ok else "fail")
             executed.append({"id": step.id, "ok": bool(out.ok), "message": out.message})
             if out.ok:
                 if getattr(out, "skip", False):
@@ -1732,6 +1942,12 @@ class FlowRunner:
             msg = f"{flow.fail_prefix}被中断"
             return TaskResult.defer(60, msg, reason="cancelled", **stats)
         msg = flow.done_message or f"{flow.name} 完成"
+        if timings:
+            total_ms = sum(ms for _, ms in timings)
+            top = sorted(timings, key=lambda x: -x[1])[:3]
+            self._log(ctx, "info", "[耗时] %s 共 %d 步 %.0f ms；最慢：%s", flow.name,
+                      len(timings), total_ms,
+                      "、".join(f"{sid} {ms:.0f}ms" for sid, ms in top))
         self._log(ctx, "info", "[流] 完成 %s：%s", flow.name, msg)
         return TaskResult.done(msg, **stats)
 

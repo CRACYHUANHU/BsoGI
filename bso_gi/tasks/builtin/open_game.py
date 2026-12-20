@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import time
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from ...win32.window import AZUR_PROMILIA, find_any_game_exe_process, find_game_window
 
 
@@ -18,6 +18,13 @@ class OpenGameTask(Task):
     description = "确认游戏进程与窗口就绪；没开就按配置路径拉起"
     default_interval = 3600
     default_enabled = True
+    hide_in_task_list = False
+    param_schema = (
+        ParamSpec("server", "服务器", "choice", choices=("bilibili", "official"), hint="B服 / 官服"),
+        ParamSpec("launcher", "启动器路径", "text", hint="launcher.exe"),
+        ParamSpec("game_exe", "游戏 EXE 路径", "text", hint="AzurPromilia.exe"),
+        ParamSpec("launch_timeout", "启动超时（秒）", "int", minimum=10),
+    )
     #: 不需要 App 运行环境（抓图/输入）：没窗口时也要能跑，才能拉起游戏/等窗口
     needs_window = False
 

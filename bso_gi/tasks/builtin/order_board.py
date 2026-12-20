@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 import re
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from ..common.ui import click_if_found
 from . import get_actions
 
@@ -40,6 +40,14 @@ class OrderBoardTask(Task):
     description = "缺材料订单 → 材料图标 → 家园-XXX 跳转 → 工作室按需求数量开始生产；仍不够→刷新（每日 6 次共）"
     default_interval = 4 * 3600
     default_enabled = True
+    param_schema = (
+        ParamSpec("max_orders", "最多处理订单数", "int", minimum=1, maximum=3),
+        ParamSpec("icon_dy", "材料图标纵向偏移（icon_dy）", "int", hint="相对「材料不足」文字的 y 偏移"),
+        ParamSpec("do_jump", "点链接跳转（do_jump）", "bool"),
+        ParamSpec("produce", "自动生产（produce）", "bool"),
+        ParamSpec("refresh_enabled", "产不了就刷新（refresh_enabled）", "bool"),
+        ParamSpec("refresh_max_per_run", "每次最多刷新", "int", minimum=0),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)
@@ -230,6 +238,28 @@ class OrderBoardTask(Task):
             if os.path.exists(p):
                 return p
         return ""
+
+    DETAIL_SCAN_REGIONS = (
+        (360, 300, 420, 240), (780, 300, 420, 240), (1200, 300, 420, 240),
+        (360, 540, 420, 240), (780, 540, 420, 240), (1200, 540, 420, 240),
+    )
+
+    def _detail_links_by_region(self, ctx: TaskContext):
+        """全屏 OCR 漏读详情弹窗小字时，分块区域 OCR 再找「家园-」跳转链接（不写死链接坐标）。"""
+        for reg in self.DETAIL_SCAN_REGIONS:
+            if ctx.should_stop():
+                break
+            try:
+                items = list(ctx.read_text(reg, min_conf=0.3) or [])
+            except Exception:  # noqa: BLE001
+                items = []
+            links = self._link_items(items)
+            if links:
+                ctx.log.info("详情弹窗：分块区域 OCR %s 读到跳转链接「%s」%s",
+                             reg, getattr(links[0], "text", ""),
+                             getattr(links[0], "box", None))
+                return links
+        return []
 
     def _on_order_board(self, ctx: TaskContext) -> bool:
         """当前画面是不是订单看板：模板或 OCR 任一确认（不拿单一模板判决）。"""
@@ -483,6 +513,8 @@ class OrderBoardTask(Task):
                 ctx.invalidate()
                 texts2 = self._read_all(ctx)
                 links = self._link_items(texts2)
+                if not links and not self._on_order_board(ctx):
+                    links = self._detail_links_by_region(ctx)
                 if links:
                     break
                 if self._at_esc_menu(ctx):
@@ -510,6 +542,8 @@ class OrderBoardTask(Task):
                 ctx.invalidate()
                 texts2 = self._read_all(ctx)
                 links = self._link_items(texts2)
+                if not links and not self._on_order_board(ctx):
+                    links = self._detail_links_by_region(ctx)
                 if links:
                     break
                 if self._dismiss_by_ocr(ctx):
@@ -525,8 +559,18 @@ class OrderBoardTask(Task):
                              i, clicked_icon)
                 details[key] = f"点了材料图标 {clicked_icon} 次没出现跳转链接"
                 if not self._on_order_board(ctx):
+                    if self._at_esc_menu(ctx):
+                        self._process_message = f"订单{i}材料图标处理后画面是 ESC 菜单（不按 ESC，停止处理）"
+                        ctx.log.warn("[未确认] %s", self._process_message)
+                        return None
+                    # 详情/提示页（如物品详情）：关掉回订单看板（详情页 ESC 一次回看板），不把看板按成菜单
+                    ctx.log.info("点材料图标后不在订单看板（详情/提示页）→ 回订单看板后继续")
+                    if self._return_to_board(ctx):
+                        ctx.log.info("[确认] 详情/提示页已关闭 → 回到订单看板（不 ESC 关看板）")
+                        details[key] = f"点了材料图标 {clicked_icon} 次没出现跳转链接；已回订单看板"
+                        continue
                     state = "ESC 菜单" if self._at_esc_menu(ctx) else "未知页面"
-                    self._process_message = f"订单{i}材料图标处理后不在订单看板（{state}），不按 ESC"
+                    self._process_message = f"订单{i}材料图标处理后不在订单看板（{state}）且没能回到看板"
                     ctx.log.warn("[未确认] %s", self._process_message)
                     return None
                 continue

@@ -31,6 +31,39 @@ except AttributeError:  # pragma: no cover
 
 _AWARENESS_NAMES = {0: "unaware", 1: "system", 2: "per-monitor"}
 
+#: 所有 flow / 模板 / 点击配置按这个参考分辨率书写
+REFERENCE_SIZE: tuple[int, int] = (1920, 1080)
+
+
+def scale_point(x: int, y: int, client_size: tuple[int, int],
+                reference: tuple[int, int] = REFERENCE_SIZE) -> tuple[int, int]:
+    """把参考分辨率（默认 1920x1080）上的坐标映射到当前客户区。
+
+    客户区正好是参考尺寸时原样返回（不改变现有 1920x1080 行为）。
+    """
+    rw, rh = int(reference[0]), int(reference[1])
+    cw, ch = (int(client_size[0]), int(client_size[1])) if len(client_size) > 1 else (0, 0)
+    if rw <= 0 or rh <= 0 or cw <= 0 or ch <= 0:
+        return int(x), int(y)
+    if (cw, ch) == (rw, rh):
+        return int(x), int(y)
+    return int(round(float(x) * cw / rw)), int(round(float(y) * ch / rh))
+
+
+def unscale_point(x: int, y: int, client_size: tuple[int, int],
+                  reference: tuple[int, int] = REFERENCE_SIZE) -> tuple[int, int]:
+    """把当前客户区坐标反算回参考分辨率（用于标定工具显示/导出）。"""
+    rw, rh = int(reference[0]), int(reference[1])
+    cw, ch = int(client_size[0]), int(client_size[1])
+    if rw <= 0 or rh <= 0 or cw <= 0 or ch <= 0 or (cw, ch) == (rw, rh):
+        return int(x), int(y)
+    return int(round(float(x) * rw / cw)), int(round(float(y) * rh / ch))
+
+
+def is_reference_size(client_size: tuple[int, int],
+                      reference: tuple[int, int] = REFERENCE_SIZE) -> bool:
+    return int(client_size[0]) == int(reference[0]) and int(client_size[1]) == int(reference[1])
+
 
 def dpi_awareness() -> Optional[int]:
     """当前线程的 DPI 感知等级：0= unaware / 1= system / 2= per-monitor；查不到返回 None。"""

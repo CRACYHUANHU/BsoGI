@@ -1,0 +1,45 @@
+# 大世界 YOLO 检测模型注册表
+#
+# 约定：
+# - path 相对仓库/应用根目录，或写绝对路径；模型是 ONNX（Ultralytics YOLOv8/v5 导出均可）
+# - input_size: [宽, 高]，推理时等比缩放 + 灰边填充（letterbox）
+# - classes: 引用 class_sets 里的类别组（或直接写 class_names 列表）
+# - output_format: auto（按输出维度判断 v8=4+C / v5=5+C）/ v8 / v5 / end2end（N×6: x1,y1,x2,y2,conf,cls）
+# - backend: auto → onnxruntime CPU；没有 onnxruntime 时回退 opencv dnn；也支持显式 onnxruntime/openvino/cv_dnn
+# - 模型权重与标注样本由用户提供，不随仓库提交
+
+class_sets:
+  overworld:
+    class_names:
+      - ore          # 0 矿石 / 矿点
+      - tree         # 1 树木 / 可砍伐木材
+      - chest        # 2 宝箱
+      - egg          # 3 奇波蛋
+      - shiny        # 4 闪光奇波
+      - enemy        # 5 敌人
+      - mechanism    # 6 机关 / 攀爬 / 解谜交互物
+      - teleport     # 7 传送点 / 锚点
+      - interact     # 8 交互提示 / 可拾取物
+    class_labels:
+      ore: 矿石
+      tree: 树木
+      chest: 宝箱
+      egg: 奇波蛋
+      shiny: 闪光奇波
+      enemy: 敌人
+      mechanism: 机关
+      teleport: 传送点
+      interact: 交互提示
+
+models:
+  overworld_v1:
+    path: models/yolo/overworld_v1.onnx
+    classes: overworld
+    input_size: [640, 640]
+    conf_threshold: 0.35
+    iou_threshold: 0.45
+    backend: auto
+    output_format: auto
+    max_det: 100
+
+default_model: overworld_v1

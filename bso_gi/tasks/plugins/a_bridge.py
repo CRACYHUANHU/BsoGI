@@ -17,7 +17,7 @@ import json
 import os
 import time
 
-from ..base import Task, TaskResult
+from ..base import ParamSpec, Task, TaskResult
 
 # 用模块级 guard 防止同一次 exec 重复跑
 _STATE = {"last_id": ""}
@@ -30,6 +30,8 @@ class _BridgeTask(Task):
     label = "通道"
     description = "内部用"
     default_enabled = False
+    hide_in_task_list = True
+    param_schema = ()
 
     def run(self, ctx):
         return TaskResult.done("bridge")

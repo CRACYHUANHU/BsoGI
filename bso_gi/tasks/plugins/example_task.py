@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 
-from ..base import Task, TaskContext, TaskResult
+from ..base import ParamSpec, Task, TaskContext, TaskResult
 from ..common.ui import back_to_main, click_if_found, dismiss_popups
 
 DEFAULT_POPUPS = ("popup_close", "popup_confirm", "popup_ok")
@@ -29,6 +29,12 @@ class ExampleTask(Task):
     default_interval = 3600
     # 默认不启用，免得干扰正式任务
     default_enabled = False
+    hide_in_task_list = True
+    param_schema = (
+        ParamSpec("entry", "入口模板", "text"),
+        ParamSpec("buttons", "按钮序列（逗号分隔）", "csv"),
+        ParamSpec("max_rounds", "最多轮数", "int", minimum=1),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)

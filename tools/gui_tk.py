@@ -1,6 +1,6 @@
 """启动首页：全白色界面（浅色导航、白色内容区、白色卡片）。
 
-页面：启动 / 实时触发 / 独立任务 / 一条龙 / 辅助操控 / 运行日志 / 环境检测 / 设置。
+页面：启动 / 实时触发 / 独立任务 / 一条龙 / 运行日志 / 环境检测 / 设置 / 开发者（导航最下面）。
 其中「一条龙」和「实时触发」的配置读写都在本文件里（纯函数 + Tk 界面）：
 
 - ``configs/onedragon.yaml``：多套「一条龙」配置，每套保存 ``order``（任务顺序）
@@ -10,7 +10,8 @@
 - ``configs/triggers*.yaml``：实时触发器清单（GUI 里可勾选启用，写回 ``enabled``）。
 """
 from __future__ import annotations
-import logging, os, queue, re, subprocess, sys, threading, time, tkinter as tk
+import json, logging, os, queue, re, subprocess, sys, threading, time, tkinter as tk
+import urllib.error, urllib.request, webbrowser
 from dataclasses import dataclass
 from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Optional
@@ -48,9 +49,11 @@ from bso_gi.config import (
     flush_all as _cfg_flush_all,
     read_yaml as _cfg_read_yaml,
 )
+from bso_gi.tasks.base import ParamSpec  # noqa: E402  任务参数 schema 声明（任务类 param_schema）
 # 触发器内核化：数据模型 / 读写 / 执行器都在 bso_gi.tasks.triggers（GUI 只做配置编辑、开关、显示状态）
 from bso_gi.tasks.triggers import (
-    TRIGGER_STATES, TRIGGER_TYPE_LABELS, TRIGGERS_DEFAULT_TEXT, TriggerEngine,
+    ACTION_TYPE_LABELS, TRIGGER_STATES, TRIGGER_TYPE_LABELS, TRIGGERS_DEFAULT_TEXT, TriggerEngine,
+    action_type_key, action_type_label,
     ensure_triggers_file, load_trigger_entries, load_trigger_items, save_trigger_items,
     set_trigger_enabled, trigger_config_path, trigger_delete_item, trigger_files,
     trigger_record_from_item, trigger_type_key, trigger_type_label, trigger_upsert_item,
@@ -151,6 +154,78 @@ def _reset_registry_cache() -> None:
     _REGISTRY_CACHE = None
 
 
+# ── 版本检查（GitHub Releases latest）────────────────────────────────────
+APP_UPDATE_API_URL = "https://api.github.com/repos/CRACYHUANHU/BsoGI/releases/latest"
+
+
+def app_version() -> str:
+    """当前版本号：读 bso_gi/__init__.py 的 __version__。"""
+    try:
+        import bso_gi
+        v = str(getattr(bso_gi, "__version__", "") or "").strip()
+        return v or "0.1.0"
+    except Exception:  # noqa: BLE001
+        return "0.1.0"
+
+
+def _version_parts(version: Any) -> tuple[int, ...]:
+    """'v1.2.3-beta' → (1, 2, 3)；非数字段忽略。"""
+    text = str(version or "").strip().lstrip("vV")
+    parts = [int(x) for x in re.findall(r"\d+", text)]
+    return tuple(parts) or (0,)
+
+
+def is_newer_version(latest: Any, current: Any) -> bool:
+    lp, cp = _version_parts(latest), _version_parts(current)
+    n = max(len(lp), len(cp))
+    return lp + (0,) * (n - len(lp)) > cp + (0,) * (n - len(cp))
+
+
+def fetch_latest_release(api_url: str = APP_UPDATE_API_URL, timeout: float = 8.0,
+                         opener: Any = None) -> dict:
+    """请求 GitHub API releases/latest，返回 tag_name / name / html_url（失败抛异常由调用方提示）。"""
+    url = str(api_url or APP_UPDATE_API_URL)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "BsoGI-Updater",
+        "Accept": "application/vnd.github+json",
+    })
+    fn = opener or urllib.request.urlopen
+    resp = fn(req, timeout=float(timeout))
+    try:
+        raw = resp.read()
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("GitHub API 返回格式不对")
+    tag = str(data.get("tag_name") or "").strip()
+    name = str(data.get("name") or "").strip()
+    html_url = str(data.get("html_url") or "").strip()
+    if not tag and not html_url:
+        raise ValueError("GitHub 返回里没有版本信息")
+    return {"tag_name": tag, "name": name, "html_url": html_url}
+
+
+def evaluate_update(current: Any, release: dict) -> dict:
+    """比较当前版本与 release，返回 {has_update, message, latest, html_url, name}。"""
+    release = release if isinstance(release, dict) else {}
+    tag = str(release.get("tag_name") or "").strip()
+    name = str(release.get("name") or "").strip()
+    html_url = str(release.get("html_url") or "").strip()
+    latest = tag or name
+    cur = str(current or app_version()).strip().lstrip("vV")
+    has_new = bool(latest) and is_newer_version(latest, cur)
+    msg = (f"发现新版本 {latest}（当前 v{cur}）" if has_new else f"已是最新 v{cur}")
+    return {"has_update": has_new, "message": msg, "latest": latest,
+            "html_url": html_url, "name": name}
+
+
 def config_dir_of(config_dir: Optional[str] = None) -> str:
     return os.path.abspath(config_dir or CONFIG_DIR)
 
@@ -176,89 +251,38 @@ def _atomic_write_yaml(path: str, data: Any, header: str = "") -> None:
 
 
 # ── 任务参数控件定义 ──────────────────────────────────────────────────────
-@dataclass(frozen=True)
-class ParamSpec:
-    """一个任务参数的控件描述。
-
-    ``kind``：bool（开关）/ int / float（数字）/ choice（下拉）/ text（文本框）/
-    csv（逗号分隔列表）/ point（两个小数 x,y）。
-    """
-
-    key: str
-    label: str = ""
-    kind: str = "text"
-    choices: tuple = ()
-    hint: str = ""
-    minimum: Optional[float] = None
-    maximum: Optional[float] = None
-    default: Any = None
+# ParamSpec 由任务类在 param_schema 上声明（bso_gi.tasks.base.ParamSpec），
+# GUI 只负责按 schema + configs/tasks/<name>.yaml 自动生成参数行。
+#: 旧版按任务名写死的参数表已移除（这里留空 dict 仅为兼容旧引用）
+TASK_PARAM_SPECS: dict[str, tuple[ParamSpec, ...]] = {}
 
 
-#: 各任务的参数说明（``enabled`` / ``interval`` 由 param_specs_for 统一加在最前面）。
-#: 这里没列到的标量参数会自动按值类型补一个控件；dict / list 这类复杂参数在卡片里
-#: 以「高级参数（直接编辑 YAML）」列出，不强行做控件。
-TASK_PARAM_SPECS: dict[str, tuple[ParamSpec, ...]] = {
-    "open_game": (
-        ParamSpec("server", "服务器", "choice", ("bilibili", "official"), "B服 / 官服"),
-        ParamSpec("launcher", "启动器路径", "text", hint="launcher.exe"),
-        ParamSpec("game_exe", "游戏 EXE 路径", "text", hint="AzurPromilia.exe"),
-        ParamSpec("launch_timeout", "启动超时（秒）", "int", minimum=10),
-    ),
-    "self_check": (
-        ParamSpec("probe_point", "探测点（x,y，0~1）", "point", hint="画面相对坐标"),
-        ParamSpec("change_threshold", "画面变化阈值", "float", minimum=0.0),
-        ParamSpec("try_all_backends", "自动尝试所有抓图后端", "bool"),
-        ParamSpec("anchors", "锚点检查（逗号分隔）", "csv", hint="留空 = 跳过"),
-    ),
-    "menu_roundtrip": (
-        ParamSpec("hud", "主界面锚点", "text", hint="模板名"),
-        ParamSpec("menu", "菜单锚点", "text", hint="模板名"),
-        ParamSpec("threshold", "匹配阈值", "float", minimum=0.0, maximum=1.0),
-    ),
-    "claim_rewards": (
-        ParamSpec("max_rounds", "活跃领取最多轮数", "int", minimum=1),
-    ),
-    "daily_commission": (
-        ParamSpec("max_runs", "最多连刷次数", "int", minimum=1),
-        ParamSpec("battle_timeout", "战斗超时（秒）", "int", minimum=10),
-        ParamSpec("loop_delay", "每轮间隔（秒）", "float", minimum=0.0),
-        ParamSpec("entry", "委托入口模板", "text"),
-        ParamSpec("start_button", "开始按钮模板", "text"),
-        ParamSpec("repeat_button", "再次挑战模板", "text"),
-        ParamSpec("settle_button", "结算按钮模板", "text"),
-        ParamSpec("ocr.enabled", "OCR 判断体力", "bool"),
-        ParamSpec("ocr.min_stamina", "最低体力", "int", minimum=0),
-    ),
-    "home_base": (
-        ParamSpec("load_timeout", "加载超时（秒）", "int", minimum=1),
-        ParamSpec("feed_enabled", "喂食奇波（feed_enabled）", "bool"),
-        ParamSpec("feed_golden", "金色食物优先（feed_golden）", "bool"),
-    ),
-    "order_board": (
-        ParamSpec("max_orders", "最多处理订单数", "int", minimum=1, maximum=3),
-        ParamSpec("icon_dy", "材料图标纵向偏移（icon_dy）", "int", hint="相对「材料不足」文字的 y 偏移"),
-        ParamSpec("do_jump", "点链接跳转（do_jump）", "bool"),
-        ParamSpec("produce", "自动生产（produce）", "bool"),
-        ParamSpec("refresh_enabled", "产不了就刷新（refresh_enabled）", "bool"),
-        ParamSpec("refresh_max_per_run", "每次最多刷新", "int", minimum=0),
-    ),
-    "combat": (
-        ParamSpec("timeout", "战斗超时（秒）", "int", minimum=10),
-        ParamSpec("low_hp_ratio", "低血量比例", "float", minimum=0.0, maximum=1.0),
-    ),
-    "example": (
-        ParamSpec("entry", "入口模板", "text"),
-        ParamSpec("buttons", "按钮序列（逗号分隔）", "csv"),
-        ParamSpec("max_rounds", "最多轮数", "int", minimum=1),
-    ),
-    "bridge": (),
-}
+def _coerce_param_spec(spec: Any) -> Optional[ParamSpec]:
+    if isinstance(spec, ParamSpec):
+        return spec
+    if isinstance(spec, dict) and spec.get("key"):
+        try:
+            return ParamSpec(
+                key=str(spec.get("key")),
+                label=str(spec.get("label") or spec.get("key")),
+                kind=str(spec.get("kind") or "text"),
+                choices=tuple(spec.get("choices") or ()),
+                hint=str(spec.get("hint") or ""),
+                minimum=spec.get("minimum"),
+                maximum=spec.get("maximum"),
+                default=spec.get("default"),
+            )
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
 
 #: 任务卡片上的小图标（纯字符，避免依赖 emoji 字体）
 TASK_GLYPHS: dict[str, str] = {
     "open_game": "▶", "self_check": "◎", "menu_roundtrip": "⇄",
     "claim_rewards": "★", "daily_commission": "⚔", "home_base": "⌂",
     "order_board": "☰", "combat": "✦", "bridge": "⇄", "example": "✎",
+    "world_route": "◈",
 }
 
 #: 独立任务卡片「首字圆形徽章」的配色（按任务顺序循环取）
@@ -284,7 +308,15 @@ def param_specs_for(name: str, cfg: Optional[dict] = None,
         ParamSpec("interval", "运行间隔（秒）", "int", minimum=1, default=default_interval),
     ]
     seen = {s.key for s in specs}
-    for spec in TASK_PARAM_SPECS.get(name, ()):
+    # 任务类自己声明的参数 schema（新增任务只需在类上写 param_schema + 注册一行）
+    class_schema = getattr(cls, "param_schema", ()) if cls is not None else ()
+    for raw_spec in (class_schema or ()):
+        spec = _coerce_param_spec(raw_spec)
+        if spec is None or spec.key in seen:
+            continue
+        specs.append(spec)
+        seen.add(spec.key)
+    for spec in TASK_PARAM_SPECS.get(name, ()):   # 兼容旧表（当前为空）
         if spec.key in seen:
             continue
         specs.append(spec)
@@ -613,10 +645,13 @@ LAUNCH_ARGS_DEFAULT = "-popupwindow -screen-width 1920 -screen-height 1080"
 #: 设置页「快捷键」：key → 中文说明（写入 app.yaml 的 hotkey.<key>）
 HOTKEY_FIELDS: tuple[tuple[str, str], ...] = (
     ("start", "开始"), ("stop", "停止"), ("pause", "暂停"), ("screenshot", "截图"),
+    ("toggle_pipeline", "开始/停止一条龙"), ("continue_route", "继续路线"),
 )
 HOTKEY_DEFAULTS: dict[str, str] = {
     "start": "ctrl+alt+f9", "stop": "ctrl+alt+f10",
     "pause": "ctrl+alt+f11", "screenshot": "ctrl+alt+f12",
+    "toggle_pipeline": "f9",
+    "continue_route": "ctrl+alt+f8",
 }
 
 
@@ -708,6 +743,11 @@ class AppFrame(ttk.Frame):
         self._pipeline_thread = None
         self._pipeline_stop = threading.Event()
         self.trigger_engine = None
+        self.schedule_runner = None
+        self.hotkey_manager = None
+        self._auto_restart_count = 0
+        self._last_pipeline_stats = {}
+        self._auto_services = config_dir is None
         # 没配置文件就建空的（onedragon.yaml / triggers.yaml）
         ensure_onedragon_file(self.config_dir)
         ensure_triggers_file(self.config_dir)
@@ -740,6 +780,8 @@ class AppFrame(ttk.Frame):
         self.after(300, self._refresh_status)
         self.after(800, self._refresh_history)
         self.after(500, self._poll_cmd)
+        if self._auto_services:
+            self.after(400, self._start_services)
 
     # 固定视觉样式，不依赖之前的 theme 文件
     def _poll_cmd(self) -> None:
@@ -792,6 +834,9 @@ class AppFrame(ttk.Frame):
             elif action == "start":
                 ok = self._start_manage()
                 result = {"id": cid, "ok": bool(ok) if ok is not None else True, "action": "start"}
+            elif action == "run_pipeline":
+                ok = self._run_pipeline()
+                result = {"id": cid, "ok": bool(ok), "action": "run_pipeline"}
             elif action == "stop":
                 self._stop_manage()
                 result = {"id": cid, "ok": True, "action": "stop"}
@@ -881,6 +926,7 @@ class AppFrame(ttk.Frame):
                 self._log(f'窗口：{message}')
             elif kind == 'pipeline_finish':
                 self._log(f'一条龙结束：{message}')
+                self._last_pipeline_stats = getattr(ev, 'stats', None) or {}
                 try:
                     self.master.after(0, self._pipeline_done)
                 except Exception:  # noqa: BLE001
@@ -892,6 +938,13 @@ class AppFrame(ttk.Frame):
 
     def _on_close(self):
         """关窗口：停触发器执行器 → 取消正在跑的任务 → 配置落盘（flush_all）→ 销毁窗口。"""
+        for attr in ('hotkey_manager', 'schedule_runner'):
+            try:
+                svc = getattr(self, attr, None)
+                if svc is not None:
+                    svc.stop()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             engine = getattr(self, 'trigger_engine', None)
             if engine is not None:
@@ -974,6 +1027,8 @@ class AppFrame(ttk.Frame):
                            font=kw.pop('font', (FONT, 10)), **kw)
 
     def _build_nav(self):
+        from bso_gi.i18n import load_language, t as _tr
+        _lang = load_language(self.config_dir)
         nav = tk.Frame(self, bg=NAV, width=178); nav.pack(side='left', fill='y'); nav.pack_propagate(False)
         brand = tk.Frame(nav, bg=NAV); brand.pack(fill='x', padx=18, pady=(22, 25))
         try:
@@ -985,63 +1040,75 @@ class AppFrame(ttk.Frame):
         self._label(brand, 'BsoGI', 15, bold=True).pack(side='left')
         self._nav_buttons = {}
         for key, text, glyph in [
-            ('home', '启动', '▷'), ('trigger', '实时触发', '◷'),
-            ('tasks', '独立任务', '▤'), ('pipeline', '一条龙', '⛓'),
-            ('tools', '辅助操控', '✦'), ('log', '运行日志', '≡'),
-            ('status', '环境检测', '◉'), ('settings', '设置', '⚙')]:
+            ('home', _tr('nav.home', '启动', lang=_lang), '▷'), ('trigger', _tr('nav.trigger', '实时触发', lang=_lang), '◷'),
+            ('tasks', _tr('nav.tasks', '独立任务', lang=_lang), '▤'), ('pipeline', _tr('nav.pipeline', '一条龙', lang=_lang), '⛓'),
+            ('log', _tr('nav.log', '运行日志', lang=_lang), '≡'), ('status', _tr('nav.status', '环境检测', lang=_lang), '◉'),
+            ('settings', _tr('nav.settings', '设置', lang=_lang), '⚙')]:
             row = tk.Frame(nav, bg=NAV); row.pack(fill='x', padx=10, pady=2)
             b = self._btn(row, text=f'{glyph}   {text}', command=lambda k=key: self._show_page(k),
                           bg=NAV, fg=DIM, hover='#e6e9f0', active='#e6e9f0', radius=10,
                           padx=12, pady=9, font=(FONT, 10), width=158, height=40)
             b.pack(fill='x'); self._nav_buttons[key] = b
+        # 开发者工具单独放导航最下面（素材/标定/录制回放等整页工具都挪到这里）
+        tk.Frame(nav, bg='#e3e7ef', height=1).pack(fill='x', padx=16, pady=(10, 8))
+        dev_row = tk.Frame(nav, bg=NAV); dev_row.pack(fill='x', padx=10, pady=2)
+        dev_btn = self._btn(dev_row, text='🛠   ' + _tr('nav.developer', '开发者', lang=_lang),
+                            command=lambda: self._show_page('developer'),
+                            bg=NAV, fg=DIM, hover='#e6e9f0', active='#e6e9f0', radius=10,
+                            padx=12, pady=9, font=(FONT, 10), width=158, height=40)
+        dev_btn.pack(fill='x'); self._nav_buttons['developer'] = dev_btn
         # 左下角信息区（参考同类工具的样式：名称 / 版本 / 链接，小字贴底）
         foot = tk.Frame(nav, bg=NAV); foot.pack(side='bottom', fill='x', padx=18, pady=(0, 14))
-        self._label(foot, 'BsoGI 助手', 9, TEXT, bold=True, anchor='w').pack(fill='x')
-        self._label(foot, 'v1.0 · Beta', 8, '#9aa3b2', anchor='w').pack(fill='x')
+        self._label(foot, _tr('footer.app', 'BsoGI 助手', lang=_lang), 9, TEXT, bold=True, anchor='w').pack(fill='x')
+        self._label(foot, f'v{app_version()} · Beta', 8, '#9aa3b2', anchor='w').pack(fill='x')
         self._label(foot, 'github.com/CRACYHUANHU/BsoGI', 8, '#7f8aa0', anchor='w').pack(fill='x')
 
     def _show_page(self, key):
+        key = {'tools': 'developer', 'tool': 'developer', 'task': 'tasks'}.get(key, key)
         for k, b in self._nav_buttons.items():
             b.configure(bg='#dce6fa' if k == key else NAV, fg=TEXT if k == key else DIM)
         # 首页用白色底，其它页面保持深色（左侧导航始终黑色）
-        # 注意：_pages 里还有 task/tool 两个别名指向同一 Frame；这里只遍历正经 8 个 key，
+        # 注意：_pages 里还有 task/tools/tool 别名指向同一 Frame；这里只遍历正经 8 个 key，
         # 否则别名会把刚 pack 出来的页面又 pack_forget 掉（表现为整页空白）。
-        for k in ('home', 'trigger', 'tasks', 'pipeline', 'tools', 'log', 'status', 'settings'):
+        for k in ('home', 'trigger', 'tasks', 'pipeline', 'developer', 'log', 'status', 'settings'):
             f = self._pages[k]
             f.configure(bg='#ffffff' if k == 'home' else BG)
             f.pack(fill='both', expand=True) if k == key else f.pack_forget()
 
     def _build_content(self):
+        from bso_gi.i18n import load_language, t as _tr
+        _lang = load_language(self.config_dir)
         self._content = tk.Frame(self, bg=BG); self._content.pack(side='left', fill='both', expand=True)
         self._header = tk.Frame(self._content, bg=BG); self._header.pack(fill='x', padx=22, pady=(18, 10))
         self.lbl_window = self._label(self._header, '窗口：检测中……', 10, DIM, anchor='w')
         self.lbl_window.pack(side='left', fill='x', expand=True)
-        self.btn_stop = self._btn(self._header, text='■ 停止', command=self._stop,
+        self.btn_stop = self._btn(self._header, text=_tr('header.stop', '■ 停止', lang=_lang), command=self._stop,
                                   bg='#ffecec', fg='#c62828', hover='#ffdada',
                                   radius=12, padx=14, pady=7)
         self.btn_stop.pack(side='right', padx=(8, 0)); self.btn_stop.set_enabled(False)
-        self.btn_start = self._btn(self._header, text='▶ 开始托管', command=self._start,
+        self.btn_start = self._btn(self._header, text=_tr('header.start', '▶ 开始托管', lang=_lang), command=self._start,
                                    bg=BLUE, fg='white', hover='#669dff',
                                    radius=12, padx=16, pady=7)
         self.btn_start.pack(side='right')
 
     def _build_pages(self):
         self._pages = {}
-        for key in ('home', 'trigger', 'tasks', 'pipeline', 'tools', 'log', 'status', 'settings'):
+        for key in ('home', 'trigger', 'tasks', 'pipeline', 'developer', 'log', 'status', 'settings'):
             self._pages[key] = tk.Frame(self._content, bg=BG)
         self._build_home(self._pages['home'])
         self._build_trigger(self._pages['trigger'])
         self._build_tasks(self._pages['tasks'])
         self._build_pipeline(self._pages['pipeline'])
-        self._build_tools(self._pages['tools'])
+        self._build_tools(self._pages['developer'])
         self._build_log(self._pages['log'])
         self._build_status(self._pages['status'])
         self._build_settings(self._pages['settings'])
-        # 兼容旧测试/旧代码的页签别名（4 个旧页面映射到新页面）
+        # 兼容旧测试/旧代码的页签别名（旧页面映射到新页面；tools/tool 指向开发者页）
         self.tab_status = self._pages['status']; self.tab_task = self._pages['tasks']
-        self.tab_log = self._pages['log']; self.tab_tool = self._pages['tools']
+        self.tab_log = self._pages['log']; self.tab_tool = self._pages['developer']
         self._pages['task'] = self._pages['tasks']
-        self._pages['tool'] = self._pages['tools']
+        self._pages['tools'] = self._pages['developer']
+        self._pages['tool'] = self._pages['developer']
 
     def _build_home(self, p):
         # 浅色（白底）首页：整页可滚动（启动参数 + 截图器设置 + 快捷卡片，一屏放不下）
@@ -1525,13 +1592,16 @@ class AppFrame(ttk.Frame):
             return str(value) if value else HOTKEY_DEFAULTS.get(key, '')
 
         return (f'全局热键  开始 {get("start")}   ·   停止 {get("stop")}   ·   '
-                f'暂停 {get("pause")}   ·   截图 {get("screenshot")}')
+                f'暂停 {get("pause")}   ·   截图 {get("screenshot")}   ·   '
+                f'继续路线 {get("continue_route")}')
 
     def _hotkey_strip(self, p):
         c = self._light_card(p)
         c.pack(fill='x', padx=22, pady=(0, 16))
         self.lbl_hotkey_strip = self._light_label(c, self._hotkey_strip_text(), 9, '#7a8190')
         self.lbl_hotkey_strip.pack(side='left', padx=18, pady=12)
+        self._btn(c, text='继续路线', command=self._continue_route_clicked, bg='#f2f4f8', fg='#3b4252',
+                  hover='#e6e9f0', active='#e6e9f0', radius=12, padx=12, pady=6).pack(side='right', padx=12)
 
     # ══ 通用：可滚动区域 / 参数控件 ══════════════════════════════════════
     def _scroll_area(self, parent, bg=CARD):
@@ -1665,14 +1735,14 @@ class AppFrame(ttk.Frame):
 
     # ══ 实时触发 ══════════════════════════════════════════════════════════
     def _build_trigger(self, p):
-        """实时触发：触发器增删改（configs/triggers.yaml）+ 每个触发器开关 + 简单轮询执行器。"""
+        """实时触发：触发器增删改（configs/triggers.yaml）+ 每个触发器开关 + 后台轮询执行器。"""
         head = tk.Frame(p, bg=BG); head.pack(fill='x', padx=24, pady=(18, 4))
         self._label(head, '实时触发', 16, TEXT, bold=True).pack(anchor='w')
-        self._label(head, '触发器保存在 configs/triggers.yaml（名称 / 类型 / 间隔 / 触发动作）；'
-                           '打开执行器开关后，会按「截图器设置」里的间隔轮询画面，满足条件就运行对应任务',
+        self._label(head, '触发器保存在 configs/triggers.yaml；条件支持 画面状态 / OCR关键词 / 模板 / '
+                           'YOLO类别 / AI兜底，动作支持 运行任务 / 按键 / 点击(文字或坐标) / 通知；'
+                           '打开执行器开关后按「截图器设置」的间隔轮询，命中后按间隔限频执行',
                     10, DIM, wraplength=1040, justify='left').pack(anchor='w', pady=(3, 0))
 
-        # 执行器启停
         bar = tk.Frame(p, bg=BG); bar.pack(fill='x', padx=24, pady=(8, 0))
         self.var_trigger_running = tk.BooleanVar(value=False)
         self.chk_trigger_running = tk.Checkbutton(
@@ -1696,36 +1766,107 @@ class AppFrame(ttk.Frame):
         tk.Label(fhead, text='触发器编辑', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(side='left')
         self.lbl_trigger_editing = tk.Label(fhead, text='（新建）', bg=CARD, fg=DIM, font=(FONT, 9))
         self.lbl_trigger_editing.pack(side='left', padx=(10, 0))
+
         row = tk.Frame(form, bg=CARD); row.pack(fill='x', padx=12, pady=(4, 3))
         tk.Label(row, text='名称', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
         self.var_trg_name = tk.StringVar(value='')
-        self.ent_trg_name = ttk.Entry(row, textvariable=self.var_trg_name, width=22)
-        self.ent_trg_name.pack(side='left', padx=(4, 12))
-        tk.Label(row, text='类型', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.ent_trg_name = ttk.Entry(row, textvariable=self.var_trg_name, width=20)
+        self.ent_trg_name.pack(side='left', padx=(4, 10))
+        tk.Label(row, text='条件类型', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
         self.var_trg_type = tk.StringVar(value=trigger_type_label('state'))
         self.cb_trg_type = ttk.Combobox(row, textvariable=self.var_trg_type, state='readonly',
                                         width=12, values=list(TRIGGER_TYPE_LABELS.values()))
-        self.cb_trg_type.pack(side='left', padx=(4, 12))
+        self.cb_trg_type.pack(side='left', padx=(4, 10))
+        self.cb_trg_type.bind('<<ComboboxSelected>>', self._trg_type_changed)
         tk.Label(row, text='间隔(秒)', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
         self.var_trg_interval = tk.StringVar(value='30')
         self.ent_trg_interval = ttk.Entry(row, textvariable=self.var_trg_interval, width=6)
-        self.ent_trg_interval.pack(side='left', padx=(4, 12))
-        tk.Label(row, text='条件状态', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
-        self.var_trg_state = tk.StringVar(value='main_hud')
-        self.cb_trg_state = ttk.Combobox(row, textvariable=self.var_trg_state, width=14,
-                                         values=list(TRIGGER_STATES))
-        self.cb_trg_state.pack(side='left', padx=(4, 12))
-        tk.Label(row, text='（类型=画面状态时才生效）', bg=CARD, fg=DIM,
-                 font=(FONT, 8)).pack(side='left')
+        self.ent_trg_interval.pack(side='left', padx=(4, 10))
+        tk.Label(row, text='冷却(秒)', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_cooldown = tk.StringVar(value='')
+        self.ent_trg_cooldown = ttk.Entry(row, textvariable=self.var_trg_cooldown, width=5)
+        self.ent_trg_cooldown.pack(side='left', padx=(4, 8))
+        self.var_trg_queue = tk.BooleanVar(value=False)
+        self.chk_trg_queue = tk.Checkbutton(row, text='忙时排队', variable=self.var_trg_queue,
+                                            bg=CARD, fg=TEXT, activebackground=CARD,
+                                            selectcolor=CARD, font=(FONT, 9))
+        self.chk_trg_queue.pack(side='left', padx=(0, 8))
+        tk.Label(row, text='动作类型', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_action_type = tk.StringVar(value=action_type_label('run_task'))
+        self.cb_trg_action = ttk.Combobox(row, textvariable=self.var_trg_action_type, state='readonly',
+                                          width=10, values=list(ACTION_TYPE_LABELS.values()))
+        self.cb_trg_action.pack(side='left', padx=(4, 6))
+        self.cb_trg_action.bind('<<ComboboxSelected>>', self._trg_action_changed)
 
-        row2 = tk.Frame(form, bg=CARD); row2.pack(fill='x', padx=12, pady=(3, 8))
-        tk.Label(row2, text='触发动作', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        # 条件参数（按条件类型启用对应控件）
+        rc1 = tk.Frame(form, bg=CARD); rc1.pack(fill='x', padx=12, pady=(3, 2))
+        tk.Label(rc1, text='条件参数', bg=CARD, fg=DIM, font=(FONT, 8)).pack(side='left', padx=(0, 6))
+        tk.Label(rc1, text='状态', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_state = tk.StringVar(value='main_hud')
+        self.cb_trg_state = ttk.Combobox(rc1, textvariable=self.var_trg_state, width=12,
+                                         values=list(TRIGGER_STATES))
+        self.cb_trg_state.pack(side='left', padx=(4, 8))
+        tk.Label(rc1, text='OCR关键词', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_keywords = tk.StringVar(value='')
+        self.ent_trg_keywords = ttk.Entry(rc1, textvariable=self.var_trg_keywords, width=22)
+        self.ent_trg_keywords.pack(side='left', padx=(4, 8))
+        tk.Label(rc1, text='模板', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_template = tk.StringVar(value='')
+        self.ent_trg_template = ttk.Entry(rc1, textvariable=self.var_trg_template, width=14)
+        self.ent_trg_template.pack(side='left', padx=(4, 8))
+        tk.Label(rc1, text='阈值', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_threshold = tk.StringVar(value='0.85')
+        self.ent_trg_threshold = ttk.Entry(rc1, textvariable=self.var_trg_threshold, width=5)
+        self.ent_trg_threshold.pack(side='left', padx=(4, 8))
+        rc2 = tk.Frame(form, bg=CARD); rc2.pack(fill='x', padx=12, pady=(1, 2))
+        tk.Label(rc2, text='YOLO类别', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left', padx=(63, 0))
+        self.var_trg_yolo_classes = tk.StringVar(value='')
+        self.ent_trg_yolo_classes = ttk.Entry(rc2, textvariable=self.var_trg_yolo_classes, width=18)
+        self.ent_trg_yolo_classes.pack(side='left', padx=(4, 8))
+        tk.Label(rc2, text='模型', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_yolo_model = tk.StringVar(value='')
+        self.ent_trg_yolo_model = ttk.Entry(rc2, textvariable=self.var_trg_yolo_model, width=10)
+        self.ent_trg_yolo_model.pack(side='left', padx=(4, 8))
+        tk.Label(rc2, text='AI提示', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_ai_prompt = tk.StringVar(value='')
+        self.ent_trg_ai_prompt = ttk.Entry(rc2, textvariable=self.var_trg_ai_prompt, width=38)
+        self.ent_trg_ai_prompt.pack(side='left', padx=(4, 8))
+
+        # 动作参数（按动作类型启用对应控件）
+        ra1 = tk.Frame(form, bg=CARD); ra1.pack(fill='x', padx=12, pady=(2, 1))
+        tk.Label(ra1, text='动作参数', bg=CARD, fg=DIM, font=(FONT, 8)).pack(side='left', padx=(0, 6))
+        tk.Label(ra1, text='任务', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
         self._trg_task_choices = {}
         self.var_trg_task = tk.StringVar(value='（未选择）')
-        self.cb_trg_task = ttk.Combobox(row2, textvariable=self.var_trg_task, state='readonly',
-                                        width=28, values=['（未选择）'])
-        self.cb_trg_task.pack(side='left', padx=(4, 10))
+        self.cb_trg_task = ttk.Combobox(ra1, textvariable=self.var_trg_task, state='readonly',
+                                        width=30, values=['（未选择）'])
+        self.cb_trg_task.pack(side='left', padx=(4, 8))
         self._refresh_trigger_task_choices()
+        tk.Label(ra1, text='按键', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_key = tk.StringVar(value='')
+        self.ent_trg_key = ttk.Entry(ra1, textvariable=self.var_trg_key, width=10)
+        self.ent_trg_key.pack(side='left', padx=(4, 8))
+        ra2 = tk.Frame(form, bg=CARD); ra2.pack(fill='x', padx=12, pady=(1, 2))
+        tk.Label(ra2, text='点击文字', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left', padx=(63, 0))
+        self.var_trg_click_text = tk.StringVar(value='')
+        self.ent_trg_click_text = ttk.Entry(ra2, textvariable=self.var_trg_click_text, width=16)
+        self.ent_trg_click_text.pack(side='left', padx=(4, 8))
+        tk.Label(ra2, text='或坐标 x', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_click_x = tk.StringVar(value='')
+        self.ent_trg_click_x = ttk.Entry(ra2, textvariable=self.var_trg_click_x, width=6)
+        self.ent_trg_click_x.pack(side='left', padx=(4, 4))
+        tk.Label(ra2, text='y', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_click_y = tk.StringVar(value='')
+        self.ent_trg_click_y = ttk.Entry(ra2, textvariable=self.var_trg_click_y, width=6)
+        self.ent_trg_click_y.pack(side='left', padx=(4, 8))
+        tk.Label(ra2, text='通知内容', bg=CARD, fg=TEXT, font=(FONT, 9)).pack(side='left')
+        self.var_trg_notify_msg = tk.StringVar(value='')
+        self.ent_trg_notify_msg = ttk.Entry(ra2, textvariable=self.var_trg_notify_msg, width=28)
+        self.ent_trg_notify_msg.pack(side='left', padx=(4, 8))
+
+        row2 = tk.Frame(form, bg=CARD); row2.pack(fill='x', padx=12, pady=(3, 8))
+        tk.Label(row2, text='（保存后到列表勾选启用）', bg=CARD, fg=DIM,
+                 font=(FONT, 8)).pack(side='left', padx=(0, 10))
         self._btn(row2, text='保存触发器', command=self._trigger_save, bg=BLUE, fg='white',
                   hover='#669dff', active=BLUE, radius=10, padx=12, pady=5).pack(side='right')
         self._btn(row2, text='删除', command=lambda: self._trigger_delete(),
@@ -1734,8 +1875,6 @@ class AppFrame(ttk.Frame):
         self._btn(row2, text='清空 / 新建', command=self._trigger_clear_form,
                   bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE, radius=10,
                   padx=10, pady=5).pack(side='right', padx=(0, 6))
-        tk.Label(row2, text='（保存后到列表勾选启用）',
-                 bg=CARD, fg=DIM, font=(FONT, 8)).pack(side='left', padx=(6, 0))
 
         # 触发器列表
         card = tk.Frame(p, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -1756,7 +1895,47 @@ class AppFrame(ttk.Frame):
         except Exception as e:  # noqa: BLE001
             self.trigger_engine = None
             self._log(f'触发器执行器初始化失败: {e}')
+        self._trg_type_changed()
+        self._trg_action_changed()
         self._refresh_triggers()
+
+    @staticmethod
+    def _trg_widget_enabled(widget, enabled):
+        try:
+            if isinstance(widget, ttk.Combobox):
+                widget.configure(state='readonly' if enabled else 'disabled')
+            else:
+                widget.configure(state='normal' if enabled else 'disabled')
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _trg_type_changed(self, event=None):
+        """条件类型下拉变化：只启用当前类型对应的条件参数控件。"""
+        try:
+            ttype = trigger_type_key(self.var_trg_type.get())
+            self._trg_widget_enabled(self.cb_trg_state, ttype == 'state')
+            self._trg_widget_enabled(self.ent_trg_keywords, ttype == 'ocr')
+            for w in (self.ent_trg_template, self.ent_trg_threshold):
+                self._trg_widget_enabled(w, ttype == 'template')
+            for w in (self.ent_trg_yolo_classes, self.ent_trg_yolo_model):
+                self._trg_widget_enabled(w, ttype == 'yolo')
+            self._trg_widget_enabled(self.ent_trg_ai_prompt, ttype == 'ai')
+            return ttype
+        except Exception:  # noqa: BLE001
+            return 'always'
+
+    def _trg_action_changed(self, event=None):
+        """动作类型下拉变化：只启用当前动作对应的参数控件。"""
+        try:
+            atype = action_type_key(self.var_trg_action_type.get())
+            self._trg_widget_enabled(self.cb_trg_task, atype == 'run_task')
+            self._trg_widget_enabled(self.ent_trg_key, atype == 'key')
+            for w in (self.ent_trg_click_text, self.ent_trg_click_x, self.ent_trg_click_y):
+                self._trg_widget_enabled(w, atype == 'click')
+            self._trg_widget_enabled(self.ent_trg_notify_msg, atype == 'notify')
+            return atype
+        except Exception:  # noqa: BLE001
+            return 'run_task'
 
     def _refresh_trigger_task_choices(self):
         mapping = {'（未选择）': ''}
@@ -1765,6 +1944,8 @@ class AppFrame(ttk.Frame):
         except Exception:  # noqa: BLE001
             registry = {}
         for name, cls in registry.items():
+            if getattr(cls, 'hide_in_task_list', False):
+                continue
             mapping[f'{cls.label}（{name}）'] = name
         self._trg_task_choices = mapping
         try:
@@ -1801,9 +1982,25 @@ class AppFrame(ttk.Frame):
             self.var_trg_name.set('')
             self.var_trg_type.set(trigger_type_label('state'))
             self.var_trg_interval.set('30')
+            self.var_trg_cooldown.set('')
+            self.var_trg_queue.set(False)
             self.var_trg_state.set('main_hud')
+            self.var_trg_keywords.set('')
+            self.var_trg_template.set('')
+            self.var_trg_threshold.set('0.85')
+            self.var_trg_yolo_classes.set('')
+            self.var_trg_yolo_model.set('')
+            self.var_trg_ai_prompt.set('')
+            self.var_trg_action_type.set(action_type_label('run_task'))
+            self.var_trg_key.set('')
+            self.var_trg_click_text.set('')
+            self.var_trg_click_x.set('')
+            self.var_trg_click_y.set('')
+            self.var_trg_notify_msg.set('')
             self._set_trigger_task_choice('')
             self.lbl_trigger_editing.configure(text='（新建）')
+            self._trg_type_changed()
+            self._trg_action_changed()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1815,45 +2012,151 @@ class AppFrame(ttk.Frame):
             self._log(f'触发器不在 configs/triggers.yaml 里（其它 triggers_*.yaml 只能开关）：{name}')
             return False
         rec = trigger_record_from_item(item)
+        cond = rec.get('condition') or {}
+        act = rec.get('action') or {}
         self._trigger_editing = name
         try:
             self.var_trg_name.set(rec['name'])
             self.var_trg_type.set(trigger_type_label(rec['type']))
             self.var_trg_interval.set(str(rec['interval']))
-            self.var_trg_state.set(rec['state'] or 'main_hud')
-            self._set_trigger_task_choice(rec['task'])
+            self.var_trg_cooldown.set('' if rec.get('cooldown') is None else str(rec.get('cooldown')))
+            self.var_trg_queue.set(bool(rec.get('queue', False)))
+            self.var_trg_state.set(cond.get('state') or rec.get('state') or 'main_hud')
+            self.var_trg_keywords.set(', '.join(str(k) for k in (cond.get('keywords') or [])))
+            self.var_trg_template.set(str(cond.get('template') or ''))
+            self.var_trg_threshold.set(str(cond.get('threshold', 0.85)))
+            self.var_trg_yolo_classes.set(', '.join(str(c) for c in (cond.get('classes') or [])))
+            self.var_trg_yolo_model.set(str(cond.get('model') or ''))
+            self.var_trg_ai_prompt.set(str(cond.get('prompt') or ''))
+            atype = str(act.get('type') or 'run_task')
+            self.var_trg_action_type.set(action_type_label(atype))
+            self.var_trg_key.set(str(act.get('key') or ''))
+            self.var_trg_click_text.set(str(act.get('text') or ''))
+            self.var_trg_click_x.set('' if act.get('x') is None else str(act.get('x')))
+            self.var_trg_click_y.set('' if act.get('y') is None else str(act.get('y')))
+            self.var_trg_notify_msg.set(str(act.get('message') or ''))
+            if atype == 'run_task':
+                self._set_trigger_task_choice(act.get('task') or rec.get('task') or '')
+            else:
+                self._set_trigger_task_choice('')
+            self._trg_type_changed()
+            self._trg_action_changed()
             self.lbl_trigger_editing.configure(text=f'（编辑：{name}）')
         except Exception:  # noqa: BLE001
             pass
         return True
 
-    def _trigger_save(self):
+    def _trigger_collect_form(self):
+        """从表单读出 (rec)；校验失败抛 ValueError（供保存与测试）。"""
         name = self.var_trg_name.get().strip()
         if not name:
-            self._log('触发器名称不能为空')
-            return False
+            raise ValueError('触发器名称不能为空')
         try:
             interval = int(round(float(self.var_trg_interval.get().strip())))
             if interval < 1:
                 raise ValueError
         except (TypeError, ValueError):
-            self._log('触发间隔需要 >= 1 的整数（秒）')
-            return False
+            raise ValueError('触发间隔需要 >= 1 的整数（秒）')
         ttype = trigger_type_key(self.var_trg_type.get())
-        state = self.var_trg_state.get().strip()
+        if ttype == 'state':
+            state = self.var_trg_state.get().strip()
+            if not state:
+                raise ValueError('条件类型=画面状态 需要选择条件状态')
+            cond = {'type': 'state', 'state': state}
+        elif ttype == 'ocr':
+            kws = [k for k in re.split(r'[,，\s]+', self.var_trg_keywords.get().strip()) if k]
+            if not kws:
+                raise ValueError('条件类型=OCR关键词 需要填写至少一个关键词')
+            cond = {'type': 'ocr', 'keywords': kws, 'min_conf': 0.4, 'match': 'any'}
+        elif ttype == 'template':
+            tpl = self.var_trg_template.get().strip()
+            if not tpl:
+                raise ValueError('条件类型=模板 需要填写模板名')
+            try:
+                thr = float(self.var_trg_threshold.get().strip() or '0.85')
+            except ValueError:
+                raise ValueError('模板阈值需要是数字（0~1）')
+            cond = {'type': 'template', 'template': tpl, 'threshold': thr}
+        elif ttype == 'yolo':
+            classes = [c for c in re.split(r'[,，\s]+', self.var_trg_yolo_classes.get().strip()) if c]
+            if not classes:
+                raise ValueError('条件类型=YOLO类别 需要填写至少一个类别名')
+            cond = {'type': 'yolo', 'classes': classes,
+                    'model': self.var_trg_yolo_model.get().strip(), 'conf': 0.5}
+        elif ttype == 'ai':
+            prompt = self.var_trg_ai_prompt.get().strip()
+            if not prompt:
+                raise ValueError('条件类型=AI兜底 需要填写提示词')
+            cond = {'type': 'ai', 'prompt': prompt, 'min_conf': 0.0}
+        else:
+            cond = {'type': ttype}
+            state = ''
+        atype = action_type_key(self.var_trg_action_type.get())
         task = self._trg_task_choices.get(self.var_trg_task.get(), '')
-        if not task:
-            self._log('请选择触发动作（要运行哪个任务）')
+        if atype == 'run_task':
+            if not task:
+                raise ValueError('请选择触发动作（要运行哪个任务）')
+            act = {'type': 'run_task', 'task': task}
+        elif atype == 'key':
+            key = self.var_trg_key.get().strip()
+            if not key:
+                raise ValueError('动作类型=按键 需要填写按键名（如 escape / f5 / 27）')
+            act = {'type': 'key', 'key': key}
+        elif atype == 'click':
+            text = self.var_trg_click_text.get().strip()
+            act = {'type': 'click', 'text': text, 'button': 'left'}
+            if not text:
+                try:
+                    act['x'] = int(round(float(self.var_trg_click_x.get().strip())))
+                    act['y'] = int(round(float(self.var_trg_click_y.get().strip())))
+                except ValueError:
+                    raise ValueError('动作类型=点击 需填写文字，或填写整数坐标 x / y')
+        elif atype == 'notify':
+            act = {'type': 'notify', 'message': self.var_trg_notify_msg.get().strip()}
+        else:
+            raise ValueError(f'未知动作类型：{atype}')
+        legacy_state = cond.get('state', '') if ttype == 'state' else ''
+        legacy_task = act.get('task', '') if atype == 'run_task' else ''
+        cd_text = self.var_trg_cooldown.get().strip()
+        cd_val = None
+        if cd_text:
+            try:
+                cd_val = float(cd_text)
+            except ValueError:
+                raise ValueError('冷却时间需要是 >= 0 的数字（秒）；留空表示用间隔')
+            if cd_val < 0:
+                raise ValueError('冷却时间需要是 >= 0 的数字（秒）；留空表示用间隔')
+            if abs(cd_val - float(interval)) < 1e-9:
+                cd_val = None
+        rec = {'name': name, 'type': ttype, 'interval': interval,
+               'state': legacy_state, 'task': legacy_task,
+               'condition': cond, 'action': act}
+        if cd_val is not None:
+            rec['cooldown'] = cd_val
+        if bool(self.var_trg_queue.get()):
+            rec['queue'] = True
+        return rec
+
+    def _trigger_save(self):
+        try:
+            rec = self._trigger_collect_form()
+        except ValueError as e:
+            self._log(str(e))
             return False
-        rec = {'name': name, 'type': ttype, 'interval': interval, 'state': state, 'task': task}
         orig = getattr(self, '_trigger_editing', None)
         try:
             trigger_upsert_item(rec, self.config_dir, original_name=orig)
         except Exception as e:  # noqa: BLE001
             self._log(f'保存触发器失败：{e}')
             return False
-        self._log(f'触发器已保存：{name}（{TRIGGER_TYPE_LABELS.get(ttype, ttype)}，每 {interval}s，'
-                  f'状态 {state}，动作 {task}）')
+        act = rec.get('action') or {}
+        atype = action_type_key(act.get('type'))
+        act_brief = (f'任务 {act.get("task")}' if atype == 'run_task'
+                     else f'按键 {act.get("key")}' if atype == 'key'
+                     else (f'点击 {act.get("text")}' if act.get('text') else f'点击 ({act.get("x")},{act.get("y")})')
+                     if atype == 'click' else f'通知 {act.get("message") or ""}'.strip())
+        self._log(f'触发器已保存：{rec["name"]}（{TRIGGER_TYPE_LABELS.get(rec["type"], rec["type"])}，'
+                  f'每 {rec["interval"]}s，动作 {action_type_label(atype)}：{act_brief}）')
         self._trigger_clear_form()
         self._refresh_triggers()
         return True
@@ -1875,12 +2178,33 @@ class AppFrame(ttk.Frame):
 
     def _trigger_summary(self, entry):
         rec = entry.get('record') or {}
-        parts = [f"类型 {trigger_type_label(rec.get('type'))}",
-                 f"间隔 {rec.get('interval', 30)}s"]
-        if rec.get('type') == 'state':
-            parts.append(f"状态 {rec.get('state') or '-'}")
-        if rec.get('task'):
-            parts.append(f"任务 {rec.get('task')}")
+        cond = rec.get('condition') or {}
+        act = rec.get('action') or {}
+        ttype = rec.get('type') or 'always'
+        parts = [f"条件 {trigger_type_label(ttype)}", f"间隔 {rec.get('interval', 30)}s"]
+        if rec.get('cooldown') is not None:
+            parts.append(f"冷却 {rec.get('cooldown')}s")
+        if rec.get('queue'):
+            parts.append("忙时排队")
+        if ttype == 'state':
+            parts.append(f"状态 {cond.get('state') or rec.get('state') or '-'}")
+        elif ttype == 'ocr':
+            parts.append("OCR " + ("/".join(str(k) for k in (cond.get('keywords') or [])) or '-'))
+        elif ttype == 'template':
+            parts.append(f"模板 {cond.get('template') or '-'}")
+        elif ttype == 'yolo':
+            parts.append("YOLO " + ("/".join(str(c) for c in (cond.get('classes') or [])) or '-'))
+        elif ttype == 'ai':
+            parts.append(f"AI {cond.get('prompt') or '-'}")
+        atype = str(act.get('type') or 'run_task')
+        if atype == 'run_task':
+            parts.append(f"任务 {act.get('task') or rec.get('task') or '-'}")
+        elif atype == 'key':
+            parts.append(f"按键 {act.get('key') or '-'}")
+        elif atype == 'click':
+            parts.append("点击 " + str(act.get('text') or f"({act.get('x')},{act.get('y')})"))
+        elif atype == 'notify':
+            parts.append(f"通知 {act.get('message') or ''}".strip())
         try:
             src = os.path.relpath(entry.get('file', ''), self.config_dir)
         except Exception:  # noqa: BLE001
@@ -1930,6 +2254,8 @@ class AppFrame(ttk.Frame):
                 tk.Label(text_col, text=sub_line, bg=CARD, fg=DIM, font=(FONT, 8),
                          anchor='w').pack(anchor='w')
             row_name = str((entry.get('record') or {}).get('name') or entry.get('name') or '')
+            stat_lbl = tk.Label(text_col, text='', bg=CARD, fg=DIM, font=(FONT, 8), anchor='w')
+            stat_lbl.pack(anchor='w')
             tk.Label(row, text=row_name, bg=CARD, fg=DIM,
                      font=(FONT, 8)).pack(side='right', padx=8)
             is_canonical = False
@@ -1944,7 +2270,9 @@ class AppFrame(ttk.Frame):
                 self._btn(row, text='编辑', command=lambda n=row_name: self._trigger_edit(n),
                           bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE, radius=10,
                           padx=8, pady=4).pack(side='right', padx=(0, 4))
-            self._trigger_rows.append({'entry': entry, 'var': var, 'frame': row, 'check': chk})
+            self._trigger_rows.append({'entry': entry, 'var': var, 'frame': row, 'check': chk,
+                                       'stat_lbl': stat_lbl, 'name': row_name})
+        self._update_trigger_status_label()
 
     def _set_trigger_enabled(self, entry, enabled):
         try:
@@ -1972,8 +2300,29 @@ class AppFrame(ttk.Frame):
                 text = '执行器：未启动'
             if hasattr(self, 'lbl_trigger_status'):
                 self.lbl_trigger_status.configure(text=text)
+            for r in getattr(self, '_trigger_rows', []) or []:
+                lbl = r.get('stat_lbl')
+                if lbl is not None:
+                    try:
+                        lbl.configure(text=self._trigger_stats_line(r.get('name') or '', snap))
+                    except Exception:  # noqa: BLE001
+                        pass
         except Exception:  # noqa: BLE001
             pass
+
+    @staticmethod
+    def _trigger_stats_line(name, snap):
+        """一条触发器的状态行：冷却剩余 / 上次触发时间 / 命中次数 / 是否排队。"""
+        st = ((snap or {}).get('trigger_stats') or {}).get(name) or {}
+        hits = int(st.get('hits', 0) or 0)
+        last = st.get('last_fire_at')
+        last_s = time.strftime('%H:%M:%S', time.localtime(float(last))) if last else '—'
+        cd = float(st.get('cooldown_remaining', 0) or 0)
+        parts = [f"冷却剩余 {cd:.1f}s" if cd > 0 else "冷却 0s",
+                 f"上次触发 {last_s}", f"命中 {hits} 次"]
+        if st.get('queued'):
+            parts.append('已排队')
+        return ' · '.join(parts)
 
     def _on_trigger_engine_event(self, ev):
         """TriggerEngine 事件（引擎线程里调用）：只写日志队列 + 回主线程刷新界面。"""
@@ -1982,21 +2331,42 @@ class AppFrame(ttk.Frame):
             name = ev.get('name') or ''
             task = ev.get('task') or ''
             msg = ev.get('message') or ''
+            action = str(ev.get('action') or 'run_task')
             if kind == 'fire':
-                self._log(f'触发器[{name}] 命中 → 运行任务 {task}')
+                if action == 'run_task':
+                    self._log(f'触发器[{name}] 命中 → 运行任务 {task}')
+                    try:
+                        self.master.after(0, lambda n=name, t=task: self._notify(
+                            f'触发器「{n}」触发 → 运行任务 {t}'))
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif action == 'key':
+                    self._log(f"触发器[{name}] 命中 → 按键 {ev.get('key') or ''}")
+                elif action == 'click':
+                    self._log(f"触发器[{name}] 命中 → 点击 ({ev.get('x')},{ev.get('y')})")
+                elif action == 'notify':
+                    self._log(f"触发器[{name}] 通知：{msg}")
+                    try:
+                        self.master.after(0, lambda n=name, m=msg: self._notify(
+                            f'触发器「{n}」通知：{m}'))
+                    except Exception:  # noqa: BLE001
+                        pass
+            elif kind == 'busy':
+                if ev.get('queued'):
+                    self._log(f'触发器[{name}] 命中但协调器忙，已排队：{msg}')
+                else:
+                    self._log(f'触发器[{name}] 命中但协调器忙，已跳过：{msg}')
+            elif kind == 'notify':
+                self._log(f'触发器[{name}] 通知：{msg}')
                 try:
-                    self.master.after(0, lambda n=name, t=task: self._notify(
-                        f'触发器「{n}」触发 → 运行任务 {t}'))
+                    self.master.after(0, lambda n=name, m=msg: self._notify(
+                        f'触发器「{n}」通知：{m}'))
                 except Exception:  # noqa: BLE001
                     pass
-            elif kind == 'busy':
-                self._log(f'触发器[{name}] 命中但协调器忙，已跳过：{msg}')
+            elif kind == 'miss':
+                self._log(f'触发器[{name}] {msg}')
             elif kind == 'error':
                 self._log(f'触发器错误：{msg}')
-            elif kind == 'start':
-                self._log('实时触发执行器已启动')
-            elif kind == 'stop':
-                self._log('实时触发执行器已停止')
             try:
                 self.master.after(0, self._update_trigger_status_label)
             except Exception:  # noqa: BLE001
@@ -2067,7 +2437,7 @@ class AppFrame(ttk.Frame):
         self._btn(lhead, text='＋ 添加任务', command=self._pipeline_add_task_menu,
                   bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE,
                   radius=10, padx=10, pady=5).pack(side='right')
-        self.btn_pipeline_run = self._btn(lhead, text='▶ 运行', command=self._run_pipeline,
+        self.btn_pipeline_run = self._btn(lhead, text='▶ 运行', command=self._run_pipeline_manual,
                                           bg=BLUE, fg='white', hover='#669dff', active=BLUE,
                                           radius=10, padx=12, pady=5)
         self.btn_pipeline_run.pack(side='right', padx=(0, 6))
@@ -2617,6 +2987,10 @@ class AppFrame(ttk.Frame):
         self._pipeline_thread = None
         return True
 
+    def _run_pipeline_manual(self):
+        self._auto_restart_count = 0
+        return self._run_pipeline()
+
     def _pipeline_done(self):
         coord = getattr(self, 'coordinator', None)
         resident = bool(getattr(coord, 'resident', False)) if coord is not None else False
@@ -2626,6 +3000,49 @@ class AppFrame(ttk.Frame):
                 self.btn_stop.set_enabled(False)
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            from bso_gi.unattended import decide_after_pipeline
+            stats = getattr(self, '_last_pipeline_stats', None) or {}
+            results = stats.get('results') if isinstance(stats, dict) else None
+            ok = bool(results) and not stats.get('stopped_early') and \
+                int(stats.get('completed', len(results))) == int(stats.get('total', len(results))) and \
+                all(str(r.get('verb', '')).lower() == 'done' for r in results if isinstance(r, dict))
+            decision = decide_after_pipeline(
+                ok, getattr(self, 'config_dir', None),
+                restarts_done=int(getattr(self, '_auto_restart_count', 0) or 0))
+            action = decision.get('action')
+            if action == 'stay':
+                self._log(f"无人值守：一条龙完成，{decision.get('reason')} → 保持运行")
+                self._auto_restart_count = 0
+            elif action == 'none':
+                if ok:
+                    self._auto_restart_count = 0
+            elif action == 'stop':
+                if not ok:
+                    self._log(f"无人值守：{decision.get('reason')}")
+            elif action == 'restart':
+                self._auto_restart_count = int(decision.get('restart_index', 0) or 0)
+                delay_ms = max(0, int(float(decision.get('delay', 0.0)) * 1000))
+                self._log(f"无人值守：{decision.get('reason')}")
+                try:
+                    self.after(delay_ms, self._auto_restart_pipeline)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as e:  # noqa: BLE001
+            self._log(f'无人值守决策失败：{e}')
+
+    def _auto_restart_pipeline(self):
+        """无人值守：到点自动重启一条龙（协调器不空闲则跳过并计时）。"""
+        coord = getattr(self, 'coordinator', None)
+        try:
+            state = coord.state() if coord is not None else 'idle'
+        except Exception:  # noqa: BLE001
+            state = 'idle'
+        if state in ('running', 'paused', 'stopping'):
+            self._log(f'无人值守：自动重启时协调器忙（{state}），本次跳过')
+            return False
+        self._log('无人值守：自动重启一条龙')
+        return bool(self._run_pipeline())
 
     # ══ 独立任务：每任务「配置」弹窗 ═══════════════════════════════════════
     def _open_task_config_dialog(self, name=None):
@@ -2723,6 +3140,16 @@ class AppFrame(ttk.Frame):
         row = tk.Frame(head, bg=CARD); row.pack(anchor='w', pady=8)
         self._label(row, '窗口样式', 10, DIM).pack(side='left')
         self._label(row, '  极简风格  ', 10, TEXT).pack(side='left', padx=8)
+        # 界面语言（zh / en；导航与顶栏立即按配置渲染，其余文案逐步覆盖）
+        from bso_gi.i18n import LANGUAGE_LABELS, load_language
+        lang_row = tk.Frame(head, bg=CARD); lang_row.pack(anchor='w', pady=(0, 8))
+        self._label(lang_row, '界面语言', 10, DIM).pack(side='left')
+        self.var_ui_lang = tk.StringVar(value=LANGUAGE_LABELS.get(load_language(self.config_dir), '中文'))
+        cb_lang = ttk.Combobox(lang_row, textvariable=self.var_ui_lang, state='readonly',
+                               values=['中文', 'English'], width=12)
+        cb_lang.pack(side='left', padx=8)
+        cb_lang.bind('<<ComboboxSelected>>', self._save_ui_language)
+        self._label(lang_row, '（切换后重启 BsoGI 生效）', 9, DIM).pack(side='left')
 
         # 透明叠加层开关（游戏里的状态 HUD）
         self.var_overlay = tk.BooleanVar(value=True)
@@ -2733,9 +3160,53 @@ class AppFrame(ttk.Frame):
                        bg=CARD, fg=TEXT, activebackground=CARD,
                        selectcolor=CARD, font=(FONT, 9)).pack(side='left', padx=12)
 
-        # ── 通知 ─────────────────────────────────────────────────────────
+        # ── 配置方案（配置档案 profiles）─────────────────────────────────
         app_cfg = load_app_cfg(self.config_dir)
-        head_notify = self._section(p, '通知', '结果提醒（当前版本没有系统通知，先写运行日志）', top=14)
+        head_pf = self._section(p, '配置方案',
+                                f'把 configs 关键文件（app/onedragon/schedules/triggers/tasks/flows 等）'
+                                f'快照成档案，可新建/切换/删除/导出 zip/导入 zip；目录：{os.path.join(self.config_dir, "profiles")}',
+                                top=14)
+        pf_row = tk.Frame(head_pf, bg=CARD); pf_row.pack(fill='x', padx=18, pady=(6, 2))
+        self._label(pf_row, '方案', 9, DIM).pack(side='left')
+        self.var_profile_sel = tk.StringVar(value='')
+        self.var_profile_name = tk.StringVar(value='')
+        self.cb_profile = ttk.Combobox(pf_row, textvariable=self.var_profile_sel, state='readonly', width=20, values=[])
+        self.cb_profile.pack(side='left', padx=(4, 14))
+        self._label(pf_row, '新名称', 9, DIM).pack(side='left')
+        ttk.Entry(pf_row, textvariable=self.var_profile_name, width=16).pack(side='left', padx=(4, 12))
+        for _text, _cmd in (('新建（保存当前）', self._profile_save), ('切换', self._profile_activate),
+                            ('删除', self._profile_delete), ('导出 zip', self._profile_export),
+                            ('导入 zip', self._profile_import)):
+            self._btn(pf_row, text=_text, command=_cmd, bg=CARD2, fg=TEXT, hover='#e6e9f0',
+                      active=BLUE, radius=10, padx=10, pady=5).pack(side='left', padx=(0, 6))
+        self.lbl_profile_status = tk.Label(head_pf, text='', bg=CARD, fg=DIM, font=(FONT, 9), anchor='w')
+        self.lbl_profile_status.pack(anchor='w', padx=18, pady=(0, 10))
+        self._refresh_profiles()
+
+        # ── 窗口适配（分辨率映射 / 多开账号窗口）──────────────────────────
+        head_win = self._section(p, '窗口适配',
+                                 '截图客户区不等于 1920x1080 时点击坐标按比例映射（1920x1080 原样不变）；'
+                                 '多开时按「标题包含」或下方候选列表选账号窗口（写回 app.yaml window，重启生效）',
+                                 top=14)
+        wrow = tk.Frame(head_win, bg=CARD); wrow.pack(fill='x', padx=18, pady=(6, 2))
+        self._label(wrow, '标题包含', 9, DIM).pack(side='left')
+        self.var_win_title = tk.StringVar(value=str(cfg_get(app_cfg, 'window.title_match', '') or ''))
+        ttk.Entry(wrow, textvariable=self.var_win_title, width=20).pack(side='left', padx=(4, 14))
+        self.var_win_remember = tk.BooleanVar(value=bool(cfg_get(app_cfg, 'window.remember_last', True)))
+        tk.Checkbutton(wrow, text='记住上次窗口', variable=self.var_win_remember, bg=CARD, fg=TEXT,
+                       activebackground=CARD, selectcolor=CARD, font=(FONT, 9)).pack(side='left', padx=(0, 14))
+        self._label(wrow, '候选窗口', 9, DIM).pack(side='left')
+        self.var_win_hwnd = tk.StringVar(value=str(int(cfg_get(app_cfg, 'window.hwnd', 0) or 0)))
+        self.cb_win_cands = ttk.Combobox(wrow, textvariable=self.var_win_hwnd, state='readonly', width=46, values=[])
+        self.cb_win_cands.pack(side='left', padx=(4, 12))
+        for _text, _cmd in (('刷新候选', self._refresh_window_candidates), ('设为账号窗口', self._save_account_window)):
+            self._btn(wrow, text=_text, command=_cmd, bg=CARD2, fg=TEXT, hover='#e6e9f0',
+                      active=BLUE, radius=10, padx=10, pady=5).pack(side='left', padx=(0, 6))
+        self.lbl_window_status = tk.Label(head_win, text='', bg=CARD, fg=DIM, font=(FONT, 9), anchor='w')
+        self.lbl_window_status.pack(anchor='w', padx=18, pady=(0, 10))
+
+        # ── 通知 ─────────────────────────────────────────────────────────
+        head_notify = self._section(p, '通知', '结果提醒：运行日志 + 可选 webhook（企业微信 / 钉钉 / 飞书 / 通用），配置在 configs/app.yaml 的 notify', top=14)
         nrow = tk.Frame(head_notify, bg=CARD); nrow.pack(anchor='w', padx=18, pady=(6, 2))
         self.var_notify_enabled = tk.BooleanVar(
             value=bool(cfg_get(app_cfg, 'notify.enabled', False)))
@@ -2750,7 +3221,8 @@ class AppFrame(ttk.Frame):
 
         # ── 快捷键（只改配置，热键注册已有）────────────────────────────────
         head_hk = self._section(p, '快捷键',
-                                '写进 configs/app.yaml 的 hotkey.start / stop / pause / screenshot；重启托管后生效',
+                                '写进 configs/app.yaml 的 hotkey（start / stop / pause / screenshot / toggle_pipeline / continue_route）；'
+                                '默认 F9 = 开始/停止一条龙，Ctrl+Alt+F8 = 继续路线',
                                 top=14)
         hk_row = tk.Frame(head_hk, bg=CARD); hk_row.pack(fill='x', padx=18, pady=(6, 8))
         self._hotkey_vars = {}
@@ -2767,20 +3239,480 @@ class AppFrame(ttk.Frame):
         self.var_hk_screenshot = self._hotkey_vars['screenshot']
         self._btn(hk_row, text='保存快捷键', command=self._save_hotkeys, bg=CARD2, fg=TEXT,
                   hover='#e6e9f0', active=BLUE, radius=10, padx=12, pady=6).pack(side='left')
-        self._label(head_hk, '只改配置，不重新注册热键；下次点「开始托管」时会按新值注册。',
+        self._label(head_hk, '保存后重启 BsoGI 生效（启动时注册全局热键，冲突会写进运行日志，不影响界面）。',
                     9, DIM).pack(anchor='w', padx=18, pady=(0, 10))
+
+        # ── 定时任务（configs/schedules.yaml）────────────────────────────────
+        head_sch = self._section(p, '定时任务',
+                                 'configs/schedules.yaml：每天 HH:MM（可选 days=1..7，留空=每天）'
+                                 '自动触发 run_pipeline 或 run_task:<任务名>；后台每分钟检查一次',
+                                 top=14)
+        self._sched_rows_frame = tk.Frame(head_sch, bg=CARD)
+        self._sched_rows_frame.pack(fill='x', padx=18, pady=(4, 2))
+        srow = tk.Frame(head_sch, bg=CARD); srow.pack(fill='x', padx=18, pady=(4, 4))
+        self._label(srow, '名称', 9, DIM).pack(side='left')
+        self.var_sch_name = tk.StringVar(value='')
+        ttk.Entry(srow, textvariable=self.var_sch_name, width=10).pack(side='left', padx=(4, 8))
+        self._label(srow, '时间', 9, DIM).pack(side='left')
+        self.var_sch_time = tk.StringVar(value='08:00')
+        ttk.Entry(srow, textvariable=self.var_sch_time, width=5).pack(side='left', padx=(4, 8))
+        self._label(srow, '周几(1-7)', 9, DIM).pack(side='left')
+        self.var_sch_days = tk.StringVar(value='')
+        ttk.Entry(srow, textvariable=self.var_sch_days, width=8).pack(side='left', padx=(4, 8))
+        self._label(srow, '动作', 9, DIM).pack(side='left')
+        self.var_sch_action = tk.StringVar(value='run_pipeline')
+        try:
+            _tr = list(task_registry().keys())
+        except Exception:  # noqa: BLE001
+            _tr = []
+        self.cb_sch_action = ttk.Combobox(
+            srow, textvariable=self.var_sch_action, state='readonly', width=22,
+            values=['run_pipeline'] + [f'run_task:{n}' for n in _tr])
+        self.cb_sch_action.pack(side='left', padx=(4, 8))
+        self._btn(srow, text='添加/保存', command=self._schedule_save, bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=10, pady=5).pack(side='left')
+        self.lbl_schedule_status = tk.Label(head_sch, text='', bg=CARD, fg=DIM, font=(FONT, 9))
+        self.lbl_schedule_status.pack(anchor='w', padx=18, pady=(0, 8))
+        self._refresh_schedules()
+
+        # ── 数据统计导出 ────────────────────────────────────────────────────
+        head_exp = self._section(p, '数据统计', '运行记录（logs/session.jsonl）导出为 CSV / JSON，含每次运行时间、任务、结果、耗时', top=14)
+        erow = tk.Frame(head_exp, bg=CARD); erow.pack(fill='x', padx=18, pady=(6, 8))
+        self._btn(erow, text='导出统计 CSV', command=self._export_sessions_csv, bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=12, pady=6).pack(side='left')
+        self._btn(erow, text='导出统计 JSON', command=self._export_sessions_json, bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=12, pady=6).pack(side='left', padx=(8, 0))
+        self.lbl_export_status = tk.Label(head_exp, text='', bg=CARD, fg=DIM, font=(FONT, 9))
+        self.lbl_export_status.pack(anchor='w', padx=18, pady=(0, 8))
+
+        # ── 版本更新（GitHub Releases latest）────────────────────────────────
+        head_upd = self._section(p, '版本更新', '检查 GitHub Releases 最新版本（网络失败只提示，不会卡界面）', top=14)
+        urow = tk.Frame(head_upd, bg=CARD); urow.pack(fill='x', padx=18, pady=(6, 4))
+        self.lbl_update_version = self._label(urow, f'当前版本：v{app_version()}', 10, TEXT)
+        self.lbl_update_version.pack(side='left')
+        self.btn_update_download = self._btn(urow, text='打开下载页', command=self._open_update_download,
+                                             bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE,
+                                             radius=10, padx=12, pady=6)
+        self.btn_update_download.pack(side='right')
+        self.btn_check_update = self._btn(urow, text='检查更新', command=self._check_update,
+                                          bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE,
+                                          radius=10, padx=12, pady=6)
+        self.btn_check_update.pack(side='right', padx=(0, 6))
+        self.lbl_update_status = tk.Label(head_upd, text='点「检查更新」查询最新版本', bg=CARD, fg=DIM,
+                                          font=(FONT, 9), anchor='w', justify='left')
+        self.lbl_update_status.pack(anchor='w', padx=18, pady=(0, 10))
+        self._update_download_url = ''
+        self._update_checking = False
 
         head2 = self._section(p, '路径', '配置文件位置', top=14)
         self._label(head2, '配置目录：configs', 10, DIM).pack(anchor='w', pady=(2, 4))
         self._label(head2, '日志目录：logs', 10, DIM).pack(anchor='w', pady=(0, 8))
         self._btn(head2, text='打开配置目录', command=lambda: _open(self.config_dir)).pack(anchor='w')
 
+    # ── 配置方案（configs/profiles）────────────────────────────────────────
+    def _profile_store(self):
+        from bso_gi.profiles import ProfileStore
+        return ProfileStore(self.config_dir)
+
+    def _save_ui_language(self, _event=None):
+        """保存界面语言（configs/ui.yaml），重启 BsoGI 后生效。"""
+        from bso_gi.i18n import normalize_language, save_language
+        lang = normalize_language(self.var_ui_lang.get())
+        try:
+            save_language(lang, self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'界面语言保存失败：{e}')
+            return False
+        self._log(f'界面语言已切换为 {"中文" if lang == "zh" else "English"}（重启 BsoGI 生效）')
+        return True
+
+    def _refresh_profiles(self):
+        try:
+            store = self._profile_store()
+            names = [p.name for p in store.list()]
+            cur = store.current()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'配置方案列表失败: {e}')
+            return
+        cb = getattr(self, 'cb_profile', None)
+        if cb is not None:
+            try:
+                cb.configure(values=names)
+                sel = self.var_profile_sel.get()
+                if cur:
+                    self.var_profile_sel.set(cur)
+                elif sel not in names:
+                    self.var_profile_sel.set(names[0] if names else '')
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.lbl_profile_status.configure(
+                text=f'当前方案：{cur or "（在使用当前 configs，未切换）"} · 共 {len(names)} 套')
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _profile_save(self):
+        name = str(self.var_profile_name.get()).strip() if hasattr(self, 'var_profile_name') else ''
+        if not name:
+            name = simpledialog.askstring('新建配置方案', '给当前配置起个名字：', parent=self.master) or ''
+        if not name.strip():
+            return
+        try:
+            pr = self._profile_store().save_current(name.strip())
+            self.var_profile_name.set('')
+            self._refresh_profiles()
+            self.var_profile_sel.set(pr.name)
+            self._log(f'配置方案已保存：{pr.summary()}')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存配置方案失败: {e}')
+
+    def _profile_activate(self):
+        name = str(self.var_profile_sel.get()).strip() if hasattr(self, 'var_profile_sel') else ''
+        if not name:
+            self._log('配置方案：先选一个方案')
+            return
+        try:
+            backup = self._profile_store().activate(name)
+            self._refresh_profiles()
+            self._log(f'配置方案已切换：{name}（旧配置备份在 {backup}）；重启 BsoGI 后生效')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'切换配置方案失败: {e}')
+
+    def _profile_delete(self):
+        name = str(self.var_profile_sel.get()).strip() if hasattr(self, 'var_profile_sel') else ''
+        if not name:
+            return
+        try:
+            if not messagebox.askyesno('删除配置方案', f'删除配置方案「{name}」？', parent=self.master):
+                return
+            ok = self._profile_store().delete(name)
+            self._refresh_profiles()
+            self._log(f'配置方案{"已删除" if ok else "不存在"}：{name}')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'删除配置方案失败: {e}')
+
+    def _profile_export(self):
+        name = str(self.var_profile_sel.get()).strip() if hasattr(self, 'var_profile_sel') else ''
+        if not name:
+            self._log('配置方案：先选一个方案再导出')
+            return
+        try:
+            from tkinter import filedialog
+            out = filedialog.asksaveasfilename(
+                parent=self.master, title='导出配置方案', defaultextension='.zip',
+                initialfile=f'{name}.zip', filetypes=[('配置方案 zip', '*.zip')])
+            if not out:
+                return
+            path = self._profile_store().export_profile(name, out)
+            self._log(f'配置方案已导出：{path}')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'导出配置方案失败: {e}')
+
+    def _profile_import(self):
+        try:
+            from tkinter import filedialog
+            path = filedialog.askopenfilename(parent=self.master, title='导入配置方案',
+                                              filetypes=[('配置方案 zip', '*.zip')])
+            if not path:
+                return
+            pr = self._profile_store().import_profile(path)
+            self._refresh_profiles()
+            self.var_profile_sel.set(pr.name)
+            self._log(f'配置方案已导入：{pr.summary()}')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'导入配置方案失败: {e}')
+
+    # ── 窗口适配（候选窗口 / 账号窗口）────────────────────────────────────
+    def _refresh_window_candidates(self):
+        def work():
+            try:
+                from bso_gi.win32.window import AZUR_PROMILIA, list_candidate_windows
+                wins = list_candidate_windows(AZUR_PROMILIA)
+                vals = [f"0x{int(w.hwnd):X}  {(w.title or '')[:54]}" for w in wins]
+            except Exception as e:  # noqa: BLE001
+                vals = []
+                self._log(f'读取候选窗口失败: {e}')
+
+            def apply():
+                try:
+                    self.cb_win_cands.configure(values=vals)
+                    if vals:
+                        self.var_win_hwnd.set(vals[0])
+                    self.lbl_window_status.configure(text=f'找到 {len(vals)} 个候选游戏窗口')
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                self.after(0, apply)
+            except Exception:  # noqa: BLE001
+                pass
+        self._log('正在查找游戏窗口…')
+        threading.Thread(target=work, daemon=True).start()
+
+    def _save_account_window(self):
+        raw = str(self.var_win_hwnd.get()).strip()
+        m = re.match(r'^(0x[0-9A-Fa-f]+|\d+)', raw)
+        hwnd = int(m.group(1), 0) if m else 0
+        title = str(self.var_win_title.get()).strip()
+        if not hwnd and not title:
+            self._log('账号窗口：候选列表为空时请先点「刷新候选」，或填标题包含')
+            return
+        try:
+            data = load_app_cfg(self.config_dir)
+            win = data.get('window')
+            if not isinstance(win, dict):
+                win = {}
+                data['window'] = win
+            if hwnd:
+                win['hwnd'] = int(hwnd)
+            win['title_match'] = title
+            win['remember_last'] = bool(self.var_win_remember.get())
+            save_app_cfg(data, self.config_dir)
+            self.lbl_window_status.configure(
+                text=f'账号窗口：hwnd=0x{hwnd:X}' if hwnd else f'账号窗口：按标题包含「{title}」')
+            self._log(f'账号窗口已保存：hwnd=0x{hwnd:X} 标题包含「{title}」 记住上次={bool(self.var_win_remember.get())}（重启 BsoGI 生效）')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存账号窗口失败: {e}')
+
+    # ── 定时任务（configs/schedules.yaml）──────────────────────────────────
+    def _refresh_schedules(self):
+        frame = getattr(self, '_sched_rows_frame', None)
+        if frame is None:
+            return
+        for w in frame.winfo_children():
+            w.destroy()
+        self._sched_rows = []
+        try:
+            from bso_gi.schedules import load_schedules
+            entries = load_schedules(self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            entries = []
+            self._log(f'读取定时任务失败: {e}')
+        running = False
+        try:
+            if self.schedule_runner is not None:
+                running = bool(self.schedule_runner.is_running)
+        except Exception:  # noqa: BLE001
+            running = False
+        if hasattr(self, 'lbl_schedule_status'):
+            self.lbl_schedule_status.configure(
+                text=('后台检查：运行中' if running else '后台检查：未启动（正常启动 BsoGI 后自动开始）')
+                + f' · 共 {len(entries)} 条')
+        if not entries:
+            tk.Label(frame, text='还没有定时任务。在下面填名称 / 时间 HH:MM / 动作，点「添加/保存」。',
+                     bg=CARD, fg=DIM, font=(FONT, 9)).pack(anchor='w', pady=4)
+            return
+        for ent in entries:
+            row = tk.Frame(frame, bg=CARD)
+            row.pack(fill='x', pady=2)
+            var = tk.BooleanVar(value=bool(ent.enabled))
+            tk.Checkbutton(row, variable=var, bg=CARD, activebackground=CARD, selectcolor=CARD,
+                           command=lambda n=ent.name, v=var: self._schedule_toggle(n, v.get()),
+                           ).pack(side='left')
+            tk.Label(row, text=ent.summary(), bg=CARD, fg=TEXT, font=(FONT, 9),
+                     anchor='w').pack(side='left', padx=(4, 8))
+            self._btn(row, text='删除', command=lambda n=ent.name: self._schedule_delete(n),
+                      bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE, radius=10,
+                      padx=8, pady=3).pack(side='right', padx=(0, 4))
+            self._btn(row, text='编辑', command=lambda e=ent: self._schedule_fill_form(e),
+                      bg=CARD2, fg=TEXT, hover='#e6e9f0', active=BLUE, radius=10,
+                      padx=8, pady=3).pack(side='right', padx=(0, 4))
+            self._sched_rows.append({'entry': ent, 'var': var})
+
+    def _schedule_fill_form(self, ent):
+        try:
+            self.var_sch_name.set(ent.name)
+            self.var_sch_time.set(ent.time)
+            self.var_sch_days.set(','.join(str(d) for d in ent.days) if len(ent.days) < 7 else '')
+            self.var_sch_action.set(ent.action)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _schedule_save(self):
+        try:
+            from bso_gi.schedules import schedule_from_dict, schedule_upsert_item
+            days_txt = self.var_sch_days.get().strip()
+            data = {
+                'name': self.var_sch_name.get().strip(),
+                'enabled': True,
+                'time': self.var_sch_time.get().strip(),
+                'action': self.var_sch_action.get().strip(),
+            }
+            if days_txt:
+                data['days'] = [int(x) for x in re.split(r'[,，\s]+', days_txt) if x.strip()]
+            # 同名的已有条目编辑时保留原开关状态
+            try:
+                from bso_gi.schedules import load_schedules
+                old = next((e for e in load_schedules(self.config_dir) if e.name == data['name']), None)
+                if old is not None:
+                    data['enabled'] = bool(old.enabled)
+            except Exception:  # noqa: BLE001
+                pass
+            schedule_from_dict(data)
+            schedule_upsert_item(data, self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存定时任务失败：{e}')
+            return False
+        self._log(f"定时任务已保存：{data['name']} {data['time']}")
+        self._refresh_schedules()
+        return True
+
+    def _schedule_toggle(self, name, enabled):
+        try:
+            from bso_gi.schedules import schedule_set_enabled
+            ok = schedule_set_enabled(name, bool(enabled), self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'保存定时任务开关失败：{e}')
+            return False
+        self._log(f"定时任务 {name}：{'开启' if enabled else '关闭'}")
+        return bool(ok)
+
+    def _schedule_delete(self, name):
+        try:
+            from bso_gi.schedules import schedule_delete_item
+            ok = schedule_delete_item(name, self.config_dir)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'删除定时任务失败：{e}')
+            return False
+        self._log(f'已删除定时任务：{name}')
+        self._refresh_schedules()
+        return bool(ok)
+
+    # ── 运行统计导出 ────────────────────────────────────────────────────────
+    def _export_sessions(self, fmt):
+        try:
+            from bso_gi.session import export_sessions
+            path = export_sessions(fmt)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'导出统计失败：{e}')
+            return None
+        self._log(f'运行统计已导出（{fmt.upper()}）：{path}')
+        try:
+            self.lbl_export_status.configure(text=f'已导出：{path}')
+        except Exception:  # noqa: BLE001
+            pass
+        return path
+
+    def _export_sessions_csv(self):
+        return self._export_sessions('csv')
+
+    def _export_sessions_json(self):
+        return self._export_sessions('json')
+
+    # ── 后台服务：定时任务检查 + 全局热键 ──────────────────────────────────
+    def _start_services(self):
+        # 定时任务：后台线程每分钟检查 configs/schedules.yaml
+        try:
+            from bso_gi.schedules import ScheduleRunner
+            self.schedule_runner = ScheduleRunner(
+                config_dir=self.config_dir, coordinator=getattr(self, 'coordinator', None),
+                on_event=self._on_schedule_event)
+            self.schedule_runner.start()
+            self._log('定时任务：后台检查已启动（configs/schedules.yaml）')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'定时任务后台启动失败：{e}')
+        try:
+            self._refresh_schedules()
+        except Exception:  # noqa: BLE001
+            pass
+        # 全局热键：默认 F9 = 开始/停止一条龙
+        try:
+            from bso_gi.hotkey import HotkeyManager
+            cfg = load_app_cfg(self.config_dir)
+            hk = cfg_get(cfg, 'hotkey', {}) or {}
+            if not isinstance(hk, dict):
+                hk = {}
+            spec = str(hk.get('toggle_pipeline') or HOTKEY_DEFAULTS.get('toggle_pipeline') or '').strip()
+            mgr = HotkeyManager(on_error=lambda msg: self._log(f'[热键] {msg}'))
+            self.hotkey_manager = mgr
+            jobs = (
+                ('toggle_pipeline', '开始/停止一条龙', spec),
+                ('continue_route', '继续路线',
+                 str(hk.get('continue_route') or HOTKEY_DEFAULTS.get('continue_route') or '').strip()),
+            )
+            registered = 0
+            for key, label, hk_spec in jobs:
+                if not hk_spec:
+                    self._log(f'热键 {key} 没配置，跳过注册')
+                    continue
+                ok = mgr.register(hk_spec, lambda k=key: self._on_hotkey(k))
+                registered += 1
+                snap = mgr.snapshot()
+                conflicts = snap.get('conflicts') or []
+                if conflicts:
+                    self._log(f'热键 {hk_spec}（{label}）注册冲突，已跳过：{conflicts}')
+                elif ok:
+                    self._log(f'热键已注册：{hk_spec} = {label}')
+            if registered:
+                mgr.start()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'热键注册失败（不影响使用）：{e}')
+
+    def _on_schedule_event(self, ev):
+        try:
+            kind = str((ev or {}).get('kind') or '')
+            name = (ev or {}).get('name') or ''
+            action = (ev or {}).get('action') or ''
+            msg = (ev or {}).get('message') or ''
+            if kind == 'fire':
+                if bool((ev or {}).get('ok')):
+                    self._log(f'定时任务[{name}] 到点触发：{action}')
+                else:
+                    self._log(f'定时任务[{name}] 到点但本次未提交（忙/被拒绝）：{action}')
+            elif kind == 'error':
+                self._log(f'定时任务[{name}] 执行失败：{msg}')
+            elif kind == 'skipped':
+                self._log(f'定时任务[{name}] 到点但本次未提交（忙/被拒绝）：{action}')
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_hotkey(self, name):
+        """热键线程回调：切回主线程执行。"""
+        def _do():
+            if name == 'toggle_pipeline':
+                self._toggle_pipeline_hotkey()
+            elif name == 'continue_route':
+                self._continue_route_clicked()
+        try:
+            self.after(0, _do)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _toggle_pipeline_hotkey(self):
+        coord = getattr(self, 'coordinator', None)
+        if coord is None:
+            self._log('热键：任务协调器不可用')
+            return False
+        try:
+            snap = coord.snapshot()
+            state = str(snap.get('state') or 'idle')
+        except Exception:  # noqa: BLE001
+            state = 'idle'
+        if state in ('running', 'paused', 'stopping'):
+            self._log(f'热键 F9：停止当前运行（状态 {state}）')
+            threading.Thread(target=lambda: coord.stop(timeout=3.0), daemon=True).start()
+            return True
+        self._log('热键 F9：开始一条龙')
+        return bool(self._run_pipeline())
+
+    def _continue_route_clicked(self):
+        """按钮 / 热键：通知大世界路线执行器从闪光暂停点继续。"""
+        try:
+            from bso_gi.tasks.routes import request_route_continue
+            request_route_continue()
+        except Exception as e:  # noqa: BLE001
+            self._log(f'发送「继续路线」指令失败：{e}')
+            return False
+        self._log('已发送「继续路线」指令')
+        return True
+
     def _save_notify_setting(self):
         try:
             data = load_app_cfg(self.config_dir)
             cfg_set(data, 'notify.enabled', bool(self.var_notify_enabled.get()))
             save_app_cfg(data, self.config_dir)
-            self._log(f'通知：{"开启" if self.var_notify_enabled.get() else "关闭"}（当前版本只写运行日志）')
+            self._log(f'通知：{"开启" if self.var_notify_enabled.get() else "关闭"}（运行日志'
+                      + (' + webhook' if cfg_get(load_app_cfg(self.config_dir), 'notify.url', '') else '')
+                      + '）')
         except Exception as e:  # noqa: BLE001
             self._log(f'保存通知开关失败: {e}')
 
@@ -2795,6 +3727,9 @@ class AppFrame(ttk.Frame):
         ov = getattr(self, '_overlay', None)
         if ov is None:
             return
+        var = getattr(self, 'var_dev_boxes', None)
+        if var is None or not bool(var.get()):
+            return
         try:
             keep = getattr(self, '_recent_recognition', [])
             keep.append(rec)
@@ -2802,6 +3737,26 @@ class AppFrame(ttk.Frame):
             ov.set_recognition_boxes(self._recent_recognition)
         except Exception:  # noqa: BLE001
             pass
+
+    def _toggle_dev_boxes(self):
+        """开发者页「识别框叠加」开关：开启后才把识别结果画到 overlay，关闭时清空。"""
+        on = False
+        try:
+            on = bool(self.var_dev_boxes.get())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if getattr(self, 'coordinator', None) is not None:
+                self.coordinator.on_recognition = self._on_recognition
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            ov = getattr(self, '_overlay', None)
+            if ov is not None:
+                ov.set_recognition_boxes(getattr(self, '_recent_recognition', []) if on else [])
+        except Exception:  # noqa: BLE001
+            pass
+        self._log('识别框叠加：' + ('开启（仅调试用）' if on else '关闭'))
 
     def _notify(self, message):
         """通知入口：当前版本只写运行日志（开关在设置页）。返回是否输出了通知。"""
@@ -2843,6 +3798,109 @@ class AppFrame(ttk.Frame):
             pass
         return True
 
+    # ── 设置页：检查更新 / 打开下载页 ────────────────────────────────────
+    def _set_update_status(self, text, color=None):
+        try:
+            self.lbl_update_status.configure(text=str(text), fg=color or DIM)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _open_update_download(self):
+        url = str(getattr(self, '_update_download_url', '') or '').strip()
+        if not url:
+            self._log('还没有可打开的下载页：请先点「检查更新」')
+            return False
+        try:
+            webbrowser.open(url)
+            self._log(f'已打开下载页：{url}')
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._log(f'打开下载页失败：{e}')
+            self._set_update_status(f'打开下载页失败：{e}', '#c62828')
+            return False
+
+    def _apply_update_result(self, current, release=None, error=None):
+        """检查更新结果上屏（主线程）：成功显示已是最新/发现新版本，失败只提示不崩。"""
+        try:
+            if error is not None:
+                self._update_download_url = ''
+                self._set_update_status(f'检查更新失败：{error}', '#c62828')
+                try:
+                    self.btn_update_download.set_enabled(False)
+                except Exception:  # noqa: BLE001
+                    try:
+                        self.btn_update_download.configure(state='disabled')
+                    except Exception:
+                        pass
+                self._log(f'检查更新失败：{error}')
+                return {'has_update': False, 'message': f'检查更新失败：{error}',
+                        'html_url': '', 'latest': ''}
+            info = evaluate_update(current, release or {})
+            self._update_download_url = str(info.get('html_url') or '')
+            try:
+                self.lbl_update_version.configure(text=f'当前版本：v{current}')
+            except Exception:  # noqa: BLE001
+                pass
+            self._set_update_status(info.get('message') or '', GREEN if info.get('has_update') else DIM)
+            enabled = bool(self._update_download_url)
+            try:
+                self.btn_update_download.set_enabled(enabled)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.btn_update_download.configure(state='normal' if enabled else 'disabled')
+                except Exception:
+                    pass
+            self._log(info.get('message') or '')
+            return info
+        except Exception as e:  # noqa: BLE001
+            self._set_update_status(f'检查更新失败：{e}', '#c62828')
+            return {'has_update': False, 'message': f'检查更新失败：{e}',
+                    'html_url': '', 'latest': ''}
+
+    def _check_update(self, api_url=None, opener=None):
+        """后台线程请求 GitHub latest release → 回主线程更新界面（不阻塞 UI，失败只提示）。"""
+        if getattr(self, '_update_checking', False):
+            self._log('正在检查更新，请稍候…')
+            return False
+        self._update_checking = True
+        current = app_version()
+        self._set_update_status('正在检查更新…', DIM)
+        self._log('正在检查更新…')
+        try:
+            self.btn_check_update.set_enabled(False)
+        except Exception:  # noqa: BLE001
+            try:
+                self.btn_check_update.configure(state='disabled')
+            except Exception:
+                pass
+
+        def work():
+            release = None
+            err = None
+            try:
+                release = fetch_latest_release(api_url or APP_UPDATE_API_URL, opener=opener)
+            except Exception as e:  # noqa: BLE001
+                err = str(e) or type(e).__name__
+
+            def apply():
+                self._update_checking = False
+                try:
+                    self.btn_check_update.set_enabled(True)
+                except Exception:  # noqa: BLE001
+                    try:
+                        self.btn_check_update.configure(state='normal')
+                    except Exception:
+                        pass
+                self._apply_update_result(current, release, err)
+
+            try:
+                self.master.after(0, apply)
+            except Exception:  # noqa: BLE001
+                self._update_checking = False
+        threading.Thread(target=work, daemon=True, name='BsoGI-update-check').start()
+        return True
+
+
     def _toggle_overlay(self):
         ov = getattr(self, '_overlay', None)
         if ov is None:
@@ -2870,7 +3928,7 @@ class AppFrame(ttk.Frame):
         return body
 
     def _open_status(self): self._show_page('status')
-    def _open_tools(self): self._show_page('tools')
+    def _open_tools(self): self._show_page('developer')
     def _open_tasks(self): self._show_page('tasks')
 
     def _choose_game(self):
@@ -2980,10 +4038,10 @@ class AppFrame(ttk.Frame):
             ]
             self._overlay = Overlay(self.master, w.hwnd, lines)
             self._log(f'叠加层已挂到游戏窗口 0x{w.hwnd:X}')
-            # flow 识别结果不再画识别框（识别框只作为调试用，默认关闭）
+            # flow 识别结果只在开发者页打开「识别框叠加」后显示（默认关闭，由 _show_recognition_boxes 判定）
             try:
                 if getattr(self, 'coordinator', None) is not None:
-                    self.coordinator.on_recognition = None
+                    self.coordinator.on_recognition = self._on_recognition
             except Exception:  # noqa: BLE001
                 pass
             # 点击动效层（透明穿透）：任务每次点击 → 在点击位置闪一圈
@@ -3300,6 +4358,10 @@ class AppFrame(ttk.Frame):
                         ('战斗自动分析', lambda: self._run_tool('analyze_combat.py')), ('离线自测', self._selftest),
                         ('靶机试跑', lambda: self._run_tool('dry_run.py')), ('扫 Python', self._find_python)]),
             ('录制与回放', [('开始录制', self._record), ('回放最近一次', self._replay_latest)]),
+            ('宏与流程包', [('录制宏', self._macro_record), ('停止录制', self._macro_stop),
+                        ('回放宏', self._macro_play), ('流程/任务列表', self._dev_library_list),
+                        ('导入配置包', self._bundle_import), ('导出全部配置', self._bundle_export_all),
+                        ('导出一条龙', self._bundle_export_onedragon)]),
         ]
         for i, (title, actions) in enumerate(sections):
             head = self._section(parent, title, top=14 if i == 0 else 6)
@@ -3308,6 +4370,17 @@ class AppFrame(ttk.Frame):
                 self._btn(row, text=text, command=fn, padx=10, pady=6).pack(side='left', padx=(0, 6))
         out = tk.LabelFrame(parent, text='输出', bg=CARD, fg=DIM, bd=0); out.pack(fill='both', expand=True, padx=24, pady=(6, 10))
         self.txt_tool = self._text(out, height=8); self.txt_tool.pack(fill='both', expand=True, padx=10, pady=8)
+        # 开发者工具：识别框叠加（默认关）、区域标定器、保存当前截图
+        head_dev = self._section(parent, '开发者工具', '识别框叠加默认关闭；区域标定拖选后 x,y,w,h 复制到剪贴板；截图存 logs/frames', top=6)
+        drow = tk.Frame(head_dev, bg=CARD); drow.pack(fill='x', padx=18, pady=10)
+        self.var_dev_boxes = tk.BooleanVar(value=False)
+        tk.Checkbutton(drow, text='识别框叠加（调试，默认关）', variable=self.var_dev_boxes,
+                       command=self._toggle_dev_boxes, bg=CARD, fg=TEXT, activebackground=CARD,
+                       selectcolor=CARD, font=(FONT, 9)).pack(side='left', padx=(0, 14))
+        self._btn(drow, text='区域标定器（拖选）', command=self._region_picker_live, bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=10, pady=6).pack(side='left', padx=(0, 6))
+        self._btn(drow, text='保存当前截图', command=self._dev_save_screenshot, bg=CARD2, fg=TEXT,
+                  hover='#e6e9f0', active=BLUE, radius=10, padx=10, pady=6).pack(side='left')
 
     # 其余动作复制原有实现，保留命令通道
     # @@ORIGINAL_METHODS@@
@@ -3457,6 +4530,251 @@ class AppFrame(ttk.Frame):
     def _show_session(self): self._run_tool('session.py')
     def _record(self): self._log('录制请运行 tools/record.py')
     def _replay_latest(self): self._run_tool('replay.py', os.path.join(ROOT, 'logs', 'flow.json'), '--yes')
+
+    # ── 宏录制回放（bso_gi/macro.py）────────────────────────────────────────
+    def _macro_record(self):
+        from bso_gi.macro import macro_dir
+        default = time.strftime('macro-%H%M%S')
+        name = simpledialog.askstring('录制宏', '宏名称（存到 configs/macros/<名称>.json）：', initialvalue=default, parent=self.master)
+        if not name or not str(name).strip():
+            return
+        try:
+            secs = float(simpledialog.askstring('录制宏', '录制秒数（这段时间去游戏里操作）：', initialvalue='10', parent=self.master) or '10')
+        except Exception:  # noqa: BLE001
+            secs = 10.0
+        stop_event = threading.Event()
+        self._macro_stop_event = stop_event
+
+        def work():
+            try:
+                from bso_gi.macro import record_live
+                record_live(str(name).strip(), secs, directory=macro_dir(self.config_dir),
+                            logger=self._log, stop_event=stop_event)
+            except Exception as e:  # noqa: BLE001
+                self._log(f'录制宏失败: {e}')
+        self._log(f'开始录制宏 {name}（{secs:.0f} 秒）')
+        threading.Thread(target=work, daemon=True).start()
+
+    def _macro_stop(self):
+        ev = getattr(self, '_macro_stop_event', None)
+        if ev is not None:
+            ev.set()
+            self._log('正在停止宏录制（保存已录步骤）…')
+        else:
+            self._log('当前没有在录制宏')
+
+    def _macro_play(self):
+        from bso_gi.macro import list_macros, load_macro, macro_dir, replay_macro
+        names = list_macros(macro_dir(self.config_dir))
+        if not names:
+            self._log('还没有宏：先点「录制宏」')
+            return
+        name = simpledialog.askstring('回放宏', f'宏名称（已有：{", ".join(names)}）：', initialvalue=names[0], parent=self.master)
+        if not name or not str(name).strip():
+            return
+
+        def work():
+            try:
+                macro = load_macro(str(name).strip(), directory=macro_dir(self.config_dir))
+            except Exception as e:  # noqa: BLE001
+                self._log(f'回放宏失败: {e}')
+                return
+            try:
+                from bso_gi.app import App
+                app = App()
+                app.start_resources()
+                try:
+                    ctx = app.new_context(run_id='macro')
+                    res = replay_macro(macro, ctx.input, grab=ctx.grab, logger=self._log)
+                finally:
+                    app.stop_resources()
+                self._log(f'宏回放{"完成" if res.ok else "失败"}：{res.executed}/{res.total} 步' +
+                          (f' — {res.error}' if res.error else ''))
+            except Exception as e:  # noqa: BLE001
+                self._log(f'回放宏失败: {e}')
+        self._log(f'开始回放宏 {name}')
+        threading.Thread(target=work, daemon=True).start()
+
+    # ── 流程/任务配置包导入导出（bso_gi/flow_io.py）──────────────────────────
+    def _dev_library_list(self):
+        try:
+            from bso_gi.flow_io import list_flows, list_task_configs
+            flows = list_flows(self.config_dir)
+            tasks = list_task_configs(self.config_dir)
+            text = f'流程（{len(flows)}）：{", ".join(flows) or "（空）"}    任务配置（{len(tasks)}）：{", ".join(tasks) or "（空）"}'
+            self._log(text)
+            if hasattr(self, 'txt_tool'):
+                self.txt_tool.insert('end', text + '\n')
+                self.txt_tool.see('end')
+            return flows, tasks
+        except Exception as e:  # noqa: BLE001
+            self._log(f'读取流程/任务列表失败: {e}')
+            return [], []
+
+    def _bundle_import(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.master, title='导入流程/任务配置包',
+                                          filetypes=[('配置包 (zip/json)', '*.zip *.json'), ('所有文件', '*.*')])
+        if not path:
+            return
+        try:
+            from bso_gi.flow_io import import_bundle
+            res = import_bundle(path, self.config_dir)
+            self._log('配置包' + res.summary())
+            self._dev_library_list()
+            try:
+                self._reload_tasks()
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as e:  # noqa: BLE001
+            self._log(f'导入配置包失败：{e}（现有配置未改动）')
+
+    def _bundle_export(self, kind: str, name: str = ''):
+        from tkinter import filedialog
+        from bso_gi.flow_io import export_bundle
+        default = f'bso-{kind or "all"}-{time.strftime("%Y%m%d-%H%M%S")}.zip'
+        out = filedialog.asksaveasfilename(parent=self.master, title='导出配置包', defaultextension='.zip',
+                                           initialfile=default, filetypes=[('配置包 zip', '*.zip')])
+        if not out:
+            return
+        try:
+            path = export_bundle(self.config_dir, kind, name, out)
+            self._log(f'配置包已导出：{path}')
+        except Exception as e:  # noqa: BLE001
+            self._log(f'导出配置包失败: {e}')
+
+    def _bundle_export_all(self):
+        self._bundle_export('all')
+
+    def _bundle_export_onedragon(self):
+        self._bundle_export('onedragon')
+
+    # ── 开发者工具：截图 / 区域标定器 ──────────────────────────────────────
+    def _grab_dev_frame(self):
+        from bso_gi.win32.window import AZUR_PROMILIA, find_game_window
+        from bso_gi.capture import ScreenCapture
+        w = find_game_window(AZUR_PROMILIA)
+        if w is None:
+            raise RuntimeError('没有找到游戏窗口')
+        cap = ScreenCapture(w.hwnd, 'auto')
+        try:
+            frame = cap.grab()
+        finally:
+            try:
+                cap.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        return frame.image
+
+    def _dev_save_screenshot(self):
+        def work():
+            try:
+                import cv2
+                img = self._grab_dev_frame()
+                d = os.path.join(ROOT, 'logs', 'frames')
+                os.makedirs(d, exist_ok=True)
+                path = os.path.join(d, time.strftime('dev-shot-%Y%m%d-%H%M%S.png'))
+                cv2.imwrite(path, img)
+                self._log(f'截图已保存：{path}（{img.shape[1]}x{img.shape[0]}）')
+            except Exception as e:  # noqa: BLE001
+                self._log(f'保存截图失败: {e}')
+        self._log('正在抓取当前游戏画面…')
+        threading.Thread(target=work, daemon=True).start()
+
+    def _region_picker_live(self):
+        def work():
+            try:
+                img = self._grab_dev_frame()
+            except Exception as e:  # noqa: BLE001
+                self._log(f'区域标定器：抓图失败 {e}')
+                return
+            try:
+                self.after(0, lambda im=img: self._open_region_picker(im))
+            except Exception:  # noqa: BLE001
+                pass
+        self._log('区域标定器：正在抓取当前截图…')
+        threading.Thread(target=work, daemon=True).start()
+
+    def _open_region_picker(self, image):
+        """截图预览里拖选矩形 → 1920x1080 参考坐标 x,y,w,h → 剪贴板。"""
+        try:
+            from PIL import Image, ImageTk
+            from bso_gi.input.coords import unscale_point
+            from bso_gi.region_tool import normalize_region
+            arr = image
+            try:
+                arr = image[:, :, ::-1]  # BGR → RGB
+            except Exception:  # noqa: BLE001
+                pass
+            pil = Image.fromarray(arr)
+            h, w = pil.size[1], pil.size[0]
+            scale = min(1.0, 980.0 / w, 560.0 / h)
+            dw, dh = max(1, int(w * scale)), max(1, int(h * scale))
+            disp = pil.resize((dw, dh)) if scale != 1.0 else pil
+            photo = ImageTk.PhotoImage(disp)
+            self._region_photo = photo
+            top = tk.Toplevel(self.master)
+            top.title(f'区域标定器 — {w}x{h}，拖选区域')
+            top.configure(bg=CARD)
+            if hasattr(self, 'icon') and self.icon:
+                try:
+                    top.iconphoto(False, self.icon)
+                except Exception:  # noqa: BLE001
+                    pass
+            cv = tk.Canvas(top, width=dw, height=dh, cursor='crosshair', highlightthickness=0)
+            cv.pack(padx=10, pady=(10, 4))
+            cv.create_image(0, 0, anchor='nw', image=photo)
+            info = tk.Label(top, text='按住左键拖选一个矩形，松开后自动复制 x,y,w,h 到剪贴板', bg=CARD, fg=DIM, font=(FONT, 9))
+            info.pack(anchor='w', padx=10)
+            res_var = tk.StringVar(value='')
+            erow = tk.Frame(top, bg=CARD); erow.pack(fill='x', padx=10, pady=(4, 10))
+            tk.Label(erow, text='区域', bg=CARD, fg=DIM, font=(FONT, 9)).pack(side='left')
+            ttk.Entry(erow, textvariable=res_var, width=26).pack(side='left', padx=6)
+            state = {'x0': 0, 'y0': 0, 'rect': None}
+
+            def on_press(ev):
+                state['x0'], state['y0'] = int(ev.x), int(ev.y)
+                if state['rect'] is not None:
+                    cv.delete(state['rect'])
+                state['rect'] = cv.create_rectangle(ev.x, ev.y, ev.x, ev.y, outline='#ff3030', width=2)
+
+            def on_drag(ev):
+                if state['rect'] is not None:
+                    cv.coords(state['rect'], state['x0'], state['y0'], ev.x, ev.y)
+
+            def on_release(ev):
+                x0, y0 = min(state['x0'], int(ev.x)), min(state['y0'], int(ev.y))
+                x1, y1 = max(state['x0'], int(ev.x)), max(state['y0'], int(ev.y))
+                if x1 - x0 < 2 or y1 - y0 < 2:
+                    info.configure(text='区域太小，请重新拖选')
+                    return
+                nx0, ny0 = int(round(x0 / scale)), int(round(y0 / scale))
+                nx1, ny1 = int(round(x1 / scale)), int(round(y1 / scale))
+                rx0, ry0 = unscale_point(nx0, ny0, (w, h))
+                rx1, ry1 = unscale_point(nx1, ny1, (w, h))
+                rx, ry, rw, rh = normalize_region(rx0, ry0, rx1, ry1)
+                text = f'{rx},{ry},{rw},{rh}'
+                res_var.set(text)
+                try:
+                    top.clipboard_clear(); top.clipboard_append(text); top.update()
+                except Exception:  # noqa: BLE001
+                    pass
+                info.configure(text=f'已复制到剪贴板：{text}（截图 {w}x{h} → 参考 1920x1080）')
+                self._log(f'[区域标定] x,y,w,h = {text}（已复制到剪贴板）')
+
+            cv.bind('<ButtonPress-1>', on_press)
+            cv.bind('<B1-Motion>', on_drag)
+            cv.bind('<ButtonRelease-1>', on_release)
+        except Exception as e:  # noqa: BLE001
+            self._log(f'区域标定器打开失败: {e}')
+
+    def _region_pick_math(self, x0, y0, x1, y1, native_size):
+        """标定器坐标换算（可单测）：预览像素已还原为截图坐标，再反算到 1920x1080。"""
+        from bso_gi.input.coords import unscale_point
+        from bso_gi.region_tool import normalize_region
+        rx0, ry0 = unscale_point(x0, y0, native_size)
+        rx1, ry1 = unscale_point(x1, y1, native_size)
+        return normalize_region(rx0, ry0, rx1, ry1)
     def _make_shortcut(self): self._run_tool('make_shortcut.py')
     def _selected_task_name(self):
         """当前选中的任务：优先隐藏 Treeview 的选中项（兼容旧调用），再退回卡片选中项。"""

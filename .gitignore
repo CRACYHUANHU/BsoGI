@@ -38,3 +38,6 @@ ap-lite.exe
 
 # PyInstaller spec: keep BsoGI.spec tracked (build/dist still ignored)
 !BsoGI.spec
+
+# AI API keys
+configs/ai_keys.yaml

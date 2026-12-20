@@ -1,4 +1,4 @@
-"""一键自检：把所有检查和端到端试跑串成一条命令。
+﻿"""一键自检：把所有检查和端到端试跑串成一条命令。
 
 `selftest` 是纯单元检查；这个把**所有能自动跑的都跑一遍**，包括：
 1. 语法检查（全部 .py）
@@ -101,6 +101,10 @@ def main(argv=None) -> int:
               "tests/test_actions.py", "tests/test_builtin_actions.py",
               "tests/test_window_binding.py", "tests/test_notify.py",
               "tests/test_activity_daily.py", "tests/test_flow.py", "tests/test_click_coords.py", "tests/test_shapes.py", "tests/test_capture_leak.py", "tests/test_capture_wgc.py"):
+        name = os.path.basename(t)
+        checks.append((name, (lambda p=t: run(p))))
+    for t in ("tests/test_automation_framework.py", "tests/test_second_batch.py",
+              "tests/test_framework_batch3.py", "tests/test_gui_update.py", "tests/test_world_route.py", "tests/test_navigation.py"):
         name = os.path.basename(t)
         checks.append((name, (lambda p=t: run(p))))
 

@@ -1,0 +1,15 @@
+# 定时任务 / 计划任务（GUI「设置」页可查看/开关，也可以手改）
+# 每条：name / enabled / time "HH:MM" / days（ISO 周几 1=周一..7=周日，省略=每天）/
+#       action: run_pipeline（跑一条龙） 或 run_task:<任务名>（跑单个任务）
+# 示例：
+#   schedules:
+#     - name: 每天凌晨一条龙
+#       enabled: false
+#       time: "04:05"
+#       days: [1, 2, 3, 4, 5]
+#       action: run_pipeline
+#     - name: 晚上补领邮件
+#       enabled: false
+#       time: "22:30"
+#       action: run_task:claim_rewards
+schedules: []

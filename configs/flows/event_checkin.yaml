@@ -1,0 +1,91 @@
+name: event_checkin
+description: 活动签到（beta）：菜单→活动→活动签到→领取
+done_message: 活动签到完成（beta）
+defer_seconds: 600
+beta: true
+defaults:
+  timeout: 18
+  poll_interval: 0.5
+  retry: 1
+steps:
+- id: open_menu
+  recognize:
+    type: always
+  skip_if: &id001
+    type: ocr_text
+    keywords:
+    - 任务
+    - 成就
+    - 背包
+    - 邮件
+    - 好友
+    - 设置
+    region:
+    - 0
+    - 80
+    - 520
+    - 920
+    min_conf: 0.35
+  skip_to: open_event
+  action:
+    type: key
+    name: escape
+  expect: *id001
+  timeout: 10
+  retry: 0
+- id: open_event
+  recognize:
+    type: ocr_text
+    keywords:
+    - 活动
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 活动
+    - 签到
+    - 领取
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: open_event_sign
+  recognize:
+    type: ocr_text
+    keywords:
+    - 活动签到
+    - 签到
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 签到
+    - 领取
+    - 活动
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: do_sign
+  recognize:
+    type: ocr_text
+    keywords:
+    - 签到
+    - 领取
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 已签到
+    - 已领取
+    - 签到成功
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false

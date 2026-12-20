@@ -1,0 +1,77 @@
+name: exploration_collect
+description: 探索收集（beta）：菜单→探索/图鉴→领取
+done_message: 探索收集奖励领取完成（beta）
+defer_seconds: 600
+beta: true
+defaults:
+  timeout: 18
+  poll_interval: 0.5
+  retry: 1
+steps:
+- id: open_menu
+  recognize:
+    type: always
+  skip_if: &id001
+    type: ocr_text
+    keywords:
+    - 任务
+    - 成就
+    - 背包
+    - 邮件
+    - 好友
+    - 设置
+    region:
+    - 0
+    - 80
+    - 520
+    - 920
+    min_conf: 0.35
+  skip_to: open_explore
+  action:
+    type: key
+    name: escape
+  expect: *id001
+  timeout: 10
+  retry: 0
+- id: open_explore
+  recognize:
+    type: ocr_text
+    keywords:
+    - 探索
+    - 图鉴
+    - 收集
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 探索
+    - 图鉴
+    - 收集
+    - 领取
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: claim
+  recognize:
+    type: ocr_text
+    keywords:
+    - 领取
+    - 收集奖励
+    - 探索奖励
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 已领取
+    - 探索
+    - 图鉴
+    - 领取
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false

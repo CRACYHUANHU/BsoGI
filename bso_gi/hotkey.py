@@ -1,18 +1,19 @@
 """全局热键：注册系统级快捷键，不用切窗口就能启停。
 
-实现用 `RegisterHotKey` + 消息循环（不装任何库）。
+实现用 ``RegisterHotKey`` + 消息循环（ctypes，不装任何库）。
+注意：``RegisterHotKey(None, ...)`` 把 ``WM_HOTKEY`` 投递到**调用线程**的消息队列，
+所以真正的注册放在跑 ``GetMessageW`` 的那个后台线程里做；在 ``start()`` 之前
+``register()`` 的条目会先记下，等线程起来后在线程内注册。冲突（被别的程序占用）
+只通过 ``on_error`` / 日志报告，不抛异常、不影响其它热键。
 
 用法::
 
     hk = HotkeyManager()
-    hk.register("ctrl+alt+f9", on_start)
+    hk.register("f9", on_toggle)          # 默认 F9 = 开始/停止一条龙
     hk.register("ctrl+alt+f10", on_stop)
-    hk.start()          # 后台线程跑消息循环
+    hk.start()                            # 后台线程注册 + 跑消息循环
     ...
     hk.stop()
-
-注意：热键注册是**进程级独占**的。如果注册失败（返回 0），
-多半是别的程序占用了这个组合，换一个即可。
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import ctypes
 import ctypes.wintypes as wt
 import logging
 import threading
-from typing import Callable
+from typing import Any, Callable, Optional
 
 log = logging.getLogger(__name__)
 
@@ -35,19 +36,23 @@ MOD_NOREPEAT = 0x4000
 
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
+WM_APP_REGISTER = 0x8001
 
-user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
-user32.RegisterHotKey.restype = wt.BOOL
-user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
-user32.UnregisterHotKey.restype = wt.BOOL
-user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
-user32.GetMessageW.restype = ctypes.c_int
-user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
-user32.TranslateMessage.restype = wt.BOOL
-user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
-user32.DispatchMessageW.restype = ctypes.c_long
-user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
-user32.PostThreadMessageW.restype = wt.BOOL
+try:
+    user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+    user32.RegisterHotKey.restype = wt.BOOL
+    user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wt.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+    user32.GetMessageW.restype = ctypes.c_int
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+    user32.TranslateMessage.restype = wt.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+    user32.DispatchMessageW.restype = ctypes.c_long
+    user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.PostThreadMessageW.restype = wt.BOOL
+except Exception:  # pragma: no cover - 非 Windows 环境
+    pass
 
 _MODS = {"alt": MOD_ALT, "ctrl": MOD_CONTROL, "control": MOD_CONTROL,
          "shift": MOD_SHIFT, "win": MOD_WIN}
@@ -67,8 +72,8 @@ _KEYS = {
 
 
 def parse_hotkey(spec: str) -> tuple[int, int]:
-    """'ctrl+alt+f9' -> (mods, vk)。认不出来抛 ValueError。"""
-    parts = [p.strip().lower() for p in spec.replace(" ", "").split("+") if p.strip()]
+    """'ctrl+alt+f9' / 'f9' -> (mods, vk)。认不出来抛 ValueError。"""
+    parts = [p.strip().lower() for p in str(spec or "").replace(" ", "").split("+") if p.strip()]
     if not parts:
         raise ValueError(f"空的热键表达式: {spec!r}")
     mods = 0
@@ -86,13 +91,19 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
 
 
 class HotkeyManager:
-    def __init__(self, on_error: Callable[[str], None] | None = None):
-        self._reg: dict[int, tuple[str, Callable[[], None]]] = {}
+    def __init__(self, on_error: Optional[Callable[[str], None]] = None, *,
+                 api: Any = None):
+        self._api = api or user32
+        self._kernel = kernel32
+        self._lock = threading.RLock()
+        self._desired: dict[int, tuple[int, int, str, Callable[[], None]]] = {}
+        self._os_registered: set[int] = set()
         self._next_id = 1
-        self._thread: threading.Thread | None = None
-        self._thread_id: int | None = None
+        self._thread: Optional[threading.Thread] = None
+        self._thread_id: Optional[int] = None
         self._ready = threading.Event()
         self._running = False
+        self.conflicts: list[str] = []
         self.on_error = on_error or (lambda msg: log.warning("%s", msg))
 
     # ── 注册 ────────────────────────────────────────────────────────────
@@ -102,62 +113,137 @@ class HotkeyManager:
         except ValueError as e:
             self.on_error(str(e))
             return False
-        hid = self._next_id
-        self._next_id += 1
-        if not user32.RegisterHotKey(None, hid, mods | MOD_NOREPEAT, vk):
-            err = ctypes.get_last_error()
-            self.on_error(f"注册热键 {spec} 失败（错误码 {err}，可能被别的程序占用）")
-            return False
-        self._reg[hid] = (spec, callback)
-        log.info("已注册热键: %s (id=%d)", spec, hid)
+        with self._lock:
+            for hid, (m, v, sp, _cb) in list(self._desired.items()):
+                if m == mods and v == vk:
+                    self._desired[hid] = (mods, vk, str(spec), callback)
+                    return True
+            hid = self._next_id
+            self._next_id += 1
+            self._desired[hid] = (mods, vk, str(spec), callback)
+            running = self._running and self._thread_id is not None
+        if running:
+            try:
+                self._api.PostThreadMessageW(int(self._thread_id), WM_APP_REGISTER, hid, 0)
+            except Exception as e:  # noqa: BLE001
+                self.on_error(f"热键 {spec} 投递注册消息失败：{e}")
+                return False
         return True
 
+    def _register_pending(self) -> None:
+        """在消息循环线程里注册所有尚未注册的条目（失败只记日志不抛）。"""
+        with self._lock:
+            pending = [(hid, v) for hid, v in self._desired.items() if hid not in self._os_registered]
+        for hid, (mods, vk, spec, _cb) in pending:
+            try:
+                ok = bool(self._api.RegisterHotKey(None, hid, mods | MOD_NOREPEAT, vk))
+                err = ctypes.get_last_error() if not ok else 0
+            except Exception as e:  # noqa: BLE001
+                ok, err = False, repr(e)
+            if ok:
+                with self._lock:
+                    self._os_registered.add(hid)
+                log.info("已注册热键: %s (id=%d)", spec, hid)
+            else:
+                with self._lock:
+                    self._desired.pop(hid, None)
+                    self._os_registered.discard(hid)
+                    if spec not in self.conflicts:
+                        self.conflicts.append(spec)
+                try:
+                    self.on_error(f"注册热键 {spec} 失败（错误码 {err}，可能被别的程序占用）")
+                except Exception:  # noqa: BLE001
+                    pass
+
     def unregister_all(self) -> None:
-        for hid in list(self._reg):
-            user32.UnregisterHotKey(None, hid)
-        self._reg.clear()
+        with self._lock:
+            ids = list(self._os_registered)
+            self._desired.clear()
+            self._os_registered.clear()
+        for hid in ids:
+            try:
+                self._api.UnregisterHotKey(None, hid)
+            except Exception:  # noqa: BLE001
+                pass
 
     # ── 消息循环 ────────────────────────────────────────────────────────
     def start(self) -> None:
         if self._running:
             return
         self._running = True
+        self._ready.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="hotkey-loop")
         self._thread.start()
         self._ready.wait(timeout=2.0)
 
     def _loop(self) -> None:
-        self._thread_id = kernel32.GetCurrentThreadId()
+        try:
+            self._thread_id = int(self._kernel.GetCurrentThreadId())
+        except Exception:  # noqa: BLE001
+            self._thread_id = None
+        self._register_pending()
         self._ready.set()
         msg = wt.MSG()
         while self._running:
-            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            try:
+                ret = int(self._api.GetMessageW(ctypes.byref(msg), None, 0, 0))
+            except Exception:  # noqa: BLE001
+                break
             if ret in (0, -1):
                 break
             if msg.message == WM_HOTKEY:
-                entry = self._reg.get(int(msg.wParam))
+                with self._lock:
+                    entry = self._desired.get(int(msg.wParam))
                 if entry:
-                    spec, cb = entry
+                    spec, cb = entry[2], entry[3]
                     log.debug("热键触发: %s", spec)
                     try:
                         cb()
                     except Exception:  # noqa: BLE001
                         log.exception("热键回调异常 (%s)", spec)
+            elif msg.message == WM_APP_REGISTER:
+                self._register_pending()
             else:
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
+                try:
+                    self._api.TranslateMessage(ctypes.byref(msg))
+                    self._api.DispatchMessageW(ctypes.byref(msg))
+                except Exception:  # noqa: BLE001
+                    pass
+        # 线程退出前注销自己注册的热键
+        with self._lock:
+            ids = list(self._os_registered)
+            self._os_registered.clear()
+        for hid in ids:
+            try:
+                self._api.UnregisterHotKey(None, hid)
+            except Exception:  # noqa: BLE001
+                pass
 
     def stop(self) -> None:
         self._running = False
-        if self._thread_id:
-            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
-        if self._thread:
+        tid = self._thread_id
+        if tid:
+            try:
+                self._api.PostThreadMessageW(int(tid), WM_QUIT, 0, 0)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._thread is not None:
             self._thread.join(timeout=2.0)
         self.unregister_all()
         self._thread = None
         self._thread_id = None
+        self._ready.clear()
 
     # ── 查询 ────────────────────────────────────────────────────────────
     @property
     def registered(self) -> list[str]:
-        return [spec for spec, _ in self._reg.values()]
+        with self._lock:
+            return [sp for _m, _v, sp, _cb in self._desired.values()]
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": bool(self._running),
+                "registered": [sp for _m, _v, sp, _cb in self._desired.values()],
+                "conflicts": list(self.conflicts),
+            }

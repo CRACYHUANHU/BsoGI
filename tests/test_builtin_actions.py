@@ -874,6 +874,145 @@ res = _hb._cb_collect_check(ctx, None)
 check("读不到收获箱计数：不跳过，正常走 collect",
       res.get("ok") is True and res.get("skip") in (None, False), f"res={res}")
 
+# ════════════════════════════════════════════════════════════════════════
+print()
+print("claim_rewards：13:01 实机邮件页（未读邮件 0 + OCR 抖动）→ 不假失败")
+print("-" * 56)
+_fp_mail_zero = os.path.join(ROOT, "logs", "frames", "scheduler-claim-mail-changed-130112.png")
+if os.path.exists(_fp_mail_zero):
+    import cv2 as _cv2
+    _mail_zero_img = _cv2.imread(_fp_mail_zero)
+
+    class MailJitterZeroCtx(FakeCtx):
+        """13:01 实机邮件页：全部领取点 1 次无反应；OCR 文本只是字形抖动；侧栏 未读邮件 0（真实帧）。"""
+
+        def __init__(self):
+            super().__init__(found={"menu_btn_mail"}, texts=[
+                SimpleNamespace(text="任务", box=(1320, 40, 60, 30), confidence=0.95),
+                SimpleNamespace(text="全部领取", box=(687, 810, 83, 29), confidence=0.99),
+                SimpleNamespace(text="全部删除", box=(455, 806, 79, 35), confidence=0.99),
+                SimpleNamespace(text="《蓝色星原：旅谣》", box=(497, 576, 139, 23), confidence=0.97),
+                SimpleNamespace(text="感在护间的。以下补，。", box=(905, 401, 565, 32), confidence=0.67),
+            ])
+            self.claimed_clicks = 0
+            self.snaps = []
+
+        def snapshot(self, tag="snap"):
+            self.snaps.append(tag)
+            return tag
+
+        def click(self, x, y, button="left", jitter=True):
+            super().click(x, y, button=button, jitter=jitter)
+            if abs(x - 728) <= 50 and abs(y - 820) <= 30:
+                self.claimed_clicks += 1
+
+        def read_text(self, region, **kw):
+            if tuple(region) == (180, 230, 260, 460):
+                return [SimpleNamespace(text="未读邮件", box=(276, 410, 71, 22), confidence=0.99)]
+            items = list(self._texts)
+            if self.claimed_clicks:
+                jitter = {"《蓝色星原：旅谣》": "《蓝星原：旅谣》",
+                          "感在护间的。以下补，。": "感在护间的。以补，。"}
+                items = [SimpleNamespace(text=jitter.get(getattr(t, "text", ""), getattr(t, "text", "")),
+                                         box=t.box, confidence=getattr(t, "confidence", 0.9))
+                         for t in items]
+            return items
+
+        def frame(self, force=False):
+            return SimpleNamespace(image=_mail_zero_img)
+
+        def grab_or_none(self):
+            return SimpleNamespace(image=_mail_zero_img)
+
+    _c = MailJitterZeroCtx()
+    _task = ClaimRewardsTask({})
+    _n = _task._claim_mail(_c)
+    check("13:01 邮件页（未读 0 + OCR 抖动）：点「全部领取」1 次无反应 → 抖动不算文本变化 → 识别未读邮件 0 → 不再点、记确认日志",
+          _n == 0 and _c.claimed_clicks == 1 and _task._unread_zero_seen is True
+          and any("OCR 文本差异只是抖动" in t for _, t in _c.log.lines)
+          and any("[确认] 邮件页侧栏「未读邮件 0」" in t for _, t in _c.log.lines),
+          f"n={_n} clicks={_c.claimed_clicks} logs={[t for _, t in _c.log.lines][-5:]}")
+
+    _c = MailJitterZeroCtx()
+    _res = ClaimRewardsTask({}).run(_c)
+    check("13:01 邮件页：未读邮件 0 → claim_rewards Flow DONE（统计 邮件=无未读邮件），不再 defer",
+          _res.verb.value == "done" and "没有可领取的邮件" in _res.message
+          and _res.stats.get("邮件") == "无未读邮件" and _c.claimed_clicks == 1,
+          f"{_res.verb} {_res.message} stats={_res.stats} clicks={_c.claimed_clicks}")
+else:
+    print("  skip  130112 邮件帧不存在")
+
+# ════════════════════════════════════════════════════════════════════════
+print()
+print("home_base：130247 订单看板页 / 130158 详情弹窗 → _goto_hub 按 ESC 回菜单 → 点家园中枢 → 中枢")
+print("-" * 56)
+
+
+class BoardToHubCtx(FakeCtx):
+    """订单看板/详情弹窗/ESC 菜单/家园中枢 状态机（按 OCR 文字命中，不靠模板）。"""
+
+    def __init__(self, page="board"):
+        super().__init__()
+        self.page = page
+        self.key_list = []
+        self.input = SimpleNamespace(key_press=self._key, click=lambda *a, **k: None,
+                                     type_text=lambda t: None)
+
+    def _key(self, vk, hold=0.03):
+        self.key_list.append(int(vk))
+        if vk == 27 and self.page == "detail":
+            self.page = "board"
+        elif vk == 27 and self.page == "board":
+            self.page = "menu"
+
+    def read_text(self, region, **kw):
+        rx, ry, rw, rh = [int(v) for v in region]
+        min_conf = float(kw.get("min_conf", 0.4))
+        if self.page == "board":
+            items = [SimpleNamespace(text="订单看板", box=(38, 18, 166, 57), confidence=0.98),
+                     SimpleNamespace(text="订单上限：4/15", box=(1155, 92, 164, 30), confidence=0.99),
+                     SimpleNamespace(text="材料不足", box=(753, 571, 89, 29), confidence=0.99),
+                     SimpleNamespace(text="总刷新次数：6", box=(1707, 1000, 126, 35), confidence=0.98)]
+        elif self.page == "detail":
+            items = [SimpleNamespace(text="公正之仪摆件", box=(818, 358, 178, 44), confidence=0.99),
+                     SimpleNamespace(text="手工制作的工艺品", box=(825, 420, 152, 30), confidence=0.99)]
+        elif self.page == "menu":
+            items = [SimpleNamespace(text="成就", box=(1686, 988, 86, 29), confidence=0.99),
+                     SimpleNamespace(text="背包", box=(1107, 988, 83, 29), confidence=0.99),
+                     SimpleNamespace(text="家园中枢", box=(510, 985, 134, 30), confidence=0.95),
+                     SimpleNamespace(text="星源之庭", box=(1468, 983, 135, 37), confidence=0.99)]
+        elif self.page == "hub":
+            items = [SimpleNamespace(text="家园中枢", box=(121, 44, 140, 36), confidence=0.96)]
+        else:
+            items = []
+        out = []
+        for it in items:
+            x, y, w, h = it.box
+            cx, cy = x + w // 2, y + h // 2
+            if rx <= cx <= rx + rw and ry <= cy <= ry + rh and it.confidence >= min_conf:
+                out.append(it)
+        return out
+
+    def click(self, x, y, button="left", jitter=True):
+        self.clicked.append((int(x), int(y)))
+        if self.page == "menu" and abs(x - 577) <= 40 and abs(y - 1000) <= 25:
+            self.page = "hub"
+
+
+_hb2 = HomeBaseTask({"page_timeout": 3.0, "poll_interval": 0.05})
+_c = BoardToHubCtx("board")
+ok = _hb2._goto_hub(_c)
+check("130247 订单看板页：_goto_hub 按 ESC 回 ESC 菜单 → OCR 点「家园中枢」(577,1000) → 回到中枢（不再干等 49s）",
+      ok is True and _c.page == "hub" and _c.key_list == [27]
+      and (577, 1000) in _c.clicked,
+      f"ok={ok} page={_c.page} keys={_c.key_list} clicks={_c.clicked}")
+_c = BoardToHubCtx("detail")
+ok = _hb2._goto_hub(_c)
+check("130158 详情弹窗：_goto_hub ESC 关详情回订单看板 → 再 ESC 回菜单 → 点家园中枢 → 回到中枢",
+      ok is True and _c.page == "hub" and _c.key_list == [27, 27]
+      and (577, 1000) in _c.clicked,
+      f"ok={ok} page={_c.page} keys={_c.key_list} clicks={_c.clicked}")
+
 set_actions(None)
 
 print("-" * 56)

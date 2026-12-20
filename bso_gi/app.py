@@ -29,6 +29,8 @@ from .win32.window import (
     GameProfile,
     WindowInfo,
     find_game_window,
+    list_candidate_windows,
+    pick_window_by_title,
     window_from_hwnd,
 )
 
@@ -128,6 +130,7 @@ class App:
             try:
                 self.config = AppConfig.load()
                 self.window = self.locate()
+                self._remember_window(self.window)
                 self._log_coordinate_env(self.window)
                 # capture / 帧缓冲 / input 的创建抽到 _create_binding（窗口切换重绑也用它）
                 self.capture, self.frames, self.input = self._create_binding(self.window)
@@ -249,9 +252,48 @@ class App:
         self._last_choice_sig = signature
         log.info("%s", message)
 
+    def _remember_window(self, window: Optional[WindowInfo]) -> None:
+        """记住上次成功的窗口句柄（app.yaml window.hwnd）；失败只记 debug，不影响流程。"""
+        if window is None or getattr(self, "dry_run", False):
+            return
+        try:
+            if not getattr(self.config.window, "remember_last", True):
+                return
+            from .config import atomic_write_yaml, read_yaml
+            from .paths import CONFIG_DIR
+            path = os.path.join(CONFIG_DIR, "app.yaml")
+            data = read_yaml(path, default=None)
+            if not isinstance(data, dict):
+                return
+            win = data.setdefault("window", {})
+            if not isinstance(win, dict):
+                return
+            if int(win.get("hwnd", 0) or 0) == int(window.hwnd):
+                return
+            win["hwnd"] = int(window.hwnd)
+            atomic_write_yaml(path, data)
+            log.info("窗口选择：已记住 window.hwnd=0x%X → configs/app.yaml", int(window.hwnd))
+        except Exception:  # noqa: BLE001
+            log.debug("记住窗口句柄失败", exc_info=True)
+
     def _resolve_target_window(self) -> Optional[WindowInfo]:
         """选目标窗口：优先 configs/app.yaml 的 window.hwnd（有效且是游戏窗口），失效回退自动查找。"""
         prof = self._profile()
+        title_match = str(getattr(self.config.window, "title_match", "") or "").strip()
+        if title_match:
+            try:
+                cands = list_candidate_windows(prof)
+            except Exception:  # noqa: BLE001
+                cands = []
+            picked = pick_window_by_title(cands, title_match)
+            if picked is not None:
+                self._log_choice(
+                    f"窗口选择：按标题匹配「{title_match}」→ {picked.describe()}",
+                    ("title", title_match, int(picked.hwnd)))
+                return picked
+            self._log_choice(
+                f"窗口选择：没有标题含「{title_match}」的游戏窗口（候选 {len(cands)} 个），回退其它规则",
+                ("title-miss", title_match, int(getattr(getattr(self, "window", None), "hwnd", 0) or 0)))
         saved = 0
         try:
             saved = int(getattr(self.config.window, "hwnd", 0) or 0)
@@ -321,6 +363,7 @@ class App:
             old_capture, old_frames, old_input = self.capture, self.frames, self.input
             self.capture, self.frames, self.input, self.window = capture, frames, input_, target
             self._stop_binding(old_capture, old_frames, old_input)
+            self._remember_window(target)
             self._log_coordinate_env(target)
             self._update_contexts()
             log.info("窗口切换%s：0x%X → 0x%X，已重建 capture / 帧缓冲 / input（%s）",
@@ -470,6 +513,8 @@ class App:
                 self.hotkeys.register(cfg.pause, handlers["pause"])
             if handlers.get("screenshot") is not None:
                 self.hotkeys.register(cfg.screenshot, handlers["screenshot"])
+            if handlers.get("continue_route") is not None and getattr(cfg, "continue_route", ""):
+                self.hotkeys.register(cfg.continue_route, handlers["continue_route"])
             self.hotkeys.start()
             log.info("热键已注册: %s", ", ".join(self.hotkeys.registered) or "（无）")
         except Exception as e:  # noqa: BLE001

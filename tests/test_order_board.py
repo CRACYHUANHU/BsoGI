@@ -227,6 +227,117 @@ def main() -> int:
     check("process_orders：点材料图标后弹提示框 → 按 OCR 点「知道了」(990,615) 关闭（不 ESC），回到看板继续",
           _msg is not None and (990, 615) in c.clicks and c.presses == []
           and "没出现跳转链接" in _t._details.get("订单1", ""))
+    # ⑤ 13:01 实机回归（130158 详情帧）：全屏 OCR 漏读「家园-工作室」→ 分块区域 OCR 读到 → 点链接进工作室
+    _fp_detail = os.path.join(ROOT, "logs", "frames",
+                              "scheduler-flow-fail-order_board-process_orders-130158.png")
+    if os.path.exists(_fp_detail):
+        from devtools.frame_scan import ocr_items as _scan_items
+        _full_items = _scan_items(_fp_detail, None, 0.3)
+        _tile_items = {}
+        for _reg in OrderBoardTask.DETAIL_SCAN_REGIONS:
+            _tile_items[tuple(_reg)] = _scan_items(_fp_detail, _reg, 0.3)
+        _link_hits = []
+        for _reg, _its in _tile_items.items():
+            _link_hits += [it for it in _its if "工作室" in it.text or ("家园" in it.text and "-" in it.text)]
+        check("130158 详情帧：全屏 OCR 没有「家园-工作室」，分块区域 OCR 读到「家园-工作室」",
+              not any(("家园" in it.text and "-" in it.text) or "工作室" in it.text for it in _full_items)
+              and bool(_link_hits))
+
+        _full_conv = [SimpleNamespace(text=it.text, box=it.box, confidence=it.confidence)
+                      for it in _full_items]
+        _tile_conv = {reg: [SimpleNamespace(text=it.text, box=it.box, confidence=it.confidence)
+                            for it in its] for reg, its in _tile_items.items()}
+        _link_item = _link_hits[0]
+
+        class _RealDetailCtx(_Ctx):
+            def __init__(self):
+                super().__init__("board")
+                self.state = "board"
+                self.tile_items = _tile_conv
+                self.real_detail = True
+
+            def click(self, x, y, button="left", jitter=True):
+                self.clicks.append((int(x), int(y)))
+                if self.state == "board" and abs(x - 797) <= 25 and abs(y - 466) <= 25:
+                    self.state = "detail"
+                elif self.state == "detail" and abs(x - 893) <= 40 and abs(y - 588) <= 35:
+                    self.state = "workshop"
+
+            def _key(self, vk, hold=0.03):
+                self.presses.append(int(vk))
+                if vk == 27 and self.state == "workshop":
+                    self.state = "board"
+
+            def _items(self):
+                if self.state == "board":
+                    return [_Text("订单看板", (38, 18, 166, 57)),
+                            _Text("订单上限：4/15", (1155, 92, 164, 30)),
+                            _Text("材料不足", (753, 571, 89, 29)),
+                            _Text("0/60", (763, 486, 57, 27)),
+                            _Text("总刷新次数：6", (1707, 1000, 126, 35))]
+                if self.state == "detail":
+                    return list(_full_conv)
+                if self.state == "workshop":
+                    return [_Text("开始生产", (1525, 885, 105, 36)),
+                            _Text("工作室", (97, 170, 99, 36))]
+                return []
+
+            def read_text(self, region, min_conf=0.4):
+                r = tuple(int(v) for v in region)
+                if r == (0, 0, 1920, 1080) and self.state == "detail":
+                    return [it for it in _full_conv if it.confidence >= min_conf]
+                if self.state == "detail" and r in self.tile_items:
+                    return [it for it in self.tile_items[r] if it.confidence >= min_conf]
+                return super().read_text(region, min_conf)
+
+        _c = _RealDetailCtx()
+        _msg = _t._process_orders(_c)
+        _lb = _link_item.box
+        _lcx, _lcy = _lb[0] + _lb[2] // 2, _lb[1] + _lb[3] // 2
+        check("130158 实机：点材料图标 → 详情弹窗全屏 OCR 漏链接 → 区域 OCR 找到「家园-工作室」→ 点链接 → 工作室 → 回看板",
+              _msg is not None and "跳转 1 张" in _msg and _c.state == "board"
+              and (797, 466) in _c.clicks and (_lcx, _lcy) in _c.clicks
+              and _c.presses == [27]
+              and any("分块区域 OCR" in t and "家园-工作室" in t for _, t in _c.log.lines)
+              and "生产页" in _t._details.get("订单1", ""))
+
+    # ⑥ 点材料图标后弹详情页但没有「家园-」链接 → 详情页按 ESC 一次回订单看板后继续（不判失败、不 ESC 关看板）
+    class _DetailNoLinkCtx(_Ctx):
+        def __init__(self):
+            super().__init__("board")
+            self.state = "board"
+
+        def click(self, x, y, button="left", jitter=True):
+            self.clicks.append((int(x), int(y)))
+            if self.state == "board" and abs(x - 797) <= 25 and abs(y - 466) <= 25:
+                self.state = "detail_nolink"
+
+        def _key(self, vk, hold=0.03):
+            self.presses.append(int(vk))
+            if vk == 27 and self.state == "detail_nolink":
+                self.state = "board"
+
+        def _items(self):
+            if self.state == "board":
+                return [_Text("订单看板", (38, 18, 166, 57)),
+                        _Text("订单上限：4/15", (1155, 92, 164, 30)),
+                        _Text("材料不足", (753, 571, 89, 29)),
+                        _Text("0/60", (763, 486, 57, 27)),
+                        _Text("总刷新次数：6", (1707, 1000, 126, 35))]
+            if self.state == "detail_nolink":
+                return [_Text("公正之仪摆件", (818, 358, 178, 44)),
+                        _Text("手工制作的工艺品", (825, 420, 152, 30)),
+                        _Text("称量些小东西，", (827, 508, 109, 23))]
+            return []
+
+    _c = _DetailNoLinkCtx()
+    _msg = _t._process_orders(_c)
+    check("无跳转链接的详情页：按 ESC 1 次关掉回订单看板继续（不判失败、不把看板关成菜单）",
+          _msg is not None and "跳转 1 张" in _msg and _c.state == "board"
+          and _c.presses == [27]
+          and any("详情/提示页已关闭 → 回到订单看板" in t for _, t in _c.log.lines)
+          and "已回订单看板" in _t._details.get("订单1", ""))
+
     set_actions(None)
 
     print("--------------------------------------------------------------")

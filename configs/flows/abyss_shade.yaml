@@ -1,0 +1,110 @@
+name: abyss_shade
+description: 往厄残影（beta）：委托→往厄残影→挑战
+done_message: 往厄残影入口完成（beta）
+defer_seconds: 600
+beta: true
+defaults:
+  timeout: 18
+  poll_interval: 0.5
+  retry: 1
+steps:
+- id: open_menu
+  recognize:
+    type: always
+  skip_if: &id001
+    type: ocr_text
+    keywords:
+    - 任务
+    - 成就
+    - 背包
+    - 邮件
+    - 好友
+    - 设置
+    region:
+    - 0
+    - 80
+    - 520
+    - 920
+    min_conf: 0.35
+  skip_to: open_commission
+  action:
+    type: key
+    name: escape
+  expect: *id001
+  timeout: 10
+  retry: 0
+- id: open_commission
+  recognize:
+    type: ocr_text
+    keywords:
+    - 委托
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 往厄残影
+    - 危机讨伐
+    - 委托
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: open_abyss
+  recognize:
+    type: ocr_text
+    keywords:
+    - 往厄残影
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 往厄残影
+    - 挑战
+    - 次数
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: enter_challenge
+  recognize:
+    type: ocr_text
+    keywords:
+    - 挑战
+    - 前往
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 开始挑战
+    - 确认
+    - 挑战
+    min_conf: 0.3
+  timeout: 18
+  retry: 1
+  optional: false
+- id: start_challenge
+  recognize:
+    type: ocr_text
+    keywords:
+    - 开始挑战
+    - 确认
+    min_conf: 0.3
+  action:
+    type: click
+  expect:
+    type: ocr_text
+    keywords:
+    - 战斗
+    - 挑战
+    - 退出
+    - 自动战斗
+    min_conf: 0.3
+  timeout: 12
+  retry: 1
+  optional: true

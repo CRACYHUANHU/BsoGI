@@ -282,6 +282,17 @@ def list_candidate_windows(profile: GameProfile = AZUR_PROMILIA) -> list[WindowI
     return out
 
 
+def pick_window_by_title(cands: Iterable[WindowInfo], title_match: str) -> Optional[WindowInfo]:
+    """在候选里按标题子串挑一个（忽略大小写，空串返回 None）。"""
+    needle = str(title_match or "").strip().lower()
+    if not needle:
+        return None
+    for w in cands:
+        if needle in str(getattr(w, "title", "") or "").lower():
+            return w
+    return None
+
+
 def _selection_signature(chosen: WindowInfo, cands: list[WindowInfo]) -> tuple:
     return (
         int(chosen.hwnd), int(chosen.pid), chosen.reason,

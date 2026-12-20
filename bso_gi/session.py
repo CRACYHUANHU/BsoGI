@@ -289,6 +289,96 @@ class SessionStore:
             lines.append(f"{task:<24} {d['runs']:>4} {d['total_s']:>7.1f}s {d['avg_s']:>6.1f}s  {verbs}")
         return "\n".join(lines)
 
+    def export_csv(self, out_path: Optional[str] = None) -> str:
+        return export_sessions("csv", out_path=out_path, path=self.path)
+
+    def export_json(self, out_path: Optional[str] = None) -> str:
+        return export_sessions("json", out_path=out_path, path=self.path)
+
+
+EXPORT_FIELDS = ("run_id", "task", "source", "result", "started_at", "ended_at",
+                 "seconds", "message", "reason")
+
+
+def _fmt_ts(value: Any) -> str:
+    try:
+        ts = float(value or 0)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def read_all_records(path: Optional[str] = None) -> list[dict[str, Any]]:
+    """读 logs/session.jsonl 全部运行记录（坏行跳过）；旧记录缺字段给默认值。"""
+    src = path or os.path.join(LOG_DIR, "session.jsonl")
+    out: list[dict[str, Any]] = []
+    if not os.path.exists(src):
+        return out
+    try:
+        with open(src, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(d, dict):
+                    out.append(d)
+    except OSError:
+        return out
+    return out
+
+
+def export_sessions(fmt: str = "csv", out_path: Optional[str] = None,
+                    path: Optional[str] = None) -> str:
+    """把运行记录导出成 CSV 或 JSON；返回输出文件路径（默认 logs/exports/sessions-<时间>.<fmt>）。"""
+    import csv
+
+    fmt = str(fmt or "csv").lower()
+    if fmt not in ("csv", "json"):
+        raise ValueError("导出格式只支持 csv / json")
+    rows: list[dict[str, Any]] = []
+    for d in read_all_records(path):
+        at = d.get("at")
+        started = d.get("started_at") or at
+        ended = d.get("ended_at") or (float(at) + float(d.get("seconds") or 0)
+                                      if isinstance(at, (int, float)) else 0)
+        item = {
+            "run_id": str(d.get("run_id") or ""),
+            "task": str(d.get("task") or ""),
+            "source": str(d.get("source") or ""),
+            "result": str(d.get("verb") or ""),
+            "started_at": _fmt_ts(started),
+            "ended_at": _fmt_ts(ended),
+            "seconds": round(float(d.get("seconds") or 0), 2),
+            "message": str(d.get("message") or ""),
+            "reason": str(d.get("reason") or ""),
+        }
+        if not item["run_id"] and isinstance(at, (int, float)):
+            item["started_at"] = _fmt_ts(at)
+        rows.append(item)
+    if out_path is None:
+        out_dir = os.path.join(LOG_DIR, "exports")
+        os.makedirs(out_dir, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_path = os.path.join(out_dir, f"sessions-{stamp}.{fmt}")
+    else:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    if fmt == "json":
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False, indent=2)
+    else:
+        with open(out_path, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(EXPORT_FIELDS))
+            w.writeheader()
+            for r in rows:
+                w.writerow(r)
+    return out_path
+
 
 def _main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI：``python -m bso_gi.session --stats``（今天的运行统计）。"""
@@ -299,8 +389,13 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--date", help="统计指定日期 YYYY-MM-DD（配合 --stats）")
     ap.add_argument("--json", action="store_true", help="统计以 JSON 输出")
     ap.add_argument("--path", help="session.jsonl 路径（默认 logs/session.jsonl）")
+    ap.add_argument("--export", choices=("csv", "json"), help="把全部运行记录导出成 csv / json")
+    ap.add_argument("--out", help="导出文件路径（配合 --export；默认 logs/exports/）")
     args = ap.parse_args(list(argv) if argv is not None else None)
     store = SessionStore(path=args.path)
+    if args.export:
+        print(export_sessions(args.export, out_path=args.out, path=args.path))
+        return 0
     if args.stats or args.date:
         stats = store.stats_today(args.date)
         if args.json:

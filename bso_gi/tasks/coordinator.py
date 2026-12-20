@@ -44,11 +44,24 @@ log = logging.getLogger(__name__)
 #: 不需要游戏窗口 / App 运行环境就能跑的任务（按名字兜底；任务类也可写 ``needs_window = False``）。
 #: ``open_game`` 就是用来拉起游戏 / 等窗口的——没窗口时不能先要求 App，否则一条龙第一步就死。
 _WINDOWLESS_TASK_NAMES = ("open_game",)
+#: 这些任务要处理「游戏还没就绪」的画面（更新弹窗 / 重启提示），不先等就绪
+_READY_GATE_EXEMPT = ("game_update",)
 
 #: screen_state 里算「还没进游戏」的状态（标题 / 加载 / 未知）；其它（main_hud、home_*、menu、mail…）算就绪
 _GAME_UNREADY_STATES = ("title", "loading", "unknown")
 #: 标题画面「开始旅程」OCR 关键词（与 launcher 保持一致）
 _START_JOURNEY_TEXTS = ("开始旅程", "始旅程", "開始旅程")
+
+
+def _route_continue() -> bool:
+    """热键回调：通知大世界路线执行器从闪光暂停点继续。"""
+    try:
+        from .routes import request_route_continue
+
+        return request_route_continue()
+    except Exception:  # noqa: BLE001
+        log.warning("发送「继续路线」指令失败", exc_info=True)
+        return False
 
 
 # ── 默认依赖（测试可注入）────────────────────────────────────────────────────
@@ -115,6 +128,7 @@ class TaskCoordinator:
         game_ready_detector: Optional[Callable[[Any], Any]] = None,
         game_ready_click_title: bool = True,
         game_ready_defer_seconds: float = 120.0,
+        recovery_policy: Any = None,
     ):
         self._app_factory = app_factory or _default_app_factory
         self._task_factory = task_factory or _default_task_factory
@@ -129,6 +143,9 @@ class TaskCoordinator:
         self.game_ready_defer_seconds = max(1.0, float(game_ready_defer_seconds))
         #: 通知中心（Notifier）；None = 进程级默认（bso_gi.notify.get_notifier()）
         self._notifier = notifier
+        #: 恢复策略（bso_gi.recovery.RecoveryPolicy）；None = 读 configs/app.yaml 的 recovery 段
+        self._recovery_policy = recovery_policy
+        self._recovery_ctx = None
         self._listeners: list[Callable[[SchedulerEvent], None]] = []
         if on_event is not None:
             self._listeners.append(on_event)
@@ -540,6 +557,7 @@ class TaskCoordinator:
             "pause": self.toggle_pause,
             "screenshot": (lambda: app.snapshot("hotkey"))
             if hasattr(app, "snapshot") else (lambda: None),
+            "continue_route": _route_continue,
         }
 
     def _ensure_app(self) -> Any:
@@ -706,6 +724,84 @@ class TaskCoordinator:
             return True
         return False
 
+    def _try_confirm_resource_update(self, ctx: Any, frame: Any) -> bool:
+        """游戏资源更新提示框（需要更新xxx的游戏资源 / 退出 / 确定）：点「确定」让它更新。"""
+        ocr = getattr(ctx, "ocr", None)
+        items: list[Any] = []
+        try:
+            if frame is not None and ocr is not None and getattr(ocr, "available", True):
+                items = list(ocr.read(frame, None, min_conf=0.5) or [])
+        except Exception:  # noqa: BLE001
+            items = []
+        upd_keys = ("需要更新", "游戏资源", "资源更新", "更新资源", "下载资源")
+        upd_box = None
+        for it in items:
+            if any(k in str(getattr(it, "text", "") or "") for k in upd_keys):
+                upd_box = getattr(it, "box", None)
+                break
+        if upd_box is None:
+            return False
+        if time.time() - float(getattr(self, "_last_update_click", 0.0) or 0.0) < 15.0:
+            return False
+
+        def _center(it: Any) -> tuple[int, int] | None:
+            center = getattr(it, "center", None)
+            box = getattr(it, "box", None)
+            try:
+                if center is not None:
+                    return int(center[0]), int(center[1])
+                if box is not None and len(box) >= 4:
+                    return int(box[0] + box[2] // 2), int(box[1] + box[3] // 2)
+            except (TypeError, ValueError, IndexError):
+                pass
+            return None
+
+        cx = cy = None
+        for it in items:
+            text = str(getattr(it, "text", "") or "")
+            if any(k in text for k in ("确定", "確認", "确认")):
+                c = _center(it)
+                if c is not None:
+                    cx, cy = c
+                    break
+        if cx is None:
+            # 全屏 OCR 读不出「确定」按钮（✓ 图标挡着）→ 把弹窗区域放大再读一次
+            img = getattr(frame, "image", None)
+            try:
+                import cv2
+                from ...capture.frame import Frame
+                h, w = int(img.shape[0]), int(img.shape[1])
+                x0 = max(0, int(upd_box[0]) - 350)
+                x1 = min(w, int(upd_box[0]) + int(upd_box[2]) + 350)
+                y0 = max(0, int(upd_box[1]) - 130)
+                y1 = min(h, int(upd_box[1]) + 200)
+                big = cv2.resize(img[y0:y1, x0:x1], None, fx=2.0, fy=2.0,
+                                 interpolation=cv2.INTER_CUBIC)
+                for it in ocr.read(Frame(image=big), None, min_conf=0.4) or []:
+                    text = str(getattr(it, "text", "") or "")
+                    box = getattr(it, "box", None)
+                    if "定" not in text or box is None or len(box) < 4:
+                        continue
+                    cx = int(x0 + (box[0] + box[2] / 2) / 2.0)
+                    cy = int(y0 + (box[1] + box[3] / 2) / 2.0)
+                    break
+            except Exception:  # noqa: BLE001
+                cx = None
+        if cx is None:
+            return False
+        try:
+            ctx.click(cx, cy)
+            self._last_update_click = time.time()
+            msg = f"[更新] 标题画面提示需要更新游戏资源 → 点「确定」({cx},{cy})，等更新完成"
+            try:
+                ctx.log.action(msg)
+            except Exception:  # noqa: BLE001
+                pass
+            log.info(msg)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     def _wait_game_ready(self, ctx: Any, cancel_event: Any, task_name: str) -> tuple[bool, str]:
         """轮询等游戏进入就绪画面；返回 (ready, last_state)。
 
@@ -739,6 +835,12 @@ class TaskCoordinator:
                     self._try_click_start_journey(ctx, frame)
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                if self._try_confirm_resource_update(ctx, frame):
+                    deadline = max(deadline, time.time() + 1800.0)
+                    start = time.time()
+            except Exception:  # noqa: BLE001
+                pass
             now = time.time()
             remaining = deadline - now
             if remaining <= 0:
@@ -891,6 +993,7 @@ class TaskCoordinator:
         # App 运行环境延迟到「第一个需要窗口的任务」再建：
         # 一条龙第一步是 open_game（拉起游戏/等窗口），它本来就不需要 App。
         app = None
+        recovery_watcher = None
 
         def _app_unavailable(err: Exception, task_name: str) -> None:
             msg = str(err) or type(err).__name__
@@ -909,6 +1012,7 @@ class TaskCoordinator:
                     "error", task_name, f"运行环境不可用: {msg}", source=source))
 
         results: list[tuple[Task, TaskResult]] = []
+        attempts: dict[str, int] = {}
         stopped_early = False
         job_started = time.time()
         total = len(job.tasks)
@@ -946,6 +1050,10 @@ class TaskCoordinator:
                         task.next_run = time.time() + self.resident_retry_delay
                     _app_unavailable(e, task.name)
                     break
+            if job.kind == "pipeline" and recovery_watcher is None:
+                recovery_watcher = self._make_recovery_watcher()
+                if recovery_watcher is not None:
+                    recovery_watcher.start()
             try:
                 if needs_app:
                     ctx = app.new_context(run_id=run_id)
@@ -966,7 +1074,7 @@ class TaskCoordinator:
             except Exception:  # noqa: BLE001
                 pass
             not_ready = False
-            if needs_app:
+            if needs_app and task.name not in _READY_GATE_EXEMPT:
                 ready, ready_state = self._wait_game_ready(ctx, job_cancel, task.name)
                 if not ready:
                     if job_cancel.is_set() or self._shutdown:
@@ -1029,14 +1137,56 @@ class TaskCoordinator:
                 break
             if job.kind in ("pipeline", "once") and job_cancel.is_set():
                 break
-            if job.stop_on_failure and job.kind in ("pipeline", "once") \
-                    and result.verb is not Verb.DONE:
-                # on_failure=stop：第一个非 done 就停（失败 / defer / retry / skip 都算）
-                stopped_early = True
-                break
+            if job.kind in ("pipeline", "once") and result.verb is not Verb.DONE:
+                from ..failure_policy import decide_failure, policy_for_task
+                pol = policy_for_task(task.name, getattr(self, "config_dir", None))
+                n = attempts.get(task.name, 0) + 1
+                attempts[task.name] = n
+                decision = decide_failure(pol, n, stop_on_failure=job.stop_on_failure)
+                if decision == "retry":
+                    log.info("失败策略：任务 %s 第 %d 次失败（%s）→ 重试（%d/%d，间隔 %.1fs）",
+                             task.name, n, result.reason or result.message or result.verb.value,
+                             n, pol.retries, pol.retry_delay)
+                    self._emit(SchedulerEvent(
+                        "retry", task.name,
+                        f"任务失败，重试第 {n}/{pol.retries} 次", source=source,
+                        stats={"attempt": n, "max_retries": pol.retries}))
+                    if results and results[-1][0] is task:
+                        results.pop()
+                    with self._cond:
+                        if job.kind in ("pipeline", "once") and self._progress.get("done"):
+                            self._progress["done"].pop()
+                        self._bump_locked()
+                    if pol.retry_delay > 0:
+                        job_cancel.wait(min(float(pol.retry_delay), 300.0))
+                    if job_cancel.is_set() or self._shutdown:
+                        break
+                    # 下一轮 for 会按 idx+1 取到插入的重试项
+                    job.tasks.insert(idx + 1, task)
+                    continue
+                if decision == "skip":
+                    log.warning("失败策略：任务 %s → 跳过（%s）", task.name,
+                                result.reason or result.message or result.verb.value)
+                    self._emit(SchedulerEvent("skip", task.name, "失败策略 skip：继续后续任务",
+                                              source=source))
+                    continue
+                if job.stop_on_failure or decision == "stop":
+                    stopped_early = True
+                    break
 
+        if recovery_watcher is not None:
+            try:
+                recovery_watcher.stop(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
         if job.kind in ("pipeline", "once"):
             summary = "；".join(f"{t.name}:{r.verb.value}" for t, r in results) or "（未执行）"
+            from ..failure_policy import aggregate_failures, failure_entries
+            failures = failure_entries(results)
+            agg = aggregate_failures(results, log_dir=getattr(self, "log_dir", None))
+            if agg:
+                summary = f"{summary}｜{agg}"
+                log.warning("一条龙%s", agg)
             self._emit(SchedulerEvent(
                 "pipeline_finish", "", summary,
                 stats={"results": [{"task": t.name, "verb": r.verb.value,
@@ -1046,9 +1196,116 @@ class TaskCoordinator:
                        "stopped_early": bool(stopped_early),
                        "after_action": job.after_action,
                        "completed": len(results),
-                       "total": total},
+                       "total": total,
+                       "failures": failures},
                 source=source, started_at=job_started, ended_at=time.time()))
             self._apply_after_action(job.after_action)
+
+    # ── 掉线 / 卡死恢复（bso_gi.recovery.RecoveryWatcher）──────────────────
+    def _make_recovery_watcher(self):
+        """给一条龙建一个恢复看门狗（窗口消失重新拉起 / 画面长时间不动按一次 ESC）。"""
+        try:
+            from ..recovery import RecoveryWatcher, load_recovery_policy
+            pol = self._recovery_policy or load_recovery_policy(getattr(self, 'config_dir', None))
+            if not pol.enabled:
+                return None
+
+            def _app():
+                with self._cond:
+                    return self._app
+
+            def _window_alive():
+                app = _app()
+                if app is None:
+                    return True
+                return bool(app.window_alive()) if hasattr(app, 'window_alive') else True
+
+            def _relaunch():
+                return self._recovery_relaunch_open_game()
+
+            def _frame():
+                app = _app()
+                if app is None:
+                    return None
+                ctx = getattr(self, '_recovery_ctx', None)
+                if ctx is None or getattr(ctx, '_recovery_app', None) is not app:
+                    ctx = app.new_context(run_id='recovery')
+                    try:
+                        ctx._recovery_app = app
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._recovery_ctx = ctx
+                fr = ctx.grab_or_none() if hasattr(ctx, 'grab_or_none') else ctx.grab()
+                return getattr(fr, 'image', fr)
+
+            def _waiting():
+                snap = self.snapshot()
+                return snap.get('state') == 'running' and bool(snap.get('current_task'))
+
+            def _nudge():
+                app = _app()
+                if app is None:
+                    return False
+                ctx = getattr(self, '_recovery_ctx', None)
+                if ctx is None:
+                    ctx = app.new_context(run_id='recovery')
+                    try:
+                        ctx._recovery_app = app
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._recovery_ctx = ctx
+                from ..actions import press
+                press(ctx, 'escape')
+                return True
+
+            return RecoveryWatcher(window_alive=_window_alive, relaunch=_relaunch,
+                                   frame_getter=_frame, is_waiting=_waiting, nudge=_nudge,
+                                   policy=pol, on_event=self._on_recovery_event)
+        except Exception:  # noqa: BLE001
+            log.debug("恢复看门狗创建失败", exc_info=True)
+            return None
+
+    def _on_recovery_event(self, ev: dict) -> None:
+        action = str((ev or {}).get('action') or '')
+        msg = str((ev or {}).get('message') or '')
+        if not msg:
+            return
+        kind = 'nudge' if action == 'stall_nudge' else 'recovery'
+        try:
+            task = self.current_task or ''
+        except Exception:  # noqa: BLE001
+            task = ''
+        self._emit(SchedulerEvent(kind, task, msg, source="recovery"))
+
+    def _recovery_relaunch_open_game(self) -> bool:
+        """窗口消失后的恢复动作：释放旧 App → 走 open_game 重新拉起（等就绪）。"""
+        try:
+            self._release_app()
+        except Exception:  # noqa: BLE001
+            pass
+        self._recovery_ctx = None
+        self._emit(SchedulerEvent("recovery", "", "游戏窗口消失 → 走 open_game 重新拉起",
+                                  source="recovery"))
+        factory = getattr(self, '_task_factory', None)
+        if not callable(factory):
+            try:
+                self._ensure_app()
+                return True
+            except Exception as e:  # noqa: BLE001
+                log.warning("恢复：重建运行环境失败：%s", e)
+                return False
+        try:
+            task = factory('open_game')
+            rid = new_run_id()
+            ctx = self._windowless_context(rid)
+            res = execute_task(task, ctx, run_id=rid, source="recovery",
+                               cancel_event=threading.Event(), pause_event=self._pause_event,
+                               on_event=self._emit)
+            log.info("恢复：open_game 重新拉起结果 %s %s", getattr(res.verb, 'value', res.verb), res.message)
+            return res.verb is Verb.DONE
+        except Exception as e:  # noqa: BLE001
+            log.warning("恢复：open_game 重新拉起异常：%s", e)
+            return False
 
     def _apply_after_action(self, action: str) -> None:
         """一条龙结束后的动作（对应 onedragon v2 的 after_action）。

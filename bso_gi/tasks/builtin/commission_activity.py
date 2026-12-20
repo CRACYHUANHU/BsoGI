@@ -42,7 +42,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from ..base import Task, TaskContext, TaskResult, Verb
+from ..base import ParamSpec, Task, TaskContext, TaskResult, Verb
 from ..common.ui import back_to_main
 from . import get_actions
 from .activity_daily import (
@@ -172,6 +172,12 @@ class CommissionActivityTask(Task):
     description = "危机讨伐 → 奇波对决 → F5 活跃领取（日常/周常 + 宝箱）"
     default_interval = 6 * 3600
     default_enabled = True
+    hide_in_task_list = False
+    param_schema = (
+        ParamSpec("battle_timeout", "战斗超时（秒）", "int", minimum=30),
+        ParamSpec("open_timeout", "切页等待（秒）", "int", minimum=1),
+        ParamSpec("return_timeout", "结算返回等待（秒）", "int", minimum=5),
+    )
 
     def __init__(self, config=None):
         super().__init__(config)
@@ -388,7 +394,10 @@ class CommissionActivityTask(Task):
     def _at_world(self, ctx: TaskContext) -> bool:
         if self._find_template(ctx, "hud_minimap", (0, 0, 280, 220)) is not None:
             return True
-        box = self._has_text_box(ctx, WORLD_REGION, ("家园中枢", "离开家园"))
+        # 大世界/家园 HUD 右下角会 OCR 出不同字样（离开家园/家园中枢/回奇波/动作表情/星结奇波…）
+        box = self._has_text_box(ctx, WORLD_REGION,
+                                 ("家园中枢", "离开家园", "唤回奇波", "唤回", "回奇波",
+                                  "动作表情", "动作表", "星结奇波", "开启骑乘轮盘"))
         return box is not None
 
     # ── 阶段一：委托 → 危机讨伐 ─────────────────────────────────────
@@ -1704,12 +1713,28 @@ class CommissionActivityTask(Task):
                 ctx, template="pvp_exit_btn", region=PVP_EXIT_REGION,
                 texts=("退出挑战", "退出挑"))
 
-        if not self._click_verify_step(
-                ctx, label="退出挑战", click_fn=_click_exit,
-                check_fn=lambda: self._at_world(ctx),
-                timeout=min(step_wait, max(1.0, self.world_timeout)), max_clicks=3):
-            ctx.log.warn("点「退出挑战」后没确认回到大世界（%.0fs）", self.world_timeout)
-            return False
+        for attempt in range(1, 4):
+            if ctx.should_stop():
+                return False
+            if self._at_world(ctx):
+                return True
+            if hasattr(ctx, "invalidate"):
+                ctx.invalidate()
+            if not _click_exit():
+                break
+            ctx.sleep(max(0.3, self.click_delay + 0.2))
+            # 点后：要么直接回大世界，要么「退出挑战」消失（进入加载画面）→ 等加载完再认大世界
+            if self._wait_until(ctx, lambda: self._at_world(ctx) or not self._pvp_exit_present(ctx),
+                                min(step_wait, max(1.0, self.world_timeout))):
+                if self._wait_until(ctx, lambda: self._at_world(ctx), max(float(self.world_timeout), 90.0)):
+                    ctx.log.info("[确认] 退出挑战 → 加载完回到大世界")
+                    return True
+                ctx.log.warn("点「退出挑战」后加载完没等到大世界")
+                return False
+        if self._wait_until(ctx, lambda: self._at_world(ctx), max(float(self.world_timeout), 90.0)):
+            return True
+        ctx.log.warn("点「退出挑战」后没确认回到大世界（%.0fs）", self.world_timeout)
+        return False
         return True
 
     # ── 主流程 ────────────────────────────────────────────────────────

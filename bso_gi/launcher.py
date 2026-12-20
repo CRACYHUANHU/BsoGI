@@ -76,6 +76,11 @@ def _looks_like_launcher_window(api_obj: Any, h: int) -> bool:
 START_GAME_TEXTS: tuple[str, ...] = ("启动游戏", "啟動遊戲")
 #: 「开始旅程」OCR 关键字（OCR 可能把「开」认成「王」，做模糊匹配）
 START_JOURNEY_TEXTS: tuple[str, ...] = ("开始旅程", "始旅程", "開始旅程")
+
+#: 标题画面前的「需要更新xxx的游戏资源」提示框（确定/退出）
+UPDATE_TEXTS: tuple[str, ...] = ("需要更新", "游戏资源", "游戏资源更新", "资源更新", "更新资源", "下载资源")
+#: 点了更新「确定」后最多再等多久（下载 + 安装）
+UPDATE_WAIT = 1800.0
 #: 「启动游戏」蓝色块 HSV 范围（旧启动器圆角大按钮 OCR 认不出时的兜底）
 BLUE_LOW = (95, 120, 150)
 BLUE_HIGH = (115, 255, 255)
@@ -280,6 +285,7 @@ def _click_start_journey(
     logger: Any = None,
 ) -> bool:
     """轮询标题画面并点「开始旅程」：OCR → 画面状态 title 的经验坐标兜底。到 deadline 返回 False。"""
+    update_clicked = False
     while mono() < deadline:
         try:
             frame = _capture_frame(capture_factory, hwnd)
@@ -301,14 +307,67 @@ def _click_start_journey(
         except Exception as e:  # noqa: BLE001
             results = []
             _log_msg(logger, f"标题画面 OCR 失败: {e}")
+        upd_center: tuple[int, int] | None = None
+        has_update = False
         for r in results:
             text = str(getattr(r, "text", "") or "")
+            if any(k in text for k in UPDATE_TEXTS):
+                has_update = True
             if any(k in text for k in START_JOURNEY_TEXTS):
                 c = _result_center(r)
                 if c is not None:
                     cx, cy = c
                     source = f"OCR 找到「开始旅程」({cx},{cy})"
                     break
+            if upd_center is None and any(k in text for k in ("确定", "確認", "确认")):
+                c = _result_center(r)
+                if c is not None:
+                    upd_center = c
+        if has_update and upd_center is None and img is not None:
+            # 全屏 OCR 读不出「确定」（✓ 图标挡着）→ 把弹窗区域放大再读一次
+            try:
+                import cv2
+                from .capture.frame import Frame
+                box0 = None
+                for r in results:
+                    if any(k in str(getattr(r, "text", "") or "") for k in UPDATE_TEXTS):
+                        box0 = getattr(r, "box", None)
+                        break
+                if box0 is not None:
+                    x0 = max(0, int(box0[0]) - 350)
+                    x1 = min(W, int(box0[0]) + int(box0[2]) + 350)
+                    y0 = max(0, int(box0[1]) - 130)
+                    y1 = min(H, int(box0[1]) + 200)
+                    big = cv2.resize(img[y0:y1, x0:x1], None, fx=2.0, fy=2.0,
+                                     interpolation=cv2.INTER_CUBIC)
+                    for rr in ocr_reader(Frame(image=big)) or []:
+                        t = str(getattr(rr, "text", "") or "")
+                        b = getattr(rr, "box", None)
+                        if "定" not in t or b is None or len(b) < 4:
+                            continue
+                        upd_center = (int(x0 + (b[0] + b[2] / 2) / 2.0),
+                                      int(y0 + (b[1] + b[3] / 2) / 2.0))
+                        break
+            except Exception as e:  # noqa: BLE001
+                _log_msg(logger, f"更新弹窗放大 OCR 失败: {e}")
+        if has_update and not update_clicked and upd_center is not None:
+            try:
+                api.try_set_foreground(hwnd)
+            except Exception:  # noqa: BLE001
+                pass
+            sleeper(0.3)
+            try:
+                with input_factory(hwnd, "sendinput") as ctrl:
+                    ctrl.move_to(upd_center[0], upd_center[1])
+                    sleeper(0.2)
+                    ctrl.click(upd_center[0], upd_center[1])
+                update_clicked = True
+                deadline = max(deadline, mono() + UPDATE_WAIT)
+                _log_msg(logger, f"[更新] 标题画面提示需要更新游戏资源 → 点「确定」({upd_center[0]},{upd_center[1]})，等更新完成")
+            except Exception as e:  # noqa: BLE001
+                _log_msg(logger, f"点更新「确定」异常: {e}")
+            sleeper(1.5)
+            continue
         if cx is None:
             state = ""
             try:

@@ -1,14 +1,8 @@
-# 抓图方式 capture.backend：auto（按 WGC → DXGI → mss → PrintWindow → BitBlt 自动挑、失败逐级降级）
-# 或手动指定 wgc / dxgi / bitblt / printwindow / mss；GUI「截图器设置 → 截屏模式」里也能选。
 capture:
   backend: auto
   trigger_interval_ms: 50
   debug_save: false
   debug_dir: logs/frames
-# 输入后端：默认 sendinput（前台真实键鼠，实机验证有效）。
-# 窗口消息（postmessage）在本游戏未证实生效，默认不开；需要时可手动改成 postmessage
-# （后台投递、不动真实鼠标 / 不抢焦点，游戏认不认未确认）。
-# 结论与证据：docs/research/BACKGROUND_INPUT.md 末尾。
 input:
   backend: sendinput
   key_mode: vk
@@ -28,7 +22,9 @@ window:
   - e:\azurpromilia\
   - f:\azurpromilia bilibili\
   auto_focus: true
-  hwnd: 0
+  hwnd: 51
+  title_match: ''
+  remember_last: true
 behavior:
   jitter: 3
   click_delay_min: 0.08
@@ -48,6 +44,8 @@ hotkey:
   stop: ctrl+alt+f10
   pause: ctrl+alt+f11
   screenshot: ctrl+alt+f12
+  toggle_pipeline: f9
+  continue_route: ctrl+alt+f8
 log:
   level: INFO
   dir: logs
@@ -61,3 +59,89 @@ launch:
   start_with_bot: false
 notify:
   enabled: false
+  type: generic
+  url: ''
+  timeout: 3
+  events:
+  - task_done
+  - task_fail
+  - pipeline_done
+  - shiny_pause
+recovery:
+  enabled: true
+  max_restarts: 1
+  stall_seconds: 20
+  poll_seconds: 1.0
+  nudge_max: 2
+  nudge_cooldown: 10
+unattended:
+  enabled: true
+  stay_for_schedules: true
+  auto_restart: false
+  max_restarts: 3
+  restart_cooldown: 60
+failure_policy:
+  enabled: true
+  task_retries: 0
+  retry_delay: 1.0
+  on_failure: ''
+ai:
+  enabled: false
+  timeout: 12
+  providers:
+  - name: ollama_local
+    type: ollama
+    base_url: http://127.0.0.1:11434
+    api_key_env: ''
+    model: qwen3-vl:8b
+    timeout: 30
+    enabled: true
+  - name: qwen_openai
+    type: openai_compatible
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key_env: DASHSCOPE_API_KEY
+    model: qwen2.5-vl-72b-instruct
+    timeout: 12
+    enabled: false
+  - name: zhipu
+    type: openai_compatible
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    api_key_env: ZHIPU_API_KEY
+    model: glm-4v-flash
+    timeout: 12
+    enabled: false
+  - name: doubao
+    type: openai_compatible
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    api_key_env: ARK_API_KEY
+    model: doubao-vision-pro
+    timeout: 12
+    enabled: false
+  - name: kimi
+    type: openai_compatible
+    base_url: https://api.moonshot.cn/v1
+    api_key_env: MOONSHOT_API_KEY
+    model: moonshot-v1-8k-vision-preview
+    timeout: 12
+    enabled: false
+  - name: openai
+    type: openai_compatible
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    model: gpt-4o-mini
+    timeout: 12
+    enabled: false
+  - name: anthropic
+    type: anthropic
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    model: claude-3-5-sonnet-latest
+    timeout: 12
+    enabled: false
+  - name: gemini
+    type: gemini
+    base_url: https://generativelanguage.googleapis.com
+    api_key_env: GEMINI_API_KEY
+    model: gemini-2.0-flash
+    timeout: 12
+    enabled: false
