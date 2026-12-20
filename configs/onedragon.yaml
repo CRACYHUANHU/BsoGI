@@ -15,9 +15,9 @@ configs:
     - game_update
     - self_check
     - claim_rewards
-    - daily_commission
     - home_base
     - commission_activity
+    - daily_commission
     - combat
     - menu_roundtrip
     enabled:

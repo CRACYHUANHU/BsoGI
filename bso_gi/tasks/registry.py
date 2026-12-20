@@ -77,10 +77,23 @@ def _load_plugins() -> dict[str, Type[Task]]:
     return out
 
 
+#: 独立任务卡片与默认展示顺序（按一条龙流程先后）
+TASK_ORDER = [
+    "open_game", "game_update", "self_check", "claim_rewards",
+    "home_base", "commission_activity", "daily_commission", "combat", "menu_roundtrip",
+    "daily_checkin", "monthly_card", "event_checkin", "achievements",
+    "weekly_tasks", "abyss_shade", "star_atlas",
+    "home_planting", "home_watering", "home_processing", "home_dining",
+    "exploration_collect", "dungeon_event", "shop_economy", "character_growth", "social_association",
+    "world_route", "order_board", "activity_daily",
+]
+
+
 def all_tasks() -> dict[str, Type[Task]]:
     merged = dict(BUILTIN)
     merged.update(_load_plugins())
-    return merged
+    idx = {n: i for i, n in enumerate(TASK_ORDER)}
+    return dict(sorted(merged.items(), key=lambda kv: idx.get(kv[0], len(idx))))
 
 
 def build_tasks(config, only: Optional[list[str]] = None) -> list[Task]:
