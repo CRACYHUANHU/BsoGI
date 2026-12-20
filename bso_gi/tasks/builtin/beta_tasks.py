@@ -50,18 +50,6 @@ class _BetaFlowTask(Task):
         return run_flow(ctx, flow)
 
 
-class HomePlantingTask(_BetaFlowTask):
-    name = "home_planting"
-    label = "家园播种（beta）"
-    description = "家园中枢 → 耕作小屋 → 种子管理 → 一键添加"
-
-
-class HomeWateringTask(_BetaFlowTask):
-    name = "home_watering"
-    label = "家园浇水（beta）"
-    description = "家园中枢 → 耕作 → 浇水（一键浇水）"
-
-
 class HomeProcessingTask(_BetaFlowTask):
     name = "home_processing"
     label = "家园加工（beta）"
@@ -147,7 +135,7 @@ class SocialAssociationTask(_BetaFlowTask):
 
 
 BETA_TASKS = (
-    HomePlantingTask, HomeWateringTask, HomeProcessingTask, HomeDiningTask,
+    HomeProcessingTask, HomeDiningTask,
     WeeklyTasksTask, AbyssShadeTask, StarAtlasTask, AchievementsTask,
     DailyCheckinTask, MonthlyCardTask, EventCheckinTask, ExplorationCollectTask,
     DungeonEventTask, ShopEconomyTask, CharacterGrowthTask, SocialAssociationTask,

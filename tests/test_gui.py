@@ -86,7 +86,7 @@ app._reload_tasks()
 root.update_idletasks()
 rows = app.tree.get_children()
 check("任务列表有内容", len(rows) >= 6, f"{len(rows)} 行")
-check("包含 self_check", "self_check" in rows, str(list(rows)[:3]))
+check("包含 open_game 且 self_check 已隐藏", "open_game" in rows and "self_check" not in rows, str(list(rows)[:3]))
 
 # 状态刷新不应抛异常（内部起线程，等一小会儿）
 app._refresh_status()

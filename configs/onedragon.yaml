@@ -31,7 +31,7 @@ configs:
       commission_activity: true
       activity_daily: false
       combat: false
-      menu_roundtrip: false
+      menu_roundtrip: true
     params: {}
     after_action: ''
     on_failure: continue

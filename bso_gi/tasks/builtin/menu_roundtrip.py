@@ -27,7 +27,7 @@ class MenuRoundTripTask(Task):
     description = "ESC 开菜单再关掉，只靠画面识别，用来验证整条链路"
     default_interval = 3600
     default_enabled = True
-    hide_in_task_list = False
+    hide_in_task_list = True  # 隐藏的前置任务，一条龙全局默认运行
     param_schema = (
         ParamSpec("hud", "主界面锚点", "text", hint="模板名"),
         ParamSpec("menu", "菜单锚点", "text", hint="模板名"),

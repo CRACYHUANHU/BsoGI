@@ -17,7 +17,7 @@ class GameUpdateTask(Task):
     description = "标题画面提示需要更新游戏资源 → 点确定 → 等更新完、重启 → 到标题"
     default_interval = 3600
     default_enabled = False
-    hide_in_task_list = False
+    hide_in_task_list = True  # 隐藏的前置任务，一条龙全局默认运行
     param_schema = ()
 
     @staticmethod

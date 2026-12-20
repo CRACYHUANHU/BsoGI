@@ -296,7 +296,7 @@ check("GUI _save_ui_language 保存语言并写日志",
 print("beta 游戏任务与流程")
 print("-" * 58)
 reg = all_tasks()
-check("registry 注册 16 个 beta 任务", len(BETA_TASKS) == 16 and all(c.name in reg for c in BETA_TASKS))
+check("registry 注册 14 个 beta 任务", len(BETA_TASKS) == 14 and all(c.name in reg for c in BETA_TASKS))
 check("daily_commission（日常委托 清体力）仍在 registry", "daily_commission" in BUILTIN and "daily_commission" in reg)
 check("beta 任务默认停用、在 GUI 可见、label 中文带 beta",
       all(not c.default_enabled and not c.hide_in_task_list and "beta" in c.label for c in BETA_TASKS))

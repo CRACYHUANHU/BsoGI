@@ -33,7 +33,7 @@ class SelfCheckTask(Task):
     description = "验证抓图与输入是否真的送达游戏（无害点击 + 画面变化检测）"
     default_interval = 24 * 3600
     default_enabled = True
-    hide_in_task_list = False
+    hide_in_task_list = True  # 隐藏的前置任务，一条龙全局默认运行
     param_schema = (
         ParamSpec("probe_point", "探测点（x,y，0~1）", "point", hint="画面相对坐标"),
         ParamSpec("change_threshold", "画面变化阈值", "float", minimum=0.0),

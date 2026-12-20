@@ -83,7 +83,7 @@ TASK_ORDER = [
     "home_base", "commission_activity", "daily_commission", "combat", "menu_roundtrip",
     "daily_checkin", "monthly_card", "event_checkin", "achievements",
     "weekly_tasks", "abyss_shade", "star_atlas",
-    "home_planting", "home_watering", "home_processing", "home_dining",
+    "home_processing", "home_dining",
     "exploration_collect", "dungeon_event", "shop_economy", "character_growth", "social_association",
     "world_route", "order_board", "activity_daily",
 ]
