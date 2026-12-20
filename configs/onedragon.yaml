@@ -12,14 +12,11 @@ configs:
   默认配置:
     order:
     - open_game
-    - game_update
-    - self_check
     - claim_rewards
     - home_base
     - commission_activity
     - daily_commission
     - combat
-    - menu_roundtrip
     enabled:
       open_game: true
       game_update: true

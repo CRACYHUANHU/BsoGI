@@ -379,6 +379,24 @@ class TaskCoordinator:
             return None
         return self._enqueue(_Job(kind="run", tasks=[task], source=source))
 
+    def _with_global_tasks(self, names: list) -> list:
+        """全局前置/收尾任务（隐藏，不在一条龙列表里显示）自动串进流水线。"""
+        try:
+            from .registry import all_tasks as _all
+            reg = _all()
+        except Exception:  # noqa: BLE001
+            return names
+        out = list(names)
+        if not all(isinstance(n, str) and n in reg for n in out):
+            return names
+        if "open_game" in out:
+            i = out.index("open_game")
+            add = [g for g in ("game_update", "self_check") if g in reg and g not in out]
+            out[i + 1:i + 1] = add
+        if "menu_roundtrip" in reg and "menu_roundtrip" not in out and len(out) > 1:
+            out.append("menu_roundtrip")
+        return out
+
     def run_pipeline(self, task_names: Sequence[Any], *, source: str = "pipeline",
                      stop_on_failure: bool = False,
                      after_action: str = "") -> Optional[str]:
@@ -399,6 +417,7 @@ class TaskCoordinator:
         if not names:
             self._fail("任务列表为空")
             return None
+        names = self._with_global_tasks(names)
         try:
             tasks = [self._resolve_task(x) for x in names]
         except Exception as e:  # noqa: BLE001
